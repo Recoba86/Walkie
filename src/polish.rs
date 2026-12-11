@@ -385,7 +385,6 @@ pub const VOCAB_PACKS: &[VocabPack] = &[
             ("اسکیل", "Skill"),
             ("آنتی گرویتی", "Antigravity"),
             ("انتی گرویتی", "Antigravity"),
-            ("اوترفینچ", "Utterfinch"),
             ("واکی", "Walkie"),
             ("ویسپر", "Whisper"),
             ("کرسر", "Cursor"),

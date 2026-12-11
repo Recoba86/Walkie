@@ -47,6 +47,8 @@ pub const KC_CTRL_R: u16 = 62;
 pub const KC_SHIFT_L: u16 = 56;
 pub const KC_SHIFT_R: u16 = 60;
 pub const KC_FN: u16 = 63;
+/// Alternate macOS keycode emitted by some Apple keyboards for the Globe/Fn key.
+pub const KC_GLOBE_ALT: u16 = 179;
 pub const KC_ESCAPE: u16 = 53;
 
 // Synthetic keycodes >= 0x100 for mouse buttons so one `Chord` handles keyboard + mouse.
@@ -93,6 +95,21 @@ pub struct Chord {
     /// macOS virtual keycode (`0..128`) or `MOUSE1..=MOUSE5`.
     pub code: u16,
     pub modifier_only: bool,
+}
+
+/// Physical key-down query safe for every macOS key including `Fn` / Globe.
+/// On macOS, `CGEventSource::key_state(..., KC_FN)` returns `false` even while
+/// `Fn` is physically held; the live `MaskSecondaryFn` flag reflects it instead.
+fn is_key_physically_down(kc: u16) -> bool {
+    if kc == KC_FN {
+        CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState)
+            .contains(CGEventFlags::MaskSecondaryFn)
+            || CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState)
+                .contains(CGEventFlags::MaskSecondaryFn)
+            || CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, KC_FN)
+    } else {
+        CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc)
+    }
 }
 
 impl Chord {
@@ -227,8 +244,7 @@ impl Chord {
     }
 
     fn is_physically_held(&self) -> bool {
-        let key_down =
-            |kc: u16| CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc);
+        let key_down = is_key_physically_down;
         let btn_down = |code: u16| {
             let btn = match code {
                 MOUSE1 => CGMouseButton::Left,
@@ -256,8 +272,7 @@ impl Chord {
     }
 
     fn any_member_physically_down(&self) -> bool {
-        let key_down =
-            |kc: u16| CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc);
+        let key_down = is_key_physically_down;
         let btn_down = |code: u16| {
             let btn = match code {
                 MOUSE1 => CGMouseButton::Left,
@@ -1075,7 +1090,13 @@ unsafe extern "C-unwind" fn tap_callback(
                     if configured.matches(&inner.keys, &inner.mouse) {
                         if !is_repeat {
                             // Reconcile physical state so stale latched keys cannot misfire.
-                            if configured.is_physically_held() {
+                            // For a single-modifier trigger (e.g. Fn, RightOpt, RightCmd), the
+                            // fresh FlagsChanged event that just fired at HeadInsertEventTap
+                            // is itself authoritative before CombinedSessionState updates.
+                            let physically_held =
+                                (configured.modifier_only && code == configured.code)
+                                    || configured.is_physically_held();
+                            if physically_held {
                                 if let Some(act) = inner.gesture.on_chord_down(now) {
                                     if matches!(act, GestureAction::Start | GestureAction::LockHandsFree) {
                                         inner.active_chord = Some(configured);
@@ -1134,26 +1155,28 @@ unsafe extern "C-unwind" fn tap_callback(
 fn decode_event(kind: CGEventType, ev: &CGEvent) -> Option<(u16, bool, bool)> {
     match kind {
         CGEventType::KeyDown => {
-            let kc =
+            let raw_kc =
                 CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
+            let kc = if raw_kc == KC_GLOBE_ALT { KC_FN } else { raw_kc };
             let repeat =
                 CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventAutorepeat) != 0;
             Some((kc, true, repeat))
         }
         CGEventType::KeyUp => {
-            let kc =
+            let raw_kc =
                 CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
+            let kc = if raw_kc == KC_GLOBE_ALT { KC_FN } else { raw_kc };
             Some((kc, false, false))
         }
         CGEventType::FlagsChanged => {
-            let kc =
+            let raw_kc =
                 CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
+            let kc = if raw_kc == KC_GLOBE_ALT { KC_FN } else { raw_kc };
             if !is_modifier(kc) {
                 return None;
             }
-            // Keycode 63 (Fn/Globe): interpret solely via MaskSecondaryFn on
-            // FlagsChanged for keycode 63 (arrow/F-keys never emit FlagsChanged
-            // with keycode 63).
+            // Keycode 63 / 179 (Fn/Globe): interpret solely via MaskSecondaryFn on
+            // FlagsChanged (arrow/F-keys never emit FlagsChanged with keycode 63).
             let pressed = if kc == KC_FN {
                 CGEvent::flags(Some(ev)).contains(CGEventFlags::MaskSecondaryFn)
             } else {

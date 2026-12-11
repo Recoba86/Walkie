@@ -2080,12 +2080,12 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             mtm.alloc(),
             NSRect::new(NSPoint::new(0.0, cust_top - 34.0), NSSize::new(230.0, 26.0)),
         );
-        vocab_from_field.setPlaceholderString(Some(&NSString::from_str("Spoken (e.g. اوتر)")));
+        vocab_from_field.setPlaceholderString(Some(&NSString::from_str("Spoken (e.g. واکی)")));
         let vocab_to_field = NSTextField::initWithFrame(
             mtm.alloc(),
             NSRect::new(NSPoint::new(238.0, cust_top - 34.0), NSSize::new(pw - 334.0, 26.0)),
         );
-        vocab_to_field.setPlaceholderString(Some(&NSString::from_str("Write as (e.g. Utterfinch)")));
+        vocab_to_field.setPlaceholderString(Some(&NSString::from_str("Write as (e.g. Walkie)")));
         let vocab_add = make_button(
             mtm,
             NSRect::new(NSPoint::new(pw - 88.0, cust_top - 35.0), NSSize::new(88.0, 28.0)),
