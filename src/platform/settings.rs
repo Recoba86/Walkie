@@ -64,8 +64,11 @@ const SHORTCUT_PRESETS: &[(&str, &str)] = &[
     ("Right Ctrl (single key — ideal for hold-to-talk)", "rightctrl"),
     ("Right Alt (single key)", "rightalt"),
     ("Right Shift (single key)", "rightshift"),
+    ("F9 (single function key)", "f9"),
+    ("Page Down (single navigation key)", "pagedown"),
+    ("Insert (single key)", "insert"),
+    ("Pause / Break (single key)", "pause"),
     ("Ctrl + Shift + Space", "ctrl+shift+space"),
-    ("Alt + Space", "alt+space"),
     ("Mouse 4 (Side Back)", "mouse4"),
     ("Mouse 5 (Side Forward)", "mouse5"),
     ("Mouse 3 (Middle Click)", "mouse3"),
@@ -185,11 +188,13 @@ impl Capture {
                 vk,
                 modifier_only: false,
             };
-            self.result = Some(if chord.ctrl || chord.alt || chord.shift || chord.win {
-                Captured::Chord(chord)
-            } else {
-                Captured::NeedsModifier
-            });
+            self.result = Some(
+                if chord.ctrl || chord.alt || chord.shift || chord.win || hotkey::is_standalone_key(vk) {
+                    Captured::Chord(chord)
+                } else {
+                    Captured::NeedsModifier
+                },
+            );
             (true, true)
         } else {
             if hotkey::is_modifier(vk) {
@@ -1255,7 +1260,7 @@ unsafe fn finish_capture(raw: *mut Model) {
                 }
             }
             Some(Captured::NeedsModifier) => {
-                Some("Add Ctrl, Alt, Shift or Win, or use a mouse button such as Mouse5.")
+                Some("Typing keys need Ctrl/Alt/Shift/Win — or press F1-F24, PgUp/PgDn, End, Del, Pause, RightCtrl, or Mouse4/5.")
             }
             Some(Captured::Cancelled) => Some("Shortcut unchanged."),
             None => None,

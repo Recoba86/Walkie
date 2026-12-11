@@ -73,6 +73,27 @@ pub fn is_standalone_mouse(vk: u16) -> bool {
     matches!(vk, VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2)
 }
 
+/// Non-typing navigation, function, and lock keys that may act as a standalone
+/// push-to-talk trigger without a modifier (just like Discord / TeamSpeak PTT),
+/// while ordinary letter/number/punctuation keys still require a modifier.
+pub fn is_standalone_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x13 // Pause
+        | 0x14 // CapsLock
+        | 0x21 // PageUp
+        | 0x22 // PageDown
+        | 0x23 // End
+        | 0x24 // Home
+        | 0x2C // PrintScreen
+        | 0x2D // Insert
+        | 0x2E // Delete
+        | 0x70..=0x87 // F1..=F24
+        | 0x90 // NumLock
+        | 0x91 // ScrollLock
+    )
+}
+
 /// A held chord: the modifiers that must be down plus the trigger key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
@@ -155,10 +176,14 @@ impl Chord {
             }
         }
 
-        // Middle/side mouse buttons are not typing or primary click buttons, so
-        // they need no modifier beside them. Left/right click still require a
-        // modifier so they never swallow normal clicking across Windows.
-        if !any_modifier && !chord.modifier_only && !is_standalone_mouse(chord.vk) {
+        // Middle/side mouse buttons and dedicated non-typing keys (F1..F24,
+        // PageUp/PageDown/Home/End/Insert/Delete/Pause/CapsLock/ScrollLock) are
+        // allowed standalone; typing keys and left/right click still require a modifier.
+        if !any_modifier
+            && !chord.modifier_only
+            && !is_standalone_mouse(chord.vk)
+            && !is_standalone_key(chord.vk)
+        {
             if is_mouse(chord.vk) {
                 return Err(format!(
                     "{text:?} needs a modifier — bare left/right click would block normal clicking; \
@@ -166,9 +191,9 @@ impl Chord {
                 ));
             }
             return Err(format!(
-                "{text:?} has no modifier — a bare key would dictate while typing; \
-                 use ctrl+alt+d, a modifier-only chord such as rightctrl, or a mouse \
-                 button such as mouse5"
+                "{text:?} has no modifier — a bare typing key would dictate while typing; \
+                 use ctrl+alt+d, a single key such as rightctrl / f9 / pagedown / insert, \
+                 or a mouse button such as mouse5"
             ));
         }
         if chord.modifier_only && any_modifier {
@@ -895,9 +920,17 @@ mod tests {
     #[test]
     fn a_bare_key_is_rejected() {
         assert!(Chord::parse("d").is_err());
-        assert!(Chord::parse("f9").is_err());
+        assert!(Chord::parse("space").is_err());
         assert!(Chord::parse("ctrl+").is_err());
         assert!(Chord::parse("hyper+d").is_err());
+        // Dedicated non-typing keys are allowed standalone.
+        assert!(Chord::parse("f9").is_ok());
+        assert!(Chord::parse("pagedown").is_ok());
+        assert!(Chord::parse("pageup").is_ok());
+        assert!(Chord::parse("end").is_ok());
+        assert!(Chord::parse("del").is_ok());
+        assert!(Chord::parse("insert").is_ok());
+        assert!(Chord::parse("pause").is_ok());
     }
 
     #[test]

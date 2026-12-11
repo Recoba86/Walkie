@@ -33,6 +33,18 @@ pub fn is_rtl(text: &str) -> bool {
     false
 }
 
+/// Returns `true` when `text` contains any Persian or Arabic character so UI
+/// surfaces render Persian & mixed Persian-English text in the bundled Vazirmatn font.
+pub fn has_persian(text: &str) -> bool {
+    text.chars().any(|ch| {
+        let u = ch as u32;
+        (0x0600..=0x06FF).contains(&u)
+            || (0x0750..=0x077F).contains(&u)
+            || (0xFB50..=0xFDFF).contains(&u)
+            || (0xFE70..=0xFEFF).contains(&u)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AppCategory {

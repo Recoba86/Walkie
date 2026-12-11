@@ -7,6 +7,11 @@
 #[cfg(any(windows, target_os = "macos"))]
 pub mod png;
 
+/// Embedded static Vazirmatn Regular TTF (SIL OFL 1.1) for crisp Persian/Arabic
+/// typography on both macOS and Windows with zero external font installation.
+#[cfg(any(windows, target_os = "macos"))]
+pub const VAZIRMATN_TTF: &[u8] = include_bytes!("../../assets/fonts/Vazirmatn-Regular.ttf");
+
 #[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]

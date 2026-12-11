@@ -470,7 +470,11 @@ pub fn show_preview(text: String) {
             para.setLineSpacing(2.0);
             para.setLineBreakMode(NSLineBreakMode::ByTruncatingHead);
 
-            let font = NSFont::systemFontOfSize(16.0);
+            let font = if crate::polish::has_persian(&trimmed) {
+                crate::platform::macos::persian_font(16.0)
+            } else {
+                NSFont::systemFontOfSize(16.0)
+            };
             let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.97, 0.98, 1.0);
             let ns_text = NSString::from_str(&trimmed);
             state.preview_label.setAlignment(align);

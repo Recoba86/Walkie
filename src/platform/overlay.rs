@@ -42,11 +42,12 @@ use windows_sys::Win32::Globalization::{
     ScriptLayout, ScriptStringAnalyse, ScriptStringFree, ScriptStringOut, ScriptString_pSize,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn,
-    CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FillRect,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, GetDC, GetDeviceCaps, GetTextExtentPoint32W,
-    HBRUSH, HDC, HFONT, InvalidateRect, LOGPIXELSY, OUT_TT_PRECIS, PAINTSTRUCT, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    AddFontMemResourceEx, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW,
+    CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, DrawTextW, EndPaint,
+    FW_NORMAL, FillRect, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, GetDC, GetDeviceCaps,
+    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, InvalidateRect, LOGPIXELSY, OUT_TT_PRECIS,
+    PAINTSTRUCT, ReleaseDC, RemoveFontMemResourceEx, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -83,8 +84,20 @@ static TEXT: OnceLock<Mutex<String>> = OnceLock::new();
 /// does not call `ShowWindow` again 30 times a second.
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static FONT: AtomicIsize = AtomicIsize::new(0);
+static PERSIAN_FONT: AtomicIsize = AtomicIsize::new(0);
+static MEM_FONT: AtomicIsize = AtomicIsize::new(0);
 static BRUSH: AtomicIsize = AtomicIsize::new(0);
 static DPI: AtomicI32 = AtomicI32::new(96);
+
+fn font_for_text(text: &str) -> HFONT {
+    if crate::polish::has_persian(text) {
+        let p = PERSIAN_FONT.load(Ordering::Relaxed) as HFONT;
+        if !p.is_null() {
+            return p;
+        }
+    }
+    FONT.load(Ordering::Relaxed) as HFONT
+}
 
 fn px(value: i32, dpi: i32) -> i32 {
     ((value as f64) * (dpi as f64) / 96.0).round() as i32
@@ -416,7 +429,7 @@ fn measure(text: &str, dpi: i32) -> i32 {
     if hdc.is_null() {
         return pad_top + line_h + pad_bottom;
     }
-    let font = FONT.load(Ordering::Relaxed) as HFONT;
+    let font = font_for_text(text);
     let old = if font.is_null() { std::ptr::null_mut() } else { unsafe { SelectObject(hdc, font) } };
     let lines = layout(hdc, text, width.max(1), MAX_LINES).len().max(1) as i32;
     if !font.is_null() {
@@ -506,6 +519,16 @@ fn run(ready: mpsc::Sender<Result<isize, String>>) {
             return;
         }
 
+        let mut num_fonts: u32 = 0;
+        let mem_font = AddFontMemResourceEx(
+            crate::platform::VAZIRMATN_TTF.as_ptr() as *const core::ffi::c_void,
+            crate::platform::VAZIRMATN_TTF.len() as u32,
+            std::ptr::null(),
+            &mut num_fonts,
+        );
+        if !mem_font.is_null() {
+            MEM_FONT.store(mem_font as isize, Ordering::Relaxed);
+        }
         let face = wide("Segoe UI");
         let font = CreateFontW(
             font_height(dpi),
@@ -525,6 +548,26 @@ fn run(ready: mpsc::Sender<Result<isize, String>>) {
         );
         if !font.is_null() {
             FONT.store(font as isize, Ordering::Relaxed);
+        }
+        let persian_face = wide("Vazirmatn");
+        let persian_font = CreateFontW(
+            font_height(dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            persian_face.as_ptr(),
+        );
+        if !persian_font.is_null() {
+            PERSIAN_FONT.store(persian_font as isize, Ordering::Relaxed);
         }
         let brush = CreateSolidBrush(BG);
         if !brush.is_null() {
@@ -607,6 +650,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if !font.is_null() {
                 unsafe { DeleteObject(font) };
             }
+            let pfont = PERSIAN_FONT.swap(0, Ordering::Relaxed) as HFONT;
+            if !pfont.is_null() {
+                unsafe { DeleteObject(pfont) };
+            }
+            let mem = MEM_FONT.swap(0, Ordering::Relaxed) as *mut core::ffi::c_void;
+            if !mem.is_null() {
+                unsafe { RemoveFontMemResourceEx(mem) };
+            }
             let brush = BRUSH.swap(0, Ordering::Relaxed) as HBRUSH;
             if !brush.is_null() {
                 unsafe { DeleteObject(brush) };
@@ -637,7 +688,7 @@ unsafe fn paint(hwnd: HWND) {
         }
     };
 
-    let font = FONT.load(Ordering::Relaxed) as HFONT;
+    let font = font_for_text(&text);
     let old = if font.is_null() { std::ptr::null_mut() } else { unsafe { SelectObject(hdc, font) } };
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);

@@ -293,6 +293,7 @@ struct Fonts {
     heading: Option<Font>,
     body: Option<Font>,
     body_bold: Option<Font>,
+    persian_body: Option<Font>,
     small: Option<Font>,
     small_bold: Option<Font>,
     tiny: Option<Font>,
@@ -306,6 +307,7 @@ impl Fonts {
             heading: families.font(size(15.5), true, true),
             body: families.font(size(14.0), false, false),
             body_bold: families.font(size(14.0), true, false),
+            persian_body: families.persian_font(size(14.5), false),
             small: families.font(size(12.5), false, false),
             small_bold: families.font(size(12.5), true, false),
             tiny: families.font(size(11.0), false, false),
@@ -1191,7 +1193,13 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
                 Align::Left,
             );
             let snippet: String = entry.final_text.chars().take(46).collect();
-            c.text_bidi(&snippet, &rect(dpi, 44, 502, 384, 526), f.body.as_ref(), TEXT);
+            c.text_bidi(
+                &snippet,
+                &rect(dpi, 44, 502, 384, 526),
+                f.body.as_ref(),
+                f.persian_body.as_ref(),
+                TEXT,
+            );
         }
         None => {
             c.text("No dictations yet", &rect(dpi, 44, 480, 384, 502), f.small_bold.as_ref(), TEXT, Align::Left);
@@ -1358,6 +1366,7 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
             &snippet,
             &rect(dpi, 40, top + 26, CARD_W - 116, top + 50),
             f.body.as_ref(),
+            f.persian_body.as_ref(),
             TEXT,
         );
         button(

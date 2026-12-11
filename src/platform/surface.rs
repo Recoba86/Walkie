@@ -29,14 +29,15 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreatePath, GdipCreatePen1,
     GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath, GdipDrawString,
-    GdipFillPath, GdipGetImageGraphicsContext, GdipRestoreGraphics, GdipSaveGraphics,
+    GdipDeletePrivateFontCollection, GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI,
+    GdipDrawPath, GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext,
+    GdipNewPrivateFontCollection, GdipPrivateAddMemoryFont, GdipRestoreGraphics, GdipSaveGraphics,
     GdipSetClipRectI, GdipSetInterpolationMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
     GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GpBitmap,
-    GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpSolidFill, GpStringFormat,
-    InterpolationModeHighQualityBicubic, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
-    StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap, TextRenderingHintAntiAlias,
-    UnitPixel,
+    GpBrush, GpFont, GpFontCollection, GpFontFamily, GpGraphics, GpImage, GpPath, GpSolidFill,
+    GpStringFormat, InterpolationModeHighQualityBicubic, RectF, SmoothingModeAntiAlias,
+    StringAlignmentCenter, StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap,
+    TextRenderingHintAntiAlias, UnitPixel,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
@@ -265,9 +266,23 @@ impl Canvas {
 
     /// Automatic bidirectional text: detects Persian/Arabic RTL via first strong
     /// character and switches GDI+ reading order to RTL (right-aligned) when needed.
-    pub fn text_bidi(&self, body: &str, rc: &RECT, font: Option<&Font>, color: u32) {
+    /// When the text contains Persian/Arabic characters and `persian_font` is given,
+    /// renders using the bundled Vazirmatn typeface.
+    pub fn text_bidi(
+        &self,
+        body: &str,
+        rc: &RECT,
+        font: Option<&Font>,
+        persian_font: Option<&Font>,
+        color: u32,
+    ) {
         let rtl = crate::polish::is_rtl(body);
-        self.text_with_flags(body, rc, font, color, Align::Left, rtl);
+        let chosen = if crate::polish::has_persian(body) {
+            persian_font.or(font)
+        } else {
+            font
+        };
+        self.text_with_flags(body, rc, chosen, color, Align::Left, rtl);
     }
 
     fn text_with_flags(
@@ -429,6 +444,8 @@ pub enum Align {
 pub struct Families {
     display: *mut GpFontFamily,
     text: *mut GpFontFamily,
+    persian: Option<*mut GpFontFamily>,
+    private_fonts: *mut GpFontCollection,
 }
 
 impl Families {
@@ -438,7 +455,8 @@ impl Families {
         }
         let display = first_family(&["Segoe UI", "Tahoma"])?;
         let text = first_family(&["Segoe UI", "Tahoma"])?;
-        Some(Families { display, text })
+        let (private_fonts, persian) = load_vazirmatn_family();
+        Some(Families { display, text, persian, private_fonts })
     }
 
     /// A font at `px` pixels of em size, in the display or the text face.
@@ -451,14 +469,63 @@ impl Families {
         }
         Some(Font { raw })
     }
+
+    /// Bundled Vazirmatn typeface at `px` pixels for Persian & mixed Persian-English
+    /// dictation text; falls back gracefully to `Segoe UI` if loading ever fails.
+    pub fn persian_font(&self, px: f32, bold: bool) -> Option<Font> {
+        let Some(family) = self.persian else {
+            return self.font(px, bold, false);
+        };
+        let style = if bold { FONT_BOLD } else { 0 };
+        let mut raw: *mut GpFont = std::ptr::null_mut();
+        if unsafe { GdipCreateFont(family, px.max(1.0), style, UnitPixel, &mut raw) } != 0 {
+            return self.font(px, bold, false);
+        }
+        Some(Font { raw })
+    }
 }
 
 impl Drop for Families {
     fn drop(&mut self) {
         unsafe {
+            if let Some(p) = self.persian {
+                GdipDeleteFontFamily(p);
+            }
+            if !self.private_fonts.is_null() {
+                GdipDeletePrivateFontCollection(&mut self.private_fonts);
+            }
             GdipDeleteFontFamily(self.display);
             GdipDeleteFontFamily(self.text);
         }
+    }
+}
+
+fn load_vazirmatn_family() -> (*mut GpFontCollection, Option<*mut GpFontFamily>) {
+    let mut collection: *mut GpFontCollection = std::ptr::null_mut();
+    if unsafe { GdipNewPrivateFontCollection(&mut collection) } != 0 || collection.is_null() {
+        return (std::ptr::null_mut(), None);
+    }
+    let bytes = crate::platform::VAZIRMATN_TTF;
+    let status = unsafe {
+        GdipPrivateAddMemoryFont(
+            collection,
+            bytes.as_ptr() as *const core::ffi::c_void,
+            bytes.len() as i32,
+        )
+    };
+    if status != 0 {
+        unsafe { GdipDeletePrivateFontCollection(&mut collection) };
+        return (std::ptr::null_mut(), None);
+    }
+    let wide: Vec<u16> = "Vazirmatn".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut family: *mut GpFontFamily = std::ptr::null_mut();
+    if unsafe { GdipCreateFontFamilyFromName(wide.as_ptr(), collection, &mut family) } == 0
+        && !family.is_null()
+    {
+        (collection, Some(family))
+    } else {
+        unsafe { GdipDeletePrivateFontCollection(&mut collection) };
+        (std::ptr::null_mut(), None)
     }
 }
 

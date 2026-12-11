@@ -175,6 +175,12 @@ fn draw_text(
     if truncate {
         para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     }
+    let persian_override = if rtl_auto && polish::has_persian(text) {
+        Some(crate::platform::macos::persian_font(font.pointSize()))
+    } else {
+        None
+    };
+    let active_font: &NSFont = persian_override.as_deref().unwrap_or(font);
     let ns = NSString::from_str(text);
     unsafe {
         let keys = [
@@ -182,7 +188,7 @@ fn draw_text(
             NSForegroundColorAttributeName,
             NSParagraphStyleAttributeName,
         ];
-        let font_obj: &AnyObject = font.as_ref();
+        let font_obj: &AnyObject = active_font.as_ref();
         let color_obj: &AnyObject = color.as_ref();
         let para_obj: &AnyObject = para.as_ref();
         let vals = [font_obj, color_obj, para_obj];
@@ -208,7 +214,11 @@ fn set_bidi_label(field: &NSTextField, text: &str, size: f64) {
     });
     para.setAlignment(align);
     para.setLineSpacing(2.5);
-    let font = NSFont::systemFontOfSize(size);
+    let font = if polish::has_persian(text) {
+        crate::platform::macos::persian_font(size)
+    } else {
+        NSFont::systemFontOfSize(size)
+    };
     let color = NSColor::labelColor();
     let ns = NSString::from_str(text);
     field.setAlignment(align);
@@ -3883,14 +3893,19 @@ fn rebuild_vocab_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         doc.set_hairlines((1..v.custom_vocab.len()).map(|i| i as f64 * row_h).collect());
         for (i, rule) in v.custom_vocab.iter().enumerate() {
             let y = (i as f64) * row_h;
-            doc.addSubview(&make_label(
+            let rule_txt = format!("{}  →  {}", rule.from, rule.to);
+            let lbl = make_label(
                 mtm,
                 NSRect::new(NSPoint::new(16.0, y + 12.0), NSSize::new(w - 132.0, 20.0)),
-                &format!("{}  →  {}", rule.from, rule.to),
+                &rule_txt,
                 13.0,
                 0.0,
                 &NSColor::labelColor(),
-            ));
+            );
+            if polish::has_persian(&rule_txt) {
+                lbl.setFont(Some(&crate::platform::macos::persian_font(13.0)));
+            }
+            doc.addSubview(&lbl);
             doc.addSubview(&PillButtonView::new(
                 mtm,
                 NSRect::new(NSPoint::new(w - 106.0, y + 8.0), NSSize::new(76.0, 28.0)),
@@ -3924,14 +3939,19 @@ fn rebuild_snippets_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         doc.set_hairlines((1..v.snippets.len()).map(|i| i as f64 * row_h).collect());
         for (i, rule) in v.snippets.iter().enumerate() {
             let y = (i as f64) * row_h;
-            doc.addSubview(&make_label(
+            let rule_txt = format!("{}  →  {}", rule.trigger, rule.expansion);
+            let lbl = make_label(
                 mtm,
                 NSRect::new(NSPoint::new(16.0, y + 13.0), NSSize::new(w - 132.0, 20.0)),
-                &format!("{}  →  {}", rule.trigger, rule.expansion),
+                &rule_txt,
                 13.0,
                 0.0,
                 &NSColor::labelColor(),
-            ));
+            );
+            if polish::has_persian(&rule_txt) {
+                lbl.setFont(Some(&crate::platform::macos::persian_font(13.0)));
+            }
+            doc.addSubview(&lbl);
             doc.addSubview(&PillButtonView::new(
                 mtm,
                 NSRect::new(NSPoint::new(w - 106.0, y + 9.0), NSSize::new(76.0, 28.0)),

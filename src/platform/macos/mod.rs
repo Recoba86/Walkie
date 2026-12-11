@@ -26,9 +26,52 @@ use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSMenu, NSMenuItem, NSWorkspace,
+    NSApplicationTerminateReply, NSFont, NSMenu, NSMenuItem, NSWorkspace,
 };
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString, NSURL};
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontManagerRegisterFontsForURL(
+        font_url: *const std::ffi::c_void,
+        scope: u32,
+        error: *mut *mut std::ffi::c_void,
+    ) -> bool;
+}
+
+/// Register the bundled static Vazirmatn-Regular.ttf once for this process so
+/// `NSFont` renders Persian & mixed Persian-English dictation text crisply.
+pub fn persian_font(size: f64) -> Retained<NSFont> {
+    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ok = *REGISTERED.get_or_init(|| {
+        let font_path = config::data_dir().join("fonts").join("Vazirmatn-Regular.ttf");
+        let need_write = fs::metadata(&font_path)
+            .map(|m| m.len() != crate::platform::VAZIRMATN_TTF.len() as u64)
+            .unwrap_or(true);
+        if need_write {
+            if let Some(parent) = font_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::write(&font_path, crate::platform::VAZIRMATN_TTF).is_err() {
+                return false;
+            }
+        }
+        let Some(path_str) = font_path.to_str() else {
+            return false;
+        };
+        let ns_path = NSString::from_str(path_str);
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let url_ptr: *const NSURL = &*url;
+        // kCTFontManagerScopeProcess = 1; pass NULL for error to avoid leaking CFErrorRef.
+        unsafe { CTFontManagerRegisterFontsForURL(url_ptr.cast(), 1, std::ptr::null_mut()) }
+    });
+    if ok
+        && let Some(f) = NSFont::fontWithName_size(&NSString::from_str("Vazirmatn-Regular"), size)
+    {
+        return f;
+    }
+    NSFont::systemFontOfSize(size)
+}
 
 use crate::ai_polish;
 use crate::app::{Cmd, Event, LogRow, Ptt, Settings, View};
