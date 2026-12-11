@@ -4,7 +4,7 @@
 
 <br />
 
-<img src="assets/readme/hero.svg" alt="Walkie — تایپ صوتی ۱۰۰٪ آفلاین برای مک و ویندوز" width="100%" />
+<img src="assets/readme/hero-fa.svg" alt="واکی (Walkie) — تایپ صوتی ۱۰۰٪ آفلاین برای مک و ویندوز" width="100%" />
 
 <br />
 
@@ -25,13 +25,13 @@
 ## نحوه کار
 
 <p align="center">
-  <img src="assets/readme/how-it-works.svg" alt="نحوه کار Walkie در سه مرحله" width="100%" />
+  <img src="assets/readme/how-it-works-fa.svg" alt="نحوه کار Walkie در سه مرحله" width="100%" />
 </p>
 
 ## امکانات
 
 <p align="center">
-  <img src="assets/readme/features.svg" alt="امکانات کلیدی Walkie" width="100%" />
+  <img src="assets/readme/features-fa.svg" alt="امکانات کلیدی Walkie" width="100%" />
 </p>
 
 ## نصب
