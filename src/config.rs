@@ -17,6 +17,48 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ai_polish::AiPolishConfig;
+use crate::polish::{self, SnippetRule, StyleMap, VocabRule};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    /// Direct Unicode keystrokes (default; never touches clipboard).
+    #[default]
+    DirectType,
+    /// Opt-in clipboard paste (`Cmd+V` / `Ctrl+V`); refuses to overwrite rich
+    /// non-text clipboard items (falls back to direct typing instead).
+    ClipboardPaste,
+}
+
+impl DeliveryMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            DeliveryMode::DirectType => "Direct typing (default)",
+            DeliveryMode::ClipboardPaste => "Clipboard paste (plain-text safe)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -41,6 +83,37 @@ pub struct Config {
     /// Set to `true` only after the user explicitly confirms or records their
     /// shortcut during first-run setup; preserved across `--background` launches.
     pub onboarding_done: bool,
+
+    // --- Walkie v0.2 settings (all defaulted for v0.1 backwards compatibility) ---
+    /// Double-tap the shortcut within 350 ms to latch Hands-Free recording.
+    pub hands_free_double_tap: bool,
+    /// How committed text is delivered (`direct_type` default, `clipboard_paste` opt-in).
+    pub delivery_mode: DeliveryMode,
+    /// Subtle non-blocking sound cues on Start / Stop / Hands-Free / Cancel.
+    pub sound_cues: bool,
+    /// Window theme (`system` | `light` | `dark`).
+    pub theme: ThemeMode,
+    /// `"auto"` (automatic via tinylid) or a specific installed language code (`"fa"`, `"en"`, ...).
+    pub lang_mode: String,
+    /// Master switch: convert known English tech terms & proper nouns into Latin script.
+    pub latinize_english_terms: bool,
+    /// Enabled built-in vocabulary pack IDs (`ai`, `dev`, `apps`, `loanwords`).
+    pub enabled_vocab_packs: Vec<String>,
+    /// User-defined vocabulary overrides (higher priority than built-in packs).
+    pub custom_vocab: Vec<VocabRule>,
+    /// User-defined voice snippets / macros (highest priority).
+    pub snippets: Vec<SnippetRule>,
+    /// Per-app-category writing styles (`AsSpoken`, `Clean`, `Formal`).
+    pub styles: StyleMap,
+    /// Strictly opt-in AI polish configuration (default OFF; env var key only).
+    pub ai_polish: AiPolishConfig,
+    /// Opt-in local disk history (`history.json` in non-roaming local app data).
+    /// Defaults to `false` so upgrading users never silently persist transcripts.
+    pub history_enabled: bool,
+    /// Whether to also store pre-polish `raw_text` alongside `final_text` (default `false`).
+    pub store_raw_text: bool,
+    /// Number of days to retain persisted history (`0` = keep up to max entries/bytes).
+    pub history_retention_days: u32,
 }
 
 pub fn default_chord() -> &'static str {
@@ -68,6 +141,20 @@ impl Default for Config {
             trailing_space: true,
             autostart: false,
             onboarding_done: false,
+            hands_free_double_tap: true,
+            delivery_mode: DeliveryMode::DirectType,
+            sound_cues: true,
+            theme: ThemeMode::System,
+            lang_mode: String::from("auto"),
+            latinize_english_terms: true,
+            enabled_vocab_packs: polish::default_vocab_packs(),
+            custom_vocab: Vec::new(),
+            snippets: Vec::new(),
+            styles: StyleMap::default(),
+            ai_polish: AiPolishConfig::default(),
+            history_enabled: false,
+            store_raw_text: false,
+            history_retention_days: 30,
         }
     }
 }
@@ -130,6 +217,22 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
+/// Non-roaming per-user local storage directory (used for sensitive local
+/// history on Windows `%LOCALAPPDATA%\Walkie` instead of roaming `%APPDATA%`).
+pub fn local_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return Path::new(&local).join("Walkie");
+        }
+        data_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        data_dir()
+    }
+}
+
 /// Path to `config.json`.
 pub fn path() -> PathBuf {
     data_dir().join("config.json")
@@ -189,6 +292,12 @@ fn sanitize(cfg: &mut Config) {
     }
     if !cfg.mode.eq_ignore_ascii_case("realtime") && !cfg.mode.eq_ignore_ascii_case("release") {
         cfg.set_realtime(true);
+    }
+    if cfg.lang_mode.trim().is_empty() {
+        cfg.lang_mode = String::from("auto");
+    }
+    if cfg.history_retention_days > 3650 {
+        cfg.history_retention_days = 3650;
     }
 }
 

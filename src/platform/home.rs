@@ -49,10 +49,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{Cmd, Event};
+use crate::history::{self, HistoryEntry, WeeklyStats};
 use crate::langs;
 use crate::platform::icon;
 use crate::platform::png;
 use crate::platform::surface::{Align, Canvas, Families, Font, Picture};
+use crate::polish::{AppCategory, VOCAB_PACKS, WritingStyle};
 
 const CLASS_NAME: &str = "Walkie.Home";
 
@@ -105,6 +107,14 @@ pub struct View {
     pub download: Option<(String, u64, u64)>,
     /// What Walkie has written this session, newest last.
     pub log: Vec<LogRow>,
+    // --- Walkie v0.2 parity fields ---
+    pub history: Vec<HistoryEntry>,
+    pub weekly: WeeklyStats,
+    pub history_enabled: bool,
+    pub latinize_english_terms: bool,
+    pub enabled_vocab_packs: Vec<String>,
+    pub default_style: WritingStyle,
+    pub lang_mode: String,
 }
 
 /// One phrase in the log, in the words the window shows. No jargon: "spoke 3.2 s,
@@ -131,6 +141,13 @@ impl Default for View {
             installed: Vec::new(),
             download: None,
             log: Vec::new(),
+            history: Vec::new(),
+            weekly: WeeklyStats::default(),
+            history_enabled: false,
+            latinize_english_terms: true,
+            enabled_vocab_packs: crate::polish::default_vocab_packs(),
+            default_style: WritingStyle::Clean,
+            lang_mode: String::from("auto"),
         }
     }
 }
@@ -219,6 +236,16 @@ pub fn open_languages() {
     }
 }
 
+pub fn open_history() {
+    let hwnd = HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        PostMessageW(hwnd as HWND, WM_HOME_OPEN, Page::Log.index(), 0);
+    }
+}
+
 /// The window on screen, for a thread that wants to bring it forward.
 pub struct Home {
     hwnd: HWND,
@@ -304,6 +331,7 @@ impl Fonts {
 enum Page {
     Home,
     Log,
+    Smart,
     Languages,
 }
 
@@ -312,14 +340,16 @@ impl Page {
         match self {
             Page::Home => 0,
             Page::Log => 1,
-            Page::Languages => 2,
+            Page::Smart => 2,
+            Page::Languages => 3,
         }
     }
 
     fn from_index(index: usize) -> Page {
         match index {
             1 => Page::Log,
-            2 => Page::Languages,
+            2 => Page::Smart,
+            3 => Page::Languages,
             _ => Page::Home,
         }
     }
@@ -327,7 +357,8 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Home => "Home",
-            Page::Log => "Log",
+            Page::Log => "History",
+            Page::Smart => "Smart",
             Page::Languages => "Languages",
         }
     }
@@ -344,8 +375,16 @@ enum Zone {
     Live,
     Start,
     Settings,
+    CopyLast,
     Quit,
     Pack(usize),
+    HistoryPersist,
+    HistoryClear,
+    HistoryCopy(usize),
+    Latinize,
+    VocabPack(usize),
+    CycleStyle,
+    CycleLang,
 }
 
 struct Model {
@@ -356,7 +395,7 @@ struct Model {
     page: Page,
     /// Scroll offset per page (`Page::index`), so leaving a list and coming back
     /// does not jump to the top.
-    scroll: [i32; 3],
+    scroll: [i32; 4],
     hover: Option<Zone>,
     /// The mouse is down on this zone: pressed feedback, and the click fires on
     /// release inside the same zone.
@@ -394,14 +433,14 @@ fn card(dpi: i32) -> RECT {
 }
 
 fn tab_rect(dpi: i32, page: Page) -> RECT {
-    let x = 24 + page.index() as i32 * 104;
-    rect(dpi, x, 76, x + 96, 110)
+    let x = 24 + page.index() as i32 * 126;
+    rect(dpi, x, 76, x + 118, 110)
 }
 
 fn list_top(page: Page) -> i32 {
     match page {
-        Page::Home => 122,
-        Page::Log => 214,
+        Page::Home | Page::Smart => 122,
+        Page::Log => 222,
         Page::Languages => 152,
     }
 }
@@ -412,38 +451,38 @@ fn list_bottom() -> i32 {
 
 fn row_pitch(page: Page) -> i32 {
     match page {
-        Page::Home => 0,
-        Page::Log => 60,
+        Page::Home | Page::Smart => 0,
+        Page::Log => 62,
         Page::Languages => 70,
     }
 }
 
 fn row_height(page: Page) -> i32 {
     match page {
-        _ if page == Page::Log => 54,
+        Page::Log => 56,
         _ => 64,
     }
 }
 
 fn max_scroll(m: &Model, view: &View) -> i32 {
     let rows = match m.page {
-        Page::Log => view.log.len() as i32,
+        Page::Log => view.history.len().max(view.log.len()) as i32,
         Page::Languages => langs::PACKS.len() as i32,
-        Page::Home => 0,
+        Page::Home | Page::Smart => 0,
     };
     (rows * row_pitch(m.page) - (list_bottom() - list_top(m.page))).max(0)
 }
 
 /// The zones of the page on screen, in the order they are drawn.
-fn zones(m: &Model, _view: &View) -> Vec<(Zone, RECT)> {
-    zones_for(m.page, m.scroll, m.dpi)
+fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
+    zones_for(m.page, m.scroll, m.dpi, view.history.len())
 }
 
-fn zones_for(page: Page, scroll: [i32; 3], dpi: i32) -> Vec<(Zone, RECT)> {
+fn zones_for(page: Page, scroll: [i32; 4], dpi: i32, history_len: usize) -> Vec<(Zone, RECT)> {
     let offset = scroll[page.index()];
-    let mut out = Vec::with_capacity(langs::PACKS.len() + 10);
+    let mut out = Vec::with_capacity(langs::PACKS.len() + history_len.min(32) + 12);
     out.push((Zone::Close, rect(dpi, CARD_W - 56, 16, CARD_W - 24, 48)));
-    for p in [Page::Home, Page::Log, Page::Languages] {
+    for p in [Page::Home, Page::Log, Page::Smart, Page::Languages] {
         out.push((Zone::Tab(p), tab_rect(dpi, p)));
     }
     match page {
@@ -451,16 +490,42 @@ fn zones_for(page: Page, scroll: [i32; 3], dpi: i32) -> Vec<(Zone, RECT)> {
             out.push((Zone::Live, rect(dpi, 458, 243, 512, 269)));
             out.push((Zone::Start, rect(dpi, 458, 313, 512, 339)));
             out.push((Zone::Add, rect(dpi, CARD_W - 24 - 92, 376, CARD_W - 24 - 16, 410)));
-            out.push((Zone::Settings, rect(dpi, 24, 552, 150, 588)));
-            out.push((Zone::Quit, rect(dpi, 158, 552, 246, 588)));
+            out.push((Zone::Settings, rect(dpi, 24, 552, 134, 588)));
+            out.push((Zone::CopyLast, rect(dpi, 142, 552, 240, 588)));
+            out.push((Zone::Quit, rect(dpi, 246, 552, 314, 588)));
+        }
+        Page::Log => {
+            out.push((Zone::HistoryPersist, rect(dpi, 356, 166, 410, 192)));
+            out.push((Zone::HistoryClear, rect(dpi, 424, 162, CARD_W - 36, 196)));
+            let vp_top = list_top(Page::Log);
+            let vp_bot = list_bottom();
+            for i in 0..history_len {
+                let top = vp_top - offset + i as i32 * row_pitch(Page::Log);
+                let btn_top = (top + 12).max(vp_top);
+                let btn_bot = (top + 42).min(vp_bot);
+                if btn_top >= btn_bot {
+                    continue;
+                }
+                out.push((
+                    Zone::HistoryCopy(i),
+                    rect(dpi, CARD_W - 24 - 78, btn_top, CARD_W - 24 - 14, btn_bot),
+                ));
+            }
+        }
+        Page::Smart => {
+            out.push((Zone::Latinize, rect(dpi, 458, 138, 512, 164)));
+            for i in 0..VOCAB_PACKS.len() {
+                let y = 196 + i as i32 * 54;
+                out.push((Zone::VocabPack(i), rect(dpi, 458, y + 10, 512, y + 36)));
+            }
+            out.push((Zone::CycleStyle, rect(dpi, 384, 434, CARD_W - 36, 468)));
+            out.push((Zone::CycleLang, rect(dpi, 384, 496, CARD_W - 36, 530)));
         }
         Page::Languages => {
             let vp_top = list_top(Page::Languages);
             let vp_bot = list_bottom();
             for i in 0..langs::PACKS.len() {
                 let top = vp_top - offset + i as i32 * row_pitch(Page::Languages);
-                // Clamp the button hitbox to the clipped viewport so scrolled-off
-                // rows cannot be clicked in blank space outside the list.
                 let btn_top = (top + 15).max(vp_top);
                 let btn_bot = (top + 45).min(vp_bot);
                 if btn_top >= btn_bot {
@@ -472,7 +537,6 @@ fn zones_for(page: Page, scroll: [i32; 3], dpi: i32) -> Vec<(Zone, RECT)> {
                 ));
             }
         }
-        Page::Log => {}
     }
     out
 }
@@ -561,7 +625,7 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
             fonts: Fonts::new(&families, dpi),
             logo,
             page: Page::Home,
-            scroll: [0; 3],
+            scroll: [0; 4],
             hover: None,
             pressed: None,
             tracking: false,
@@ -870,7 +934,52 @@ fn act(m: &mut Model, zone: Zone) -> bool {
         Zone::Live => send(Cmd::ToggleLive),
         Zone::Start => send(Cmd::ToggleAutostart),
         Zone::Settings => send(Cmd::OpenSettings),
+        Zone::CopyLast => send(Cmd::CopyLast),
         Zone::Quit => send(Cmd::Quit),
+        Zone::HistoryPersist => {
+            let cur = lock_view().history_enabled;
+            send(Cmd::SetHistoryPolicy {
+                enabled: !cur,
+                store_raw: false,
+                retention_days: 30,
+            });
+        }
+        Zone::HistoryClear => send(Cmd::ClearHistory),
+        Zone::HistoryCopy(idx) => {
+            let text = lock_view().history.iter().rev().nth(idx).map(|e| e.final_text.clone());
+            if let Some(t) = text {
+                send(Cmd::CopyText(t));
+            }
+        }
+        Zone::Latinize => {
+            let cur = lock_view().latinize_english_terms;
+            send(Cmd::SetLatinize(!cur));
+        }
+        Zone::VocabPack(i) => {
+            if let Some(pack) = VOCAB_PACKS.get(i) {
+                send(Cmd::ToggleVocabPack(pack.id.to_owned()));
+            }
+        }
+        Zone::CycleStyle => {
+            let cur = lock_view().default_style;
+            let next = match cur {
+                WritingStyle::AsSpoken => WritingStyle::Clean,
+                WritingStyle::Clean => WritingStyle::Formal,
+                WritingStyle::Formal => WritingStyle::AsSpoken,
+            };
+            for &cat in AppCategory::ALL {
+                send(Cmd::SetAppStyle { category: cat, style: next });
+            }
+        }
+        Zone::CycleLang => {
+            let cur = lock_view().lang_mode.clone();
+            let next = match cur.to_ascii_lowercase().as_str() {
+                "auto" => "fa",
+                "fa" => "en",
+                _ => "auto",
+            };
+            send(Cmd::SetLangMode(next.to_owned()));
+        }
         Zone::Pack(i) => {
             let Some(pack) = langs::PACKS.get(i) else {
                 return false;
@@ -958,7 +1067,7 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
     c.text("×", &close, f.heading.as_ref(), if close_on { TEXT } else { MUTED }, Align::Center);
 
     // Tabs.
-    for page in [Page::Home, Page::Log, Page::Languages] {
+    for page in [Page::Home, Page::Log, Page::Smart, Page::Languages] {
         let rc = tab_rect(dpi, page);
         let selected = m.page == page;
         if selected {
@@ -978,6 +1087,7 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
     match m.page {
         Page::Home => draw_home(m, c, view),
         Page::Log => draw_log(m, c, view),
+        Page::Smart => draw_smart(m, c, view),
         Page::Languages => draw_languages(m, c, view),
     }
 }
@@ -1050,26 +1160,32 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
         dpi,
     );
 
-    // The last phrase, in one plain line: what was said and how long it took.
+    // Weekly stats & last phrase.
     let last = rect(dpi, 24, 452, CARD_W - 24, 540);
     c.round(&last, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.text("Last phrase", &rect(dpi, 44, 460, 220, 478), f.tiny.as_ref(), MUTED, Align::Left);
-    match view.log.last() {
-        Some(row) => {
+    c.text(
+        &format!(
+            "This week: {} · {} · {} wpm",
+            count_word(view.weekly.total_words, "word"),
+            count_word(view.weekly.total_dictations, "dictation"),
+            view.weekly.avg_wpm
+        ),
+        &rect(dpi, 44, 460, CARD_W - 44, 478),
+        f.tiny.as_ref(),
+        ACCENT,
+        Align::Left,
+    );
+    match view.history.last() {
+        Some(entry) => {
             c.text(
-                &format!("{} · {} · written in {}", row.lang, count_word(row.words, "word"), seconds(row.wrote_ms)),
+                &format!("{} · {} · {}", entry.app_name, entry.lang, entry.style.label()),
                 &rect(dpi, 44, 478, CARD_W - 44, 504),
-                f.body.as_ref(),
+                f.body_bold.as_ref(),
                 TEXT,
                 Align::Left,
             );
-            c.text(
-                &format!("You spoke for {}", seconds(row.spoke_s * 1000.0)),
-                &rect(dpi, 44, 502, CARD_W - 44, 526),
-                f.small.as_ref(),
-                MUTED,
-                Align::Left,
-            );
+            let snippet: String = entry.final_text.chars().take(58).collect();
+            c.text(&snippet, &rect(dpi, 44, 502, CARD_W - 44, 526), f.small.as_ref(), MUTED, Align::Left);
         }
         None => {
             c.text(
@@ -1080,7 +1196,7 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
                 Align::Left,
             );
             c.text(
-                &format!("Hold {} and say a sentence.", view.chord),
+                &format!("Hold {} (or tap twice for Hands-Free) and speak.", view.chord),
                 &rect(dpi, 44, 502, CARD_W - 44, 526),
                 f.small.as_ref(),
                 MUTED,
@@ -1092,7 +1208,7 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
     // Footer.
     button(
         c,
-        &rect(dpi, 24, 552, 150, 588),
+        &rect(dpi, 24, 552, 134, 588),
         "Settings…",
         f.small_bold.as_ref(),
         Kind::Quiet,
@@ -1101,7 +1217,16 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
     );
     button(
         c,
-        &rect(dpi, 158, 552, 246, 588),
+        &rect(dpi, 142, 552, 240, 588),
+        "Copy Last",
+        f.small_bold.as_ref(),
+        Kind::Quiet,
+        hover == Some(Zone::CopyLast),
+        dpi,
+    );
+    button(
+        c,
+        &rect(dpi, 246, 552, 314, 588),
         "Quit",
         f.small.as_ref(),
         Kind::Ghost,
@@ -1110,7 +1235,7 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
     );
     c.text(
         &format!("Shortcut  {}", view.chord),
-        &rect(dpi, 300, 552, CARD_W - 24, 588),
+        &rect(dpi, 320, 552, CARD_W - 24, 588),
         f.small.as_ref(),
         MUTED,
         Align::Right,
@@ -1127,101 +1252,198 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
 fn draw_log(m: &Model, c: &Canvas, view: &View) {
     let dpi = m.dpi;
     let f = &m.fonts;
+    let hover = m.hover;
     let offset = m.scroll[Page::Log.index()];
 
     c.text(
-        "Each phrase, and how long Walkie took to write it.",
+        "Click Copy on any dictation. Local disk history is opt-in.",
         &rect(dpi, 24, 122, CARD_W - 24, 144),
         f.small.as_ref(),
         MUTED,
         Align::Left,
     );
 
-    let (phrases, words, average) = view.summary();
-    let summary = rect(dpi, 24, 152, CARD_W - 24, 206);
+    let summary = rect(dpi, 24, 152, CARD_W - 24, 210);
     c.round(&summary, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
     c.text(
-        &format!("{} · {} · {} average", count_word(phrases, "phrase"), count_word(words, "word"), seconds(average)),
-        &rect(dpi, 44, 160, CARD_W - 44, 184),
+        &format!(
+            "Week: {} · {} wpm",
+            count_word(view.weekly.total_words, "word"),
+            view.weekly.avg_wpm
+        ),
+        &rect(dpi, 44, 160, 260, 184),
         f.body_bold.as_ref(),
         TEXT,
         Align::Left,
     );
     c.text(
-        if phrases == 0 {
-            "Nothing logged yet — the first phrase appears here."
+        if view.history_enabled {
+            "Saving history locally"
         } else {
-            "From speaking to the last word in your document."
+            "Session only (off disk)"
         },
-        &rect(dpi, 44, 182, CARD_W - 44, 202),
+        &rect(dpi, 44, 184, 280, 204),
         f.small.as_ref(),
         MUTED,
         Align::Left,
     );
+    switch(
+        c,
+        &rect(dpi, 356, 166, 410, 192),
+        view.history_enabled,
+        hover == Some(Zone::HistoryPersist),
+        dpi,
+    );
+    button(
+        c,
+        &rect(dpi, 424, 162, CARD_W - 36, 196),
+        "Clear",
+        f.small_bold.as_ref(),
+        Kind::Quiet,
+        hover == Some(Zone::HistoryClear),
+        dpi,
+    );
 
-    if view.log.is_empty() {
+    if view.history.is_empty() {
         return;
     }
 
-    // The list, clipped to its viewport: a scrolled row must not draw over the
-    // header or the footer.
     let viewport = rect(dpi, 24, list_top(Page::Log), CARD_W - 24, list_bottom());
     let saved = c.clip(&viewport);
-    // Newest first: the last thing said is what a person looks for.
-    for (i, row) in view.log.iter().rev().enumerate() {
+    for (i, entry) in view.history.iter().rev().enumerate() {
         let top = list_top(Page::Log) - offset + i as i32 * row_pitch(Page::Log);
         if top + row_height(Page::Log) <= list_top(Page::Log) || top >= list_bottom() {
             continue;
         }
         let box_ = rect(dpi, 24, top, CARD_W - 24, top + row_height(Page::Log));
         c.round(&box_, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+        let meta = format!(
+            "{} · {} · {}{}",
+            entry.app_name,
+            history::format_hhmm(entry.ts),
+            entry.lang,
+            if entry.ok { "" } else { " · Not typed" }
+        );
+        c.text(&meta, &rect(dpi, 40, top + 6, CARD_W - 116, top + 26), f.tiny.as_ref(), MUTED, Align::Left);
+        let snippet: String = entry.final_text.chars().take(54).collect();
         c.text(
-            &row.lang,
-            &rect(dpi, 44, top + 6, 240, top + 28),
-            f.body_bold.as_ref(),
+            &snippet,
+            &rect(dpi, 40, top + 24, CARD_W - 116, top + 48),
+            f.body.as_ref(),
+            TEXT,
+            Align::Left,
+        );
+        button(
+            c,
+            &rect(dpi, CARD_W - 24 - 78, top + 12, CARD_W - 24 - 14, top + 42),
+            "Copy",
+            f.small_bold.as_ref(),
+            Kind::Quiet,
+            hover == Some(Zone::HistoryCopy(i)),
+            dpi,
+        );
+    }
+    c.unclip(saved);
+}
+
+fn draw_smart(m: &Model, c: &Canvas, view: &View) {
+    let dpi = m.dpi;
+    let f = &m.fonts;
+    let hover = m.hover;
+
+    // Master English Latinization switch
+    let top_card = rect(dpi, 24, 122, CARD_W - 24, 182);
+    c.round(&top_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.text(
+        "Convert English terms & names to Latin",
+        &rect(dpi, 40, 130, 440, 154),
+        f.body_bold.as_ref(),
+        TEXT,
+        Align::Left,
+    );
+    c.text(
+        "GitHub, GPT, Opus, Skill… (offline, zero latency)",
+        &rect(dpi, 40, 154, 440, 174),
+        f.small.as_ref(),
+        MUTED,
+        Align::Left,
+    );
+    switch(
+        c,
+        &rect(dpi, 458, 138, 512, 164),
+        view.latinize_english_terms,
+        hover == Some(Zone::Latinize),
+        dpi,
+    );
+
+    // Toggleable built-in vocabulary packs
+    for (i, pack) in VOCAB_PACKS.iter().enumerate() {
+        let y = 196 + i as i32 * 54;
+        let row = rect(dpi, 24, y, CARD_W - 24, y + 48);
+        c.round(&row, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+        c.text(
+            &format!("{} ({} terms)", pack.name, pack.entries.len()),
+            &rect(dpi, 40, y + 6, 440, y + 26),
+            f.small_bold.as_ref(),
             TEXT,
             Align::Left,
         );
         c.text(
-            &format!("{} · you spoke for {}", count_word(row.words, "word"), seconds(row.spoke_s * 1000.0)),
-            &rect(dpi, 44, top + 26, 380, top + 48),
-            f.small.as_ref(),
+            pack.description,
+            &rect(dpi, 40, y + 25, 440, y + 43),
+            f.tiny.as_ref(),
             MUTED,
             Align::Left,
         );
-        if row.ok {
-            c.text(
-                &seconds(row.wrote_ms),
-                &rect(dpi, 400, top + 6, CARD_W - 44, top + 28),
-                f.body_bold.as_ref(),
-                ACCENT,
-                Align::Right,
-            );
-            c.text(
-                "to write",
-                &rect(dpi, 400, top + 26, CARD_W - 44, top + 48),
-                f.small.as_ref(),
-                MUTED,
-                Align::Right,
-            );
-        } else {
-            c.text(
-                "Not typed",
-                &rect(dpi, 340, top + 6, CARD_W - 44, top + 28),
-                f.body_bold.as_ref(),
-                0x004D_55E5,
-                Align::Right,
-            );
-            c.text(
-                "the window refused the text",
-                &rect(dpi, 300, top + 26, CARD_W - 44, top + 48),
-                f.small.as_ref(),
-                MUTED,
-                Align::Right,
-            );
-        }
+        let on = view.enabled_vocab_packs.iter().any(|id| id == pack.id);
+        switch(c, &rect(dpi, 458, y + 10, 512, y + 36), on, hover == Some(Zone::VocabPack(i)), dpi);
     }
-    c.unclip(saved);
+
+    // Style & Language lock row cards
+    let st_card = rect(dpi, 24, 422, CARD_W - 24, 478);
+    c.round(&st_card, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.text("Writing style", &rect(dpi, 40, 430, 340, 452), f.body_bold.as_ref(), TEXT, Align::Left);
+    c.text(
+        "As spoken / Clean (offline ZWNJ + packs) / Formal",
+        &rect(dpi, 40, 452, 370, 472),
+        f.tiny.as_ref(),
+        MUTED,
+        Align::Left,
+    );
+    button(
+        c,
+        &rect(dpi, 384, 434, CARD_W - 36, 468),
+        view.default_style.label(),
+        f.small_bold.as_ref(),
+        Kind::Quiet,
+        hover == Some(Zone::CycleStyle),
+        dpi,
+    );
+
+    let lm_card = rect(dpi, 24, 486, CARD_W - 24, 542);
+    c.round(&lm_card, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.text("Language mode", &rect(dpi, 40, 494, 340, 516), f.body_bold.as_ref(), TEXT, Align::Left);
+    c.text(
+        "Auto-detect via tinylid or lock to Persian / English",
+        &rect(dpi, 40, 516, 370, 536),
+        f.tiny.as_ref(),
+        MUTED,
+        Align::Left,
+    );
+    let lm_label = match view.lang_mode.to_ascii_lowercase().as_str() {
+        "fa" => "Persian (fa)",
+        "en" => "English (en)",
+        _ => "Auto-detect",
+    };
+    button(
+        c,
+        &rect(dpi, 384, 496, CARD_W - 36, 530),
+        lm_label,
+        f.small_bold.as_ref(),
+        Kind::Quiet,
+        hover == Some(Zone::CycleLang),
+        dpi,
+    );
 }
 
 fn draw_languages(m: &Model, c: &Canvas, view: &View) {
@@ -1385,9 +1607,4 @@ fn count_word(count: usize, word: &str) -> String {
     } else {
         format!("{count} {word}s")
     }
-}
-
-/// A duration in words, not in milliseconds: "0.8 s" or "1.4 s".
-fn seconds(ms: f64) -> String {
-    format!("{:.1} s", ms / 1000.0)
 }

@@ -124,8 +124,10 @@ jobs:
             - Grant **Microphone** and **Accessibility** permissions from Walkie's first-run setup window.
 
           ### Highlights
-          - Fixed all 17 audited Windows & shared-core bugs (hook shutdown deadlock, GDI+ bitmap UAF, VAD/ASR directory coupling, SHA-256 verified downloads, SendInput modifier/surrogate/UIPI hardening, Uniscribe Persian RTL bidi fixes, Per-Monitor V2 DPI manifest, resampler `[-1, 1]` clamp, zero-alloc capture callback, config safety).
-          - Added native macOS Apple Silicon (`aarch64-apple-darwin`) port with AppKit menu bar UI, non-activating floating recording pill & CoreText RTL/LTR live preview, `CGEventTap` global shortcut with 200 ms watchdog, strict `AXUIElement` focus-validated Unicode typing, and first-launch shortcut onboarding.
+          - **Hands-Free & Comfort:** Double-tap shortcut to latch Hands-Free recording (single capture session with 350 ms gap buffering), `Esc` to cancel & discard anytime, macOS **`Fn` (Globe)** key support, subtle non-blocking sound cues, and opt-in plain-text-safe Clipboard Paste delivery (preserving rich/non-text clipboards).
+          - **Smart Persian/English Tech Text:** One-click toggleable built-in **Vocabulary Packs** (`AI & LLMs`, `Software, Git & DevOps`, `Brands, Apps & Formats`, `Everyday Tech Loanwords`) + master switch to convert English proper nouns & technical terms to Latin script (`GitHub`, `GPT`, `Opus`, `Skill`, ...) with safe Persian plural/ZWNJ rules (`Skill‌ها`, `می‌تونیم`), custom vocabulary overrides, and voice snippets.
+          - **Per-App Writing Styles & Opt-In AI Polish:** Automatic app category detection (`Email`, `Messaging`, `Notes`, `Code`, `Terminal`, `Other`) with `As spoken` / `Clean` / `Formal` styles, plus strictly opt-in local **Ollama** (loopback HTTP) or **OpenAI-compatible HTTPS** AI polish with pinned IP validation and zero plaintext keys on disk.
+          - **Searchable History, Weekly Stats & Modern UI:** Redesign with macOS Sidebar UI (System / Light / Dark appearance), Windows Smart & History tabs, local weekly word/WPM stats, opt-in disk persistence (`history.json`, `0600` perms), one-click Copy, strict single-language lock (`fa` / `en` / `Auto`), and on-demand GitHub update checks.
 
           Checksums are included in `SHA256SUMS.txt`.
           EOF

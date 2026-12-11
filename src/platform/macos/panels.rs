@@ -12,7 +12,8 @@
 // focus or disrupts the captured `AXUIElement`.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -29,9 +30,9 @@ use objc2_foundation::{
     NSAttributedString, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
-const PILL_W: f64 = 248.0;
+const PILL_W: f64 = 320.0;
 const PILL_H: f64 = 44.0;
-const PREVIEW_W: f64 = 560.0;
+const PREVIEW_W: f64 = 580.0;
 const PREVIEW_H: f64 = 68.0;
 const BOTTOM_GAP: f64 = 38.0;
 const CARD_GAP: f64 = 10.0;
@@ -39,6 +40,8 @@ const CARD_GAP: f64 = 10.0;
 // Lock-free coalesced state read at 30 Hz by `PillView::drawRect:`.
 static LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static WORDS: AtomicUsize = AtomicUsize::new(0);
+static HANDS_FREE: AtomicBool = AtomicBool::new(false);
+static LANG_BADGE: Mutex<String> = Mutex::new(String::new());
 
 /// Push a fresh microphone peak (`0.0..=1.0`) from the audio thread without
 /// allocating or touching the main queue.
@@ -50,6 +53,18 @@ pub fn set_level(peak: f32) {
 /// Update the spoken word count displayed inside the recording pill.
 pub fn set_words(words: usize) {
     WORDS.store(words, Ordering::Relaxed);
+}
+
+/// Update hands-free visual badge on the recording pill.
+pub fn set_hands_free(locked: bool) {
+    HANDS_FREE.store(locked, Ordering::Relaxed);
+}
+
+/// Update compact language badge (`AUTO`, `FA`, `EN`, ...) on the pill.
+pub fn set_lang_badge(code: &str) {
+    if let Ok(mut g) = LANG_BADGE.lock() {
+        *g = code.to_ascii_uppercase();
+    }
 }
 
 struct PillIvars {
@@ -126,12 +141,29 @@ define_class!(
             }
 
             // Status label on the right of the bars.
-            let text = if words == 0 {
-                String::from("Listening…")
-            } else if words == 1 {
-                String::from("Listening… · 1 word")
+            let hf = HANDS_FREE.load(Ordering::Relaxed);
+            let badge = LANG_BADGE
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let prefix = if badge.is_empty() {
+                String::new()
             } else {
-                format!("Listening… · {words} words")
+                format!("[{badge}] ")
+            };
+            let text = if hf {
+                if words == 0 {
+                    format!("{prefix}Hands-free · Esc cancels")
+                } else {
+                    format!("{prefix}Hands-free · {words}w · Esc cancels")
+                }
+            } else if words == 0 {
+                format!("{prefix}Listening…")
+            } else if words == 1 {
+                format!("{prefix}Listening… · 1 word")
+            } else {
+                format!("{prefix}Listening… · {words} words")
             };
             draw_pill_label(&text, 64.0, bounds);
         }
@@ -316,6 +348,7 @@ pub fn init(mtm: MainThreadMarker) {
 pub fn show_pill() {
     LEVEL_BITS.store(0, Ordering::Relaxed);
     WORDS.store(0, Ordering::Relaxed);
+    HANDS_FREE.store(false, Ordering::Relaxed);
     DispatchQueue::main().exec_async(|| {
         let Some(mtm) = MainThreadMarker::new() else { return };
         PANELS.with(|cell| {
@@ -352,6 +385,7 @@ pub fn show_pill() {
 pub fn hide_pill() {
     LEVEL_BITS.store(0, Ordering::Relaxed);
     WORDS.store(0, Ordering::Relaxed);
+    HANDS_FREE.store(false, Ordering::Relaxed);
     DispatchQueue::main().exec_async(|| {
         PANELS.with(|cell| {
             let mut guard = cell.borrow_mut();

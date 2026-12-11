@@ -84,6 +84,16 @@ define_class!(
             let _ = self.ivars().tx.send(Event::Cmd(Cmd::OpenHome));
         }
 
+        #[unsafe(method(onOpenHistory:))]
+        fn on_open_history(&self, _sender: Option<&AnyObject>) {
+            let _ = self.ivars().tx.send(Event::Cmd(Cmd::OpenHistory));
+        }
+
+        #[unsafe(method(onCopyLast:))]
+        fn on_copy_last(&self, _sender: Option<&AnyObject>) {
+            let _ = self.ivars().tx.send(Event::Cmd(Cmd::CopyLast));
+        }
+
         #[unsafe(method(onOpenLanguages:))]
         fn on_open_languages(&self, _sender: Option<&AnyObject>) {
             let _ = self.ivars().tx.send(Event::Cmd(Cmd::OpenLanguages));
@@ -170,6 +180,8 @@ pub fn init(mtm: MainThreadMarker, tx: Sender<Event>, tip: &str, live: bool, aut
 
     let menu = NSMenu::new(mtm);
     let open_home = make_item(mtm, "Open Walkie", sel!(onOpenHome:), &target);
+    let open_history = make_item(mtm, "History…", sel!(onOpenHistory:), &target);
+    let copy_last = make_item(mtm, "Copy Last Dictation", sel!(onCopyLast:), &target);
     let languages = make_item(mtm, "Languages…", sel!(onOpenLanguages:), &target);
     let settings = make_item(mtm, "Settings & Shortcut…", sel!(onOpenSettings:), &target);
     let live_item = make_item(mtm, "Live preview while speaking", sel!(onToggleLive:), &target);
@@ -180,6 +192,9 @@ pub fn init(mtm: MainThreadMarker, tx: Sender<Event>, tip: &str, live: bool, aut
     let quit = make_item(mtm, "Quit Walkie", sel!(onQuit:), &target);
 
     menu.addItem(&open_home);
+    menu.addItem(&open_history);
+    menu.addItem(&copy_last);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&languages);
     menu.addItem(&settings);
     menu.addItem(&NSMenuItem::separatorItem(mtm));

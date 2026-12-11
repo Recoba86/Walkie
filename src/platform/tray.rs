@@ -50,6 +50,8 @@ const ID_SETTINGS: usize = 3;
 const ID_LIVE: usize = 4;
 const ID_AUTOSTART: usize = 5;
 const ID_QUIT: usize = 6;
+const ID_COPY_LAST: usize = 7;
+const ID_UPDATES: usize = 8;
 
 static TX: OnceLock<Sender<Event>> = OnceLock::new();
 /// The mode the menu should show a tick against. The tray cannot read the config
@@ -283,14 +285,17 @@ unsafe fn menu(hwnd: HWND) {
     }
 
     let open = wide("Open Walkie");
+    let copy_last = wide("Copy Last Dictation");
     let langs = wide("Languages…");
     let settings = wide("Settings…");
     let live = wide("Live preview while speaking");
     let startup = wide("Start with Windows");
+    let updates = wide("Check for Updates");
     let quit = wide("Quit Walkie");
 
     unsafe {
         AppendMenuW(menu, MF_STRING, ID_HOME, open.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_COPY_LAST, copy_last.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_LANGS, langs.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_SETTINGS, settings.as_ptr());
@@ -298,6 +303,7 @@ unsafe fn menu(hwnd: HWND) {
         AppendMenuW(menu, mode, ID_LIVE, live.as_ptr());
         let flags = if autostart::is_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
         AppendMenuW(menu, flags, ID_AUTOSTART, startup.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_UPDATES, updates.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit.as_ptr());
 
@@ -322,10 +328,12 @@ unsafe fn menu(hwnd: HWND) {
 
         let event = match choice {
             ID_HOME => Some(Cmd::OpenHome),
+            ID_COPY_LAST => Some(Cmd::CopyLast),
             ID_LANGS => Some(Cmd::OpenLanguages),
             ID_SETTINGS => Some(Cmd::OpenSettings),
             ID_LIVE => Some(Cmd::ToggleLive),
             ID_AUTOSTART => Some(Cmd::ToggleAutostart),
+            ID_UPDATES => Some(Cmd::CheckUpdates),
             ID_QUIT => Some(Cmd::Quit),
             _ => None,
         };

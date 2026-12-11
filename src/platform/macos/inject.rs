@@ -1,39 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// macOS Unicode text injection: `CGEventCreateKeyboardEvent` +
-// `CGEventKeyboardSetUnicodeString` posted directly to the validated frontmost
-// PID via `CGEventPostToPid`.
+// macOS Unicode text delivery (`CGEventKeyboardSetUnicodeString` + `CGEventPostToPid`)
+// plus explicit opt-in rich-clipboard-safe `ClipboardPaste` (`Cmd+V`) and
+// explicit `copy_to_clipboard` for History.
 //
 // Safety invariants:
-// - Captures both the frontmost PID and the focused `AXUIElement` at key-down.
-// - Waits up to 200 ms for physical modifiers (Cmd/Opt/Ctrl/Shift) to clear and
-//   aborts if they remain held (never fires Unicode events under held modifiers).
-// - Revalidates PID, focused `AXUIElement` (`CFEqual`), `IsSecureEventInputEnabled`
-//   (queried on the main thread), and physical modifiers before *every* batch.
-// - Caps each event at 20 UTF-16 code units without ever splitting a surrogate pair.
-// - Tags every synthetic event with a per-process `INJECT_MARKER` in
-//   `EventSourceUserData` so Walkie's own `CGEventTap` ignores it.
+// - Captures frontmost PID, application name/bundle ID, and focused `AXUIElement`
+//   at key-down.
+// - Direct typing (`DeliveryMode::DirectType`) is the default and never touches
+//   the clipboard.
+// - Opt-in `ClipboardPaste` is serialized behind a mutex, checks whether the
+//   pasteboard holds rich/non-text/promised data (refusing overwrite and falling
+//   back to `DirectType` if so), revalidates target PID + `AXUIElement` +
+//   `!IsSecureEventInputEnabled()` + cleared modifiers immediately before BOTH
+//   the clipboard write and `Cmd+V`, tags transient/concealed pasteboard types,
+//   and intentionally does NOT run a racy timed restore of old clipboard data.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFEqual, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
 };
+use objc2_foundation::{NSArray, NSString};
 
-/// Conservative UTF-16 code-unit ceiling per `CGEventKeyboardSetUnicodeString` call.
+use crate::config::DeliveryMode;
+use crate::polish::{self, AppCategory};
+
 const MAX_BATCH: usize = 20;
 const BATCH_PAUSE: Duration = Duration::from_millis(2);
 const MODIFIER_WAIT: Duration = Duration::from_millis(200);
+const KC_V: u16 = 9;
 
-/// Physical macOS virtual keycodes for all eight modifier keys (left & right).
+static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
 pub const MODIFIER_KEYCODES: &[u16] = &[
     55, // Left Command
     54, // Right Command
@@ -45,19 +53,15 @@ pub const MODIFIER_KEYCODES: &[u16] = &[
     60, // Right Shift
 ];
 
-/// Per-process marker stamped into `CGEventField::EventSourceUserData`.
 pub fn inject_marker() -> i64 {
     0x5741_4C4B_0000_0000u64 as i64 | (std::process::id() as i64 & 0xFFFF_FFFF)
 }
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    /// Carbon SDK marks this non-thread-safe; always call on the main thread.
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-/// Check macOS Secure Event Input (password fields, secure terminals) safely on
-/// the main thread.
 pub fn is_secure_input_enabled() -> bool {
     if MainThreadMarker::new().is_some() {
         return unsafe { IsSecureEventInputEnabled() != 0 };
@@ -69,30 +73,46 @@ pub fn is_secure_input_enabled() -> bool {
     enabled
 }
 
-/// Thread-safe wrapper around a retained `AXUIElement` (`CFType` refcounting and
-/// `CFEqual` are thread-safe).
 pub struct SendCf(CFRetained<CFType>);
 unsafe impl Send for SendCf {}
 unsafe impl Sync for SendCf {}
 
-/// Snapshot of the focused application and accessibility element at key-down.
 pub struct Target {
     pub pid: i32,
+    pub app_name: String,
+    pub bundle_id: Option<String>,
+    pub category: AppCategory,
     pub focused: Option<SendCf>,
 }
 
-/// Read the frontmost application's PID.
-pub fn frontmost_pid() -> i32 {
+pub fn frontmost_app_info() -> (i32, String, Option<String>) {
+    let query = || {
+        let ws = NSWorkspace::sharedWorkspace();
+        if let Some(app) = ws.frontmostApplication() {
+            let pid = app.processIdentifier();
+            let name = app
+                .localizedName()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| String::from("Unknown"));
+            let bid = app.bundleIdentifier().map(|s| s.to_string());
+            (pid, name, bid)
+        } else {
+            (0, String::from("Unknown"), None)
+        }
+    };
     if MainThreadMarker::new().is_some() {
-        let ws = NSWorkspace::sharedWorkspace();
-        return ws.frontmostApplication().map(|app| app.processIdentifier()).unwrap_or(0);
+        query()
+    } else {
+        let mut out = (0, String::from("Unknown"), None);
+        DispatchQueue::main().exec_sync(|| {
+            out = query();
+        });
+        out
     }
-    let mut pid = 0;
-    DispatchQueue::main().exec_sync(|| {
-        let ws = NSWorkspace::sharedWorkspace();
-        pid = ws.frontmostApplication().map(|app| app.processIdentifier()).unwrap_or(0);
-    });
-    pid
+}
+
+pub fn frontmost_pid() -> i32 {
+    frontmost_app_info().0
 }
 
 fn focused_ax_element(pid: i32) -> Option<SendCf> {
@@ -119,14 +139,13 @@ fn cf_equal(a: &SendCf, b: &SendCf) -> bool {
     CFEqual(Some(&*a.0), Some(&*b.0))
 }
 
-/// Snapshot the active injection target on key-down.
 pub fn snapshot_target() -> Target {
-    let pid = frontmost_pid();
+    let (pid, app_name, bundle_id) = frontmost_app_info();
+    let category = polish::classify_app(&app_name, bundle_id.as_deref());
     let focused = focused_ax_element(pid);
-    Target { pid, focused }
+    Target { pid, app_name, bundle_id, category, focused }
 }
 
-/// Return `true` if any physical modifier key (Cmd/Opt/Ctrl/Shift) is held.
 pub fn any_modifier_physically_down() -> bool {
     MODIFIER_KEYCODES
         .iter()
@@ -150,8 +169,6 @@ fn wait_modifiers_clear(max_wait: Duration) -> Result<(), String> {
     }
 }
 
-/// Split UTF-16 code units into batches of at most `max_batch`, never splitting a
-/// high/low surrogate pair (`0xD800..=0xDBFF` + `0xDC00..=0xDFFF`).
 pub fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
     let step = max_batch.max(2);
     let mut out = Vec::new();
@@ -171,7 +188,7 @@ pub fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
     out
 }
 
-fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
+pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
     if target.pid <= 0 {
         return Err(String::from("no application had focus — not typing"));
     }
@@ -211,20 +228,149 @@ fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Type `text` into the validated `target` application using Unicode `CGEvent`s.
-pub fn insert(text: &str, target: &Target) -> Result<usize, String> {
+/// Explicitly copy `text` to the general macOS pasteboard (used by History Copy
+/// and "Copy Last Dictation").
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let _guard = CLIPBOARD_LOCK.lock().map_err(|_| String::from("clipboard lock poisoned"))?;
+    let owned = text.to_owned();
+    let write = move || -> bool {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ns = NSString::from_str(&owned);
+        pb.setString_forType(&ns, unsafe { NSPasteboardTypeString })
+    };
+    let ok = if MainThreadMarker::new().is_some() {
+        write()
+    } else {
+        let mut res = false;
+        DispatchQueue::main().exec_sync(|| {
+            res = write();
+        });
+        res
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(String::from("could not write text to macOS clipboard"))
+    }
+}
+
+/// Atomically on the main thread: verify the pasteboard is empty or plain UTF-8
+/// text exclusively, and if so write `text` with transient/concealed markers.
+/// Returns `Ok(true)` if written, `Ok(false)` if rich/non-text content was preserved.
+fn try_write_transient_if_plain(text: &str) -> Result<bool, String> {
+    let owned = text.to_owned();
+    let op = move || -> Result<bool, String> {
+        let pb = NSPasteboard::generalPasteboard();
+        if let Some(items) = pb.pasteboardItems() {
+            if items.count() > 1 {
+                return Ok(false);
+            }
+            if items.count() == 1 {
+                let item = items.objectAtIndex(0);
+                let types = item.types();
+                for i in 0..types.count() {
+                    let t = types.objectAtIndex(i).to_string();
+                    let allowed = t == "public.utf8-plain-text"
+                        || t == "NSStringPboardType"
+                        || t == "public.utf16-plain-text"
+                        || t == "public.utf16-external-plain-text"
+                        || t == "org.nspasteboard.TransientType"
+                        || t == "org.nspasteboard.ConcealedType"
+                        || t == "org.nspasteboard.AutoGeneratedType";
+                    if !allowed {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        pb.clearContents();
+        let transient = NSString::from_str("org.nspasteboard.TransientType");
+        let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+        let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeString }, &transient, &concealed]);
+        unsafe { pb.declareTypes_owner(&types, None) };
+        let ns = NSString::from_str(&owned);
+        let ok = pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
+        let empty = NSString::from_str("");
+        let _ = pb.setString_forType(&empty, &transient);
+        let _ = pb.setString_forType(&empty, &concealed);
+        if ok {
+            Ok(true)
+        } else {
+            Err(String::from("could not write pasteboard"))
+        }
+    };
+    if MainThreadMarker::new().is_some() {
+        op()
+    } else {
+        let mut res = Err(String::from("main thread dispatch failed"));
+        DispatchQueue::main().exec_sync(|| {
+            res = op();
+        });
+        res
+    }
+}
+
+fn post_cmd_v(target: &Target) -> Result<(), String> {
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .ok_or_else(|| String::from("could not create CGEventSource for paste"))?;
+    let marker = inject_marker();
+    let down = CGEvent::new_keyboard_event(Some(&source), KC_V, true)
+        .ok_or_else(|| String::from("could not allocate Cmd+V down event"))?;
+    let up = CGEvent::new_keyboard_event(Some(&source), KC_V, false)
+        .ok_or_else(|| String::from("could not allocate Cmd+V up event"))?;
+
+    CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
+    CGEvent::set_flags(Some(&up), CGEventFlags::MaskCommand);
+    CGEvent::set_integer_value_field(Some(&down), CGEventField::EventSourceUserData, marker);
+    CGEvent::set_integer_value_field(Some(&up), CGEventField::EventSourceUserData, marker);
+
+    CGEvent::post_to_pid(target.pid, Some(&down));
+    CGEvent::post_to_pid(target.pid, Some(&up));
+    thread::sleep(Duration::from_millis(20));
+    Ok(())
+}
+
+/// Deliver `text` according to `mode`. Returns `(units_sent, used_fallback_note)`.
+pub fn deliver(
+    text: &str,
+    target: &Target,
+    mode: DeliveryMode,
+) -> Result<(usize, Option<&'static str>), String> {
     if text.is_empty() {
-        return Ok(0);
+        return Ok((0, None));
     }
     if !super::permissions::accessibility_trusted(false) {
         return Err(String::from(
             "Accessibility permission is required to type into other applications",
         ));
     }
-
     wait_modifiers_clear(MODIFIER_WAIT)?;
     validate_target(target, 0)?;
 
+    if mode == DeliveryMode::ClipboardPaste {
+        let _guard = CLIPBOARD_LOCK.lock().map_err(|_| String::from("clipboard lock poisoned"))?;
+        validate_target(target, 0)?;
+        if !try_write_transient_if_plain(text)? {
+            // Preserve rich/non-text clipboard data by falling back to direct typing.
+            drop(_guard);
+            let n = insert_direct_validated(text, target)?;
+            return Ok((n, Some("kept rich clipboard; typed directly")));
+        }
+        validate_target(target, 0)?;
+        post_cmd_v(target)?;
+        return Ok((text.encode_utf16().count(), Some("pasted")));
+    }
+
+    let n = insert_direct_validated(text, target)?;
+    Ok((n, None))
+}
+
+pub fn insert(text: &str, target: &Target) -> Result<usize, String> {
+    deliver(text, target, DeliveryMode::DirectType).map(|(n, _)| n)
+}
+
+fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String> {
     let source = CGEventSource::new(CGEventSourceStateID::Private)
         .ok_or_else(|| String::from("could not create CGEventSource for typing"))?;
     let marker = inject_marker();
@@ -261,7 +407,6 @@ pub fn insert(text: &str, target: &Target) -> Result<usize, String> {
         thread::sleep(BATCH_PAUSE);
     }
 
-    // Keep unused import lint quiet if c_void isn't referenced directly.
     let _ = std::ptr::null::<c_void>();
     thread::sleep(Duration::from_millis(15));
     Ok(sent)
@@ -273,7 +418,6 @@ mod tests {
 
     #[test]
     fn batch_utf16_respects_20_unit_limit_and_keeps_surrogates_intact() {
-        // 19 ASCII + 1 emoji (2 UTF-16 units straddling index 19..21) + Persian with ZWNJ.
         let text = format!("{}😀 سلام\u{200c}دنیا hello", "a".repeat(19));
         let units: Vec<u16> = text.encode_utf16().collect();
         let batches = batch_utf16(&units, MAX_BATCH);

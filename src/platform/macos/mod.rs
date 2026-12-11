@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // macOS platform integration and application entry point (`run_app`).
-//
-// Threading model:
-// - Thread 0 (main thread): owns `NSApplication`, `NSStatusBar` menu, floating
-//   `NSPanel`s, Home window, Settings/Onboarding window, `NSAlert`, and
-//   `IsSecureEventInputEnabled()`.
-// - `walkie-core` thread: owns `Pools`, `Detector`, `Config`, `ptt::record`,
-//   and dispatches UI refreshes onto `DispatchQueue::main()`.
-// - `walkie-macos-tap` thread: owns `kCGSessionEventTap` on a `CFRunLoop` plus
-//   the 200 ms watchdog timer.
 
 pub mod autostart;
 pub mod home;
@@ -19,6 +10,7 @@ pub mod inject;
 pub mod panels;
 pub mod permissions;
 pub mod settings;
+pub mod sound;
 pub mod tray;
 
 use std::fs::{self, File, OpenOptions};
@@ -34,17 +26,22 @@ use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply,
+    NSApplicationTerminateReply, NSWorkspace,
 };
-use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString, NSURL};
 
+use crate::ai_polish;
 use crate::app::{Cmd, Event, LogRow, Ptt, Settings, View};
 use crate::capture;
 use crate::config::{self, Config};
+use crate::history::HistoryStore;
 use crate::langs::{self, Detector, Pools};
 use crate::platform::macos::hotkey::{Chord, Hook};
-use crate::ptt::{self, Utterance};
+use crate::platform::macos::sound::Cue;
+use crate::polish::{self, PolishOptions, SnippetRule, VocabRule};
+use crate::ptt::{self, End, Utterance};
 use crate::sysinfo::physical_cores;
+use crate::update::{self, UpdateCheck};
 
 const USAGE: &str = "\
 Walkie — hold to talk (macOS)
@@ -52,8 +49,8 @@ Walkie — hold to talk (macOS)
 USAGE:
     Walkie [OPTIONS]
 
-    Starts resident in the menu bar: the shortcut works from any application,
-    and spoken words are typed at the cursor when you release the shortcut.
+    Starts resident in the menu bar: hold your shortcut (or double-tap for
+    Hands-Free mode) from any app, speak, and Walkie types at your cursor.
 
 OPTIONS (override the config file for this run only):
     --models <DIR>      folder holding the model files
@@ -117,7 +114,6 @@ impl Args {
         let mut i = 0;
         while i < argv.len() {
             let flag = argv[i].as_str();
-            // macOS LaunchServices sometimes passes `-psn_0_...` to bundled apps.
             if flag.starts_with("-psn_") {
                 i += 1;
                 continue;
@@ -182,14 +178,11 @@ impl Args {
 
 fn find_models() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    // 1. macOS .app bundle Resources/models
     let bundle = NSBundle::mainBundle();
     if let Some(res) = bundle.resourcePath() {
         candidates.push(PathBuf::from(res.to_string()).join("models"));
     }
-    // 2. Working directory
     candidates.push(PathBuf::from("models"));
-    // 3. Executable directory and up to 4 parents (covers target/release & bundle MacOS)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(macos_dir) = exe.parent()
             && let Some(contents_dir) = macos_dir.parent()
@@ -213,8 +206,6 @@ fn find_models() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("models"))
 }
 
-/// Exclusive non-blocking advisory lock held for process lifetime to enforce
-/// single-instance execution per user account.
 struct InstanceLock(#[allow(dead_code)] File);
 
 fn acquire_instance_lock() -> Result<Option<InstanceLock>, String> {
@@ -240,7 +231,6 @@ fn acquire_instance_lock() -> Result<Option<InstanceLock>, String> {
     Ok(Some(InstanceLock(file)))
 }
 
-/// Display a native `NSAlert` safely on the main thread.
 pub fn show_alert(title: &str, body: &str, error: bool) {
     let title = title.to_owned();
     let body = body.to_owned();
@@ -264,6 +254,16 @@ pub fn show_alert(title: &str, body: &str, error: bool) {
     } else {
         DispatchQueue::main().exec_async(run);
     }
+}
+
+pub fn open_browser_url(url_str: &str) {
+    let owned = url_str.to_owned();
+    DispatchQueue::main().exec_async(move || {
+        let ns = NSString::from_str(&owned);
+        if let Some(url) = NSURL::URLWithString(&ns) {
+            NSWorkspace::sharedWorkspace().openURL(&url);
+        }
+    });
 }
 
 struct AppDelegateIvars {
@@ -351,7 +351,6 @@ pub fn run_app() -> ExitCode {
         show_alert("Could not save configuration", &e, true);
     }
 
-    // Apply one-run CLI overrides without mutating `persisted_cfg`.
     let mut cfg = persisted_cfg.clone();
     if let Some(pack) = args.pack.clone() {
         cfg.start_pack = Some(pack);
@@ -467,7 +466,18 @@ struct CoreApp {
     tx: Sender<Event>,
     downloading: Option<String>,
     download_progress: Option<(String, u64, u64)>,
-    log: Vec<LogRow>,
+    history: HistoryStore,
+    update_status: Option<String>,
+    session_seq: u64,
+}
+
+fn lang_lock_from_mode(mode: &str) -> Option<String> {
+    let m = mode.trim();
+    if m.is_empty() || m.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(m.to_ascii_lowercase())
+    }
 }
 
 fn run_core_loop(
@@ -496,9 +506,8 @@ fn run_core_loop(
             });
     }
 
-    let mut hook: Option<Hook> = try_start_hook(chord, &hook_tx);
+    let mut hook: Option<Hook> = try_start_hook(chord, cfg.hands_free_double_tap, &hook_tx);
 
-    // Download the small spoken-language detector once if not bundled/present.
     if detector.is_none() {
         let worker = tx.clone();
         let _ = thread::Builder::new().name(String::from("walkie-detector")).spawn(move || {
@@ -514,6 +523,11 @@ fn run_core_loop(
         });
     }
 
+    let history = HistoryStore::load(
+        cfg.history_enabled,
+        cfg.store_raw_text,
+        cfg.history_retention_days,
+    );
     let ptt_cfg = ptt::Config {
         beam: cfg.beam,
         blocks_ms: cfg.blocks_ms,
@@ -521,6 +535,7 @@ fn run_core_loop(
         max_hold_s: cfg.max_hold_s,
         live: cfg.is_realtime(),
         start_pack: cfg.start_pack.clone(),
+        lang_lock: lang_lock_from_mode(&cfg.lang_mode),
     };
     let mut app = CoreApp {
         live: cfg.is_realtime(),
@@ -531,19 +546,19 @@ fn run_core_loop(
         tx: tx.clone(),
         downloading: None,
         download_progress: None,
-        log: Vec::new(),
+        history,
+        update_status: None,
+        session_seq: 0,
     };
 
     let initial_status = if hook.is_some() { "Ready" } else { "Permissions needed" };
     let initial_detail = if hook.is_some() {
-        format!("Hold {} and speak", app.chord.describe())
+        format!("Hold {} and speak (tap twice for Hands-Free)", app.chord.describe())
     } else {
         String::from("Grant Accessibility in Settings to arm your global shortcut")
     };
     publish(&pools, &app, initial_status, &initial_detail, detector.is_some());
 
-    // Interactive first launch shows the Shortcut Onboarding screen; background
-    // launches keep `onboarding_done == false` so the next interactive launch asks.
     if !args.background {
         if !app.persisted_cfg.onboarding_done {
             open_settings_window(&app, true);
@@ -557,13 +572,13 @@ fn run_core_loop(
         let event = match queued.pop() {
             Some(e) => e,
             None => {
-                // When waiting for Accessibility permission, poll every 2 s so
-                // flipping the macOS toggle arms Walkie immediately without restart.
                 if hook.is_none() {
                     match rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(e) => e,
                         Err(RecvTimeoutError::Timeout) => {
-                            if let Some(h) = try_start_hook(app.chord, &hook_tx) {
+                            if let Some(h) =
+                                try_start_hook(app.chord, app.cfg.hands_free_double_tap, &hook_tx)
+                            {
                                 hook = Some(h);
                                 settings::refresh_permissions();
                                 publish(
@@ -588,9 +603,8 @@ fn run_core_loop(
         };
 
         match event {
-            Event::Ptt(Ptt::Up | Ptt::Cancel) => continue,
+            Event::Ptt(Ptt::Up | Ptt::Cancel | Ptt::PendingGap | Ptt::HandsFree) => continue,
             Event::Ptt(Ptt::Down) => {
-                // Ensure microphone permission is granted before opening capture.
                 if permissions::microphone_status() != permissions::MicStatus::Authorized {
                     publish(
                         &pools,
@@ -603,41 +617,58 @@ fn run_core_loop(
                     continue;
                 }
 
+                app.session_seq = app.session_seq.wrapping_add(1);
+                let session_id = app.session_seq;
+
                 let target = inject::snapshot_target();
+                let badge = if let Some(ref locked) = app.ptt_cfg.lang_lock {
+                    if pools.pack_for_installed(locked, "").is_some() {
+                        locked.as_str()
+                    } else {
+                        "AUTO"
+                    }
+                } else {
+                    "AUTO"
+                };
+                panels::set_lang_badge(badge);
                 panels::show_pill();
                 tray::set_active(true);
+                sound::play(Cue::Start, app.cfg.sound_cues);
                 publish(
                     &pools,
                     &app,
                     "Listening…",
-                    &format!("Release {} to write it", app.chord.describe()),
+                    &format!("Release {} to write it · Esc cancels", app.chord.describe()),
                     detector.is_some(),
                 );
 
                 let mut deferred: Vec<Event> = Vec::new();
                 let mut quit_requested = false;
-                let mut cancelled = false;
+                let sound_enabled = app.cfg.sound_cues;
                 let utterance = ptt::record(
                     &mut pools,
                     &app.ptt_cfg,
                     detector.as_ref(),
                     || loop {
                         match rx.try_recv() {
-                            Ok(Event::Ptt(Ptt::Up)) => return ptt::Signal::Stop,
-                            Ok(Event::Ptt(Ptt::Cancel)) => {
-                                cancelled = true;
-                                return ptt::Signal::Stop;
+                            Ok(Event::Ptt(Ptt::PendingGap)) => return ptt::Signal::HoldGap,
+                            Ok(Event::Ptt(Ptt::HandsFree)) => {
+                                panels::set_hands_free(true);
+                                sound::play(Cue::HandsFree, sound_enabled);
+                                return ptt::Signal::ResumeFromGap;
                             }
+                            Ok(Event::Ptt(Ptt::Up)) => return ptt::Signal::Stop,
+                            Ok(Event::Ptt(Ptt::Cancel)) => return ptt::Signal::Cancel,
                             Ok(Event::Ptt(Ptt::Down)) => {}
                             Ok(Event::Cmd(Cmd::Quit)) => {
                                 quit_requested = true;
-                                return ptt::Signal::Stop;
+                                return ptt::Signal::Cancel;
                             }
                             Ok(other) => deferred.push(other),
                             Err(mpsc::TryRecvError::Empty) => return ptt::Signal::Continue,
                             Err(mpsc::TryRecvError::Disconnected) => {
                                 quit_requested = true;
-                                return ptt::Signal::Stop;
+                                return ptt::Signal::Cancel;
                             }
                         }
                     },
@@ -657,43 +688,71 @@ fn run_core_loop(
                 if quit_requested {
                     break;
                 }
-                if cancelled {
-                    publish(
-                        &pools,
-                        &app,
-                        "Ready",
-                        "Dictation cancelled (shortcut interrupted or Secure Input active)",
-                        detector.is_some(),
-                    );
-                    queued.extend(deferred.into_iter().rev());
-                    continue;
-                }
 
                 match utterance {
+                    Ok(u) if u.end == End::Cancelled => {
+                        sound::play(Cue::Cancel, app.cfg.sound_cues);
+                        publish(
+                            &pools,
+                            &app,
+                            "Ready",
+                            "Dictation cancelled",
+                            detector.is_some(),
+                        );
+                    }
                     Ok(u) => {
+                        if matches!(u.end, End::Capped | End::DeviceLost) {
+                            hotkey::notify_session_ended();
+                        }
                         if app.cfg.start_pack.as_deref() != Some(u.pack.as_str()) {
                             app.cfg.start_pack = Some(u.pack.clone());
                             app.persisted_cfg.start_pack = Some(u.pack.clone());
                             app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
                             let _ = config::save(&app.persisted_cfg);
                         }
-                        let (detail, typed) = deliver(&u, &target, args.dry_run, &app.cfg);
-                        if !u.text.trim().is_empty() {
-                            app.log.push(LogRow {
-                                lang: langs::label(&u.lang).to_owned(),
-                                words: u.words,
-                                spoke_s: u.held_ms / 1000.0,
-                                wrote_ms: u.release_to_text_ms,
-                                ok: typed,
-                            });
-                            if app.log.len() > 200 {
-                                let drain = app.log.len() - 200;
-                                app.log.drain(..drain);
-                            }
+                        let (detail, typed, final_text, style, ai_note) =
+                            process_and_deliver(&u, session_id, &target, args.dry_run, &app.cfg);
+
+                        if typed {
+                            sound::play(Cue::Stop, app.cfg.sound_cues);
+                        } else if !u.text.trim().is_empty() {
+                            sound::play(Cue::Cancel, app.cfg.sound_cues);
                         }
-                        publish(&pools, &app, "Ready", &detail, detector.is_some());
+
+                        // Persist only non-empty, non-dry-run, non-protected utterances.
+                        let is_protected = detail.contains("Secure Event Input");
+                        if !args.dry_run && !is_protected && !final_text.trim().is_empty() {
+                            let note = if let Some(n) = ai_note {
+                                n
+                            } else if !typed {
+                                detail.clone()
+                            } else {
+                                String::new()
+                            };
+                            app.history.record(
+                                target.app_name.clone(),
+                                target.category,
+                                langs::label(&u.lang).to_owned(),
+                                style,
+                                &u.text,
+                                final_text,
+                                u.words,
+                                u.held_ms / 1000.0,
+                                u.release_to_text_ms,
+                                typed,
+                                note,
+                            );
+                        }
+                        let status = if u.end == End::DeviceLost {
+                            "Microphone disconnected"
+                        } else {
+                            "Ready"
+                        };
+                        publish(&pools, &app, status, &detail, detector.is_some());
                     }
                     Err(e) => {
+                        hotkey::notify_session_ended();
+                        sound::play(Cue::Cancel, app.cfg.sound_cues);
                         publish(&pools, &app, "Could not record", &e, detector.is_some());
                     }
                 }
@@ -737,14 +796,36 @@ fn run_core_loop(
                     publish(&pools, &app, "Ready", &detail, detector.is_some());
                 }
             }
+            Event::UpdateChecked(res) => match res {
+                Ok(UpdateCheck::UpToDate { current }) => {
+                    app.update_status = Some(format!("Up to date (v{current})"));
+                    publish(&pools, &app, "Ready", "Walkie is up to date", detector.is_some());
+                }
+                Ok(UpdateCheck::Available { current, latest, url }) => {
+                    app.update_status = Some(format!("Update available: {latest} (current v{current})"));
+                    open_browser_url(&url);
+                    publish(
+                        &pools,
+                        &app,
+                        "Update available",
+                        &format!("Walkie {latest} is available — opened GitHub Releases"),
+                        detector.is_some(),
+                    );
+                }
+                Err(e) => {
+                    app.update_status = Some(format!("Update check failed: {e}"));
+                    publish(&pools, &app, "Ready", "Could not check for updates", detector.is_some());
+                }
+            },
             Event::Cmd(cmd) => match cmd {
                 Cmd::Quit => break,
                 Cmd::OpenHome => home::show(app.tx.clone()),
-                Cmd::OpenLanguages => home::open_languages(app.tx.clone()),
+                Cmd::OpenHistory => home::open_tab(app.tx.clone(), 1),
+                Cmd::OpenLanguages => home::open_tab(app.tx.clone(), 5),
                 Cmd::OpenSettings => open_settings_window(&app, false),
                 Cmd::RecheckPermissions => {
                     if hook.is_none() {
-                        hook = try_start_hook(app.chord, &hook_tx);
+                        hook = try_start_hook(app.chord, app.cfg.hands_free_double_tap, &hook_tx);
                     }
                     settings::refresh_permissions();
                     let status = if hook.is_some() { "Ready" } else { "Permissions needed" };
@@ -754,6 +835,175 @@ fn run_core_loop(
                         String::from("Grant Accessibility in Settings to arm your global shortcut")
                     };
                     publish(&pools, &app, status, &detail, detector.is_some());
+                }
+                Cmd::CopyText(text) => {
+                    let detail = match inject::copy_to_clipboard(&text) {
+                        Ok(()) => "Copied dictation to clipboard",
+                        Err(_) => "Could not copy to clipboard",
+                    };
+                    publish(&pools, &app, "Ready", detail, detector.is_some());
+                }
+                Cmd::CopyLast => {
+                    let detail = match app.history.last_text() {
+                        Some(last) => match inject::copy_to_clipboard(last) {
+                            Ok(()) => "Copied last dictation to clipboard",
+                            Err(_) => "Could not copy to clipboard",
+                        },
+                        None => "No dictation to copy yet",
+                    };
+                    publish(&pools, &app, "Ready", detail, detector.is_some());
+                }
+                Cmd::DeleteHistory(id) => {
+                    let detail = match app.history.delete(id) {
+                        Ok(_) => String::from("History entry removed"),
+                        Err(e) => format!("Could not update history file: {e}"),
+                    };
+                    publish(&pools, &app, "Ready", &detail, detector.is_some());
+                }
+                Cmd::ClearHistory => {
+                    let detail = match app.history.clear() {
+                        Ok(()) => String::from("History cleared"),
+                        Err(e) => format!("Could not clear history file: {e}"),
+                    };
+                    publish(&pools, &app, "Ready", &detail, detector.is_some());
+                }
+                Cmd::SetHistoryPolicy { enabled, store_raw, retention_days } => {
+                    app.cfg.history_enabled = enabled;
+                    app.cfg.store_raw_text = store_raw;
+                    app.cfg.history_retention_days = retention_days;
+                    app.persisted_cfg.history_enabled = enabled;
+                    app.persisted_cfg.store_raw_text = store_raw;
+                    app.persisted_cfg.history_retention_days = retention_days;
+                    app.history.set_policy(enabled, store_raw, retention_days);
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(
+                        &pools,
+                        &app,
+                        "Ready",
+                        if enabled {
+                            "Local disk history enabled"
+                        } else {
+                            "Local disk history paused (session-only)"
+                        },
+                        detector.is_some(),
+                    );
+                }
+                Cmd::SetLatinize(on) => {
+                    app.cfg.latinize_english_terms = on;
+                    app.persisted_cfg.latinize_english_terms = on;
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", "English Latinization updated", detector.is_some());
+                }
+                Cmd::ToggleVocabPack(id) => {
+                    if let Some(pos) = app.cfg.enabled_vocab_packs.iter().position(|x| x == &id) {
+                        app.cfg.enabled_vocab_packs.remove(pos);
+                    } else {
+                        app.cfg.enabled_vocab_packs.push(id);
+                    }
+                    app.persisted_cfg.enabled_vocab_packs = app.cfg.enabled_vocab_packs.clone();
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", "Vocabulary packs updated", detector.is_some());
+                }
+                Cmd::AddVocab { from, to } => {
+                    let f = from.trim().to_owned();
+                    let t = to.trim().to_owned();
+                    if !f.is_empty() && !t.is_empty() {
+                        app.cfg.custom_vocab.push(VocabRule { from: f, to: t, enabled: true });
+                        app.persisted_cfg.custom_vocab = app.cfg.custom_vocab.clone();
+                        let _ = config::save(&app.persisted_cfg);
+                        publish(&pools, &app, "Ready", "Vocabulary rule added", detector.is_some());
+                    }
+                }
+                Cmd::RemoveVocab(idx) => {
+                    if idx < app.cfg.custom_vocab.len() {
+                        app.cfg.custom_vocab.remove(idx);
+                        app.persisted_cfg.custom_vocab = app.cfg.custom_vocab.clone();
+                        let _ = config::save(&app.persisted_cfg);
+                        publish(&pools, &app, "Ready", "Vocabulary rule removed", detector.is_some());
+                    }
+                }
+                Cmd::AddSnippet { trigger, expansion } => {
+                    let tr = trigger.trim().to_owned();
+                    let ex = expansion.trim().to_owned();
+                    if !tr.is_empty() && !ex.is_empty() {
+                        app.cfg.snippets.push(SnippetRule { trigger: tr, expansion: ex, enabled: true });
+                        app.persisted_cfg.snippets = app.cfg.snippets.clone();
+                        let _ = config::save(&app.persisted_cfg);
+                        publish(&pools, &app, "Ready", "Snippet added", detector.is_some());
+                    }
+                }
+                Cmd::RemoveSnippet(idx) => {
+                    if idx < app.cfg.snippets.len() {
+                        app.cfg.snippets.remove(idx);
+                        app.persisted_cfg.snippets = app.cfg.snippets.clone();
+                        let _ = config::save(&app.persisted_cfg);
+                        publish(&pools, &app, "Ready", "Snippet removed", detector.is_some());
+                    }
+                }
+                Cmd::SetAppStyle { category, style } => {
+                    app.cfg.styles.set(category, style);
+                    app.persisted_cfg.styles.set(category, style);
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(
+                        &pools,
+                        &app,
+                        "Ready",
+                        &format!("{} style set to {}", category.short_label(), style.label()),
+                        detector.is_some(),
+                    );
+                }
+                Cmd::SetLangMode(mode) => {
+                    app.cfg.lang_mode = mode.clone();
+                    app.persisted_cfg.lang_mode = mode.clone();
+                    app.ptt_cfg.lang_lock = lang_lock_from_mode(&mode);
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", &format!("Language mode: {mode}"), detector.is_some());
+                }
+                Cmd::SetTheme(theme) => {
+                    app.cfg.theme = theme;
+                    app.persisted_cfg.theme = theme;
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", &format!("Theme: {}", theme.label()), detector.is_some());
+                }
+                Cmd::SetDeliveryMode(mode) => {
+                    app.cfg.delivery_mode = mode;
+                    app.persisted_cfg.delivery_mode = mode;
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", mode.label(), detector.is_some());
+                }
+                Cmd::SetHandsFree(on) => {
+                    app.cfg.hands_free_double_tap = on;
+                    app.persisted_cfg.hands_free_double_tap = on;
+                    hotkey::set_hands_free(on);
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", "Hands-Free double-tap updated", detector.is_some());
+                }
+                Cmd::SetSoundCues(on) => {
+                    app.cfg.sound_cues = on;
+                    app.persisted_cfg.sound_cues = on;
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", "Sound cues updated", detector.is_some());
+                }
+                Cmd::SaveAiPolish(ai) => {
+                    if ai.enabled
+                        && let Err(e) = ai_polish::validate_endpoint(&ai)
+                    {
+                        show_alert("Invalid AI Polish endpoint", &e, true);
+                        continue;
+                    }
+                    app.cfg.ai_polish = (*ai).clone();
+                    app.persisted_cfg.ai_polish = *ai;
+                    let _ = config::save(&app.persisted_cfg);
+                    publish(&pools, &app, "Ready", "AI Polish settings saved", detector.is_some());
+                }
+                Cmd::CheckUpdates => {
+                    app.update_status = Some(String::from("Checking GitHub Releases…"));
+                    publish(&pools, &app, "Ready", "Checking for updates…", detector.is_some());
+                    let worker = app.tx.clone();
+                    let _ = thread::Builder::new().name(String::from("walkie-update")).spawn(move || {
+                        let res = update::check_latest();
+                        let _ = worker.send(Event::UpdateChecked(res));
+                    });
                 }
                 Cmd::ToggleLive => {
                     app.live = !app.live;
@@ -807,6 +1057,15 @@ fn run_core_loop(
                     app.cfg.set_realtime(next.live);
                     app.persisted_cfg.set_realtime(next.live);
                     app.ptt_cfg.live = next.live;
+                    app.cfg.hands_free_double_tap = next.hands_free_double_tap;
+                    app.persisted_cfg.hands_free_double_tap = next.hands_free_double_tap;
+                    hotkey::set_hands_free(next.hands_free_double_tap);
+                    app.cfg.delivery_mode = next.delivery_mode;
+                    app.persisted_cfg.delivery_mode = next.delivery_mode;
+                    app.cfg.sound_cues = next.sound_cues;
+                    app.persisted_cfg.sound_cues = next.sound_cues;
+                    app.cfg.latinize_english_terms = next.latinize_english_terms;
+                    app.persisted_cfg.latinize_english_terms = next.latinize_english_terms;
                     tray::set_live(next.live);
                     if next.autostart != autostart::is_enabled() {
                         match autostart::set(next.autostart) {
@@ -823,7 +1082,7 @@ fn run_core_loop(
                     }
                     let _ = config::save(&app.persisted_cfg);
                     if hook.is_none() {
-                        hook = try_start_hook(app.chord, &hook_tx);
+                        hook = try_start_hook(app.chord, app.cfg.hands_free_double_tap, &hook_tx);
                     }
                     publish(
                         &pools,
@@ -867,6 +1126,15 @@ fn run_core_loop(
                     if let Err(e) = langs::remove(&file) {
                         show_alert(&format!("Could not remove {file}"), &e, true);
                     }
+                    // If locked language's pack was removed, gracefully fall back to auto.
+                    if let Some(ref locked) = app.ptt_cfg.lang_lock
+                        && pools.pack_for_installed(locked, "").is_none()
+                    {
+                        app.cfg.lang_mode = String::from("auto");
+                        app.persisted_cfg.lang_mode = String::from("auto");
+                        app.ptt_cfg.lang_lock = None;
+                        let _ = config::save(&app.persisted_cfg);
+                    }
                     publish(&pools, &app, "Ready", "Language removed", detector.is_some());
                 }
             },
@@ -876,11 +1144,11 @@ fn run_core_loop(
     drop(hook);
 }
 
-fn try_start_hook(chord: Chord, tx: &Sender<Ptt>) -> Option<Hook> {
+fn try_start_hook(chord: Chord, hands_free: bool, tx: &Sender<Ptt>) -> Option<Hook> {
     if !permissions::accessibility_trusted(false) {
         return None;
     }
-    hotkey::spawn(chord, tx.clone()).ok()
+    hotkey::spawn(chord, hands_free, tx.clone()).ok()
 }
 
 fn open_settings_window(app: &CoreApp, onboarding: bool) {
@@ -889,6 +1157,10 @@ fn open_settings_window(app: &CoreApp, onboarding: bool) {
         chord: app.cfg.chord.clone(),
         live: app.live,
         autostart: autostart::is_enabled(),
+        hands_free_double_tap: app.cfg.hands_free_double_tap,
+        delivery_mode: app.cfg.delivery_mode,
+        sound_cues: app.cfg.sound_cues,
+        latinize_english_terms: app.cfg.latinize_english_terms,
     };
     let devices = capture::devices().unwrap_or_default();
     settings::open(app.tx.clone(), values, devices, onboarding);
@@ -898,6 +1170,18 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
     let installed: Vec<String> = pools.installed_packs().iter().map(|p| p.file.to_owned()).collect();
     let removable: Vec<String> =
         installed.iter().filter(|f| langs::dir().join(f).exists()).cloned().collect();
+    let entries = app.history.entries();
+    let log: Vec<LogRow> = entries
+        .iter()
+        .map(|e| LogRow {
+            lang: e.lang.clone(),
+            words: e.words,
+            spoke_s: e.spoke_s,
+            wrote_ms: e.wrote_ms,
+            ok: e.ok,
+        })
+        .collect();
+    let devices = capture::devices().unwrap_or_default();
     let view = View {
         status: status.to_owned(),
         detail: detail.to_owned(),
@@ -908,32 +1192,112 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
         installed,
         removable,
         download: app.download_progress.clone(),
-        log: app.log.clone(),
+        log,
         permission_note: permissions::missing_summary(),
+        history: entries.to_vec(),
+        weekly: app.history.weekly_stats(),
+        history_enabled: app.cfg.history_enabled,
+        store_raw_text: app.cfg.store_raw_text,
+        retention_days: app.cfg.history_retention_days,
+        latinize_english_terms: app.cfg.latinize_english_terms,
+        enabled_vocab_packs: app.cfg.enabled_vocab_packs.clone(),
+        custom_vocab: app.cfg.custom_vocab.clone(),
+        snippets: app.cfg.snippets.clone(),
+        styles: app.cfg.styles.clone(),
+        ai_polish: app.cfg.ai_polish.clone(),
+        lang_mode: app.cfg.lang_mode.clone(),
+        theme: app.cfg.theme,
+        delivery_mode: app.cfg.delivery_mode,
+        hands_free_double_tap: app.cfg.hands_free_double_tap,
+        sound_cues: app.cfg.sound_cues,
+        update_status: app.update_status.clone(),
+        device: app.cfg.device.clone(),
+        devices,
     };
     home::refresh(view);
 }
 
-fn deliver(u: &Utterance, target: &inject::Target, dry_run: bool, cfg: &Config) -> (String, bool) {
+fn process_and_deliver(
+    u: &Utterance,
+    session_id: u64,
+    target: &inject::Target,
+    dry_run: bool,
+    cfg: &Config,
+) -> (String, bool, String, polish::WritingStyle, Option<String>) {
+    let style = cfg.styles.get(target.category);
     if u.text.is_empty() {
-        return (format!("{} — nothing heard, try again", langs::label(&u.lang)), false);
+        return (
+            format!("{} — nothing heard, try again", langs::label(&u.lang)),
+            false,
+            String::new(),
+            style,
+            None,
+        );
     }
-    let mut text = u.text.clone();
+
+    let opts = PolishOptions {
+        style,
+        category: target.category,
+        latinize_english_terms: cfg.latinize_english_terms,
+        enabled_vocab_packs: &cfg.enabled_vocab_packs,
+        custom_vocab: &cfg.custom_vocab,
+        snippets: &cfg.snippets,
+    };
+    let offline = polish::apply_offline(&u.text, &opts);
+
+    // Keep `--dry-run` strictly local, and validate target BEFORE sending any
+    // text to an AI polish endpoint so protected/lost-focus targets never leak.
+    let mut ai_note: Option<String> = None;
+    let final_clean = if !dry_run && ai_polish::should_run(&cfg.ai_polish, style) {
+        if let Err(reason) = inject::validate_target(target, 0) {
+            return (
+                format!("{} — could not type: {reason} (saved in History for Copy)", langs::label(&u.lang)),
+                false,
+                offline,
+                style,
+                Some(reason),
+            );
+        }
+        match ai_polish::polish_bounded(session_id, &offline, style, target.category, &cfg.ai_polish) {
+            Ok(polished) => polished,
+            Err(reason) => {
+                ai_note = Some(reason);
+                offline
+            }
+        }
+    } else {
+        offline
+    };
+
+    let mut text = final_clean.clone();
     if cfg.trailing_space {
         text.push(' ');
     }
     if dry_run {
-        return (format!("{} · {text}", langs::label(&u.lang)), true);
+        return (format!("{} · {text}", langs::label(&u.lang)), true, final_clean, style, ai_note);
     }
-    match inject::insert(&text, target) {
-        Ok(n) => (
-            format!(
-                "{} · {n} unit(s) · {:.0} ms",
-                langs::label(&u.lang),
-                u.release_to_text_ms
-            ),
-            true,
+    match inject::deliver(&text, target, cfg.delivery_mode) {
+        Ok((n, note)) => {
+            let extra = note.map(|s| format!(" · {s}")).unwrap_or_default();
+            (
+                format!(
+                    "{} ({}) · {n} unit(s) · {:.0} ms{extra}",
+                    langs::label(&u.lang),
+                    target.app_name,
+                    u.release_to_text_ms
+                ),
+                true,
+                final_clean,
+                style,
+                ai_note,
+            )
+        }
+        Err(e) => (
+            format!("{} — could not type: {e} (saved in History for Copy)", langs::label(&u.lang)),
+            false,
+            final_clean,
+            style,
+            ai_note,
         ),
-        Err(e) => (format!("{} — could not type: {e}", langs::label(&u.lang)), false),
     }
 }

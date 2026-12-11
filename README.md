@@ -12,9 +12,12 @@ Hold a shortcut in any application, speak naturally in Persian, English, or any 
 - **Persian & English Out of the Box** — Ships with the `en-fa` model, Silero VAD, and spoken language detector bundled.
 - **11 One-Click Downloadable Language Packs** — Add Russian/Ukrainian, Chinese, Spanish/Portuguese, French/German, Arabic, Indonesian/Malay, Hindi/Marathi/Urdu, Turkish/Azerbaijani, Khmer, Hebrew, or Dutch/Italian directly inside the app (every download is pinned to a commit and verified via SHA-256).
 - **Automatic Spoken Language Detection** — No need to switch keyboard layouts or pick a language before speaking; Walkie detects the spoken language from your audio automatically.
-- **Live Preview & Native RTL Support** — Shows a non-activating floating recording pill and optional live preview card with native bidirectional layout for Persian (RTL) and English (LTR).
-- **Customizable Push-to-Talk Shortcut** — Choose or record your preferred keyboard chord, single modifier key (such as `RightOpt` / `RightCtrl`), or side mouse button (`Mouse4` / `Mouse5`). First interactive launch guides you through setting up your shortcut.
-- **Native Desktop Experience** — Win32 tray + Direct/GDI+ UI on Windows x64; native AppKit menu bar + `CGEventTap` + floating `NSPanel` HUD on macOS Apple Silicon (macOS 13+).
+- **Hold-to-Talk + Double-Tap Hands-Free** — Hold your shortcut (including **`Fn` / Globe** on macOS, `RightOpt`, `RightCmd`, chords, or `Mouse4`/`Mouse5`) for quick replies, or **tap twice quickly** to latch Hands-Free recording for long dictations. Press **`Esc`** anytime to cancel and discard.
+- **Smart Persian/English Tech Text (`Vocabulary Packs` & `Snippets`)** — One-click toggleable vocabulary packs (**AI & LLMs**, **Software, Git & DevOps**, **Brands, Apps & Formats**, **Everyday Tech Loanwords**) automatically convert English proper nouns & technical terms to Latin script (`GitHub`, `GPT`, `Opus`, `Skill`, `repo`, ...) while preserving Persian plurals (`Skill‌ها`, `bug‌ها`) and fixing Persian half-spaces (`می‌تونیم`, `نمی‌دونم`) — 100% offline with zero latency. Add personal custom vocabulary rules and voice snippets too.
+- **Per-App Writing Styles (`As spoken` / `Clean` / `Formal`)** — Automatically detects the active app category (**Email**, **Messaging**, **Documents & Notes**, **Code & IDEs**, **Terminals**, **Everything else**) and applies your chosen style. Optional opt-in AI Polish supports local **Ollama** (loopback HTTP) or your own **OpenAI-compatible HTTPS API** (via environment variable — zero plaintext keys on disk).
+- **Searchable Local History & Weekly Stats** — View recent dictations, search & filter by app category, copy any dictation with one click, and track weekly word count & words/min locally. Persistent disk storage (`history.json`) is strictly opt-in.
+- **Language Lock or Auto-Detect** — Automatically detects spoken language via `tinylid`, or lock directly to Persian (`fa`), English (`en`), or any installed pack to skip re-decoding.
+- **Native Desktop Experience** — Modern Sidebar UI on macOS Apple Silicon (macOS 13+, System/Light/Dark appearance, CoreText RTL/LTR preview, floating HUD pill, subtle sound cues, safe plain-text clipboard paste option) and native Win32 experience on Windows x64.
 
 ---
 
@@ -50,7 +53,7 @@ Grab the latest pre-built binaries from the [**GitHub Releases**](https://github
 | Platform | Default Shortcut | Supported Triggers |
 |---|---|---|
 | **Windows** | `Ctrl+Alt+D` | Modifier + key, single modifier (`RightCtrl`, `RightAlt`, `RightWin`), `Mouse3`–`Mouse5` |
-| **macOS** | `Ctrl+Opt+D` | Modifier + key, single modifier (`RightOpt`, `RightCmd`, `RightCtrl`), `Mouse3`–`Mouse5` |
+| **macOS** | `Ctrl+Opt+D` | Modifier + key, single key (`Fn` / Globe, `RightOpt`, `RightCmd`, `RightCtrl`), `Mouse3`–`Mouse5` |
 
 Run `Walkie --help` for optional CLI overrides (`--chord`, `--mode realtime|release`, `--device`, `--beam`, `--threads`, `--dry-run`, `--background`).
 

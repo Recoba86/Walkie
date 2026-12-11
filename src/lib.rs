@@ -19,17 +19,22 @@
 // ones that are here, and tinylid, which hears the language so the person does not
 // have to say it.
 
+pub mod ai_polish;
 pub mod app;
 pub mod capture;
 pub mod config;
 pub mod engine;
+pub mod gesture;
+pub mod history;
 pub mod langs;
+pub mod polish;
 pub mod ptt;
 pub mod report;
 pub mod resample;
 pub mod ring;
 pub mod sysinfo;
 pub mod text;
+pub mod update;
 pub mod wav;
 
 // Platform pieces (Win32 on Windows, AppKit/CoreGraphics on macOS). Kept out of

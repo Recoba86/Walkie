@@ -21,20 +21,24 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLKHF_LOWER_IL_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetTimer,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
 
 pub use crate::app::Ptt;
+use crate::gesture::{GestureAction, GestureReducer};
+
+const VK_ESCAPE: u16 = 0x1B;
 
 /// Virtual-key codes this module cares about by name.
 const VK_SHIFT: u16 = 0x10;
@@ -387,8 +391,9 @@ struct State {
     /// inside low-level hook callbacks.
     chord: AtomicU32,
     armed: AtomicBool,
-    /// Bumped whenever key state must be reset (pause/resume), read by the hook
-    /// thread on the next event.
+    hands_free: AtomicBool,
+    /// Bumped whenever key state must be reset (pause/resume/external end), read
+    /// by the hook thread on the next event.
     reset_gen: AtomicU64,
 }
 
@@ -397,6 +402,7 @@ struct HookLocal {
     active_chord: Option<Chord>,
     swallowed_mouse: u16,
     seen_gen: u64,
+    gesture: GestureReducer,
 }
 
 impl Default for HookLocal {
@@ -406,7 +412,31 @@ impl Default for HookLocal {
             active_chord: None,
             swallowed_mouse: 0,
             seen_gen: 0,
+            gesture: GestureReducer::new(false),
         }
+    }
+}
+
+fn action_to_ptt(act: GestureAction) -> Ptt {
+    match act {
+        GestureAction::Start => Ptt::Down,
+        GestureAction::PendingGap => Ptt::PendingGap,
+        GestureAction::LockHandsFree => Ptt::HandsFree,
+        GestureAction::Finish => Ptt::Up,
+        GestureAction::Cancel => Ptt::Cancel,
+    }
+}
+
+pub fn set_hands_free(enabled: bool) {
+    if let Some(state) = STATE.get() {
+        state.hands_free.store(enabled, Ordering::Release);
+    }
+}
+
+pub fn notify_session_ended() {
+    if let Some(state) = STATE.get() {
+        state.reset_gen.fetch_add(1, Ordering::AcqRel);
+        state.armed.store(false, Ordering::Release);
     }
 }
 
@@ -430,7 +460,7 @@ pub fn set_paused(paused: bool) {
             state.reset_gen.fetch_add(1, Ordering::AcqRel);
             let was_armed = state.armed.swap(false, Ordering::AcqRel);
             if was_armed {
-                let _ = state.tx.send(Ptt::Up);
+                let _ = state.tx.send(Ptt::Cancel);
             }
         }
     } else {
@@ -470,11 +500,11 @@ impl Drop for Hook {
 
 /// Install the hook and start its message pump. Returns once the hook is
 /// installed, so a failure is reported before the caller claims to be listening.
-pub fn spawn(chord: Chord, tx: Sender<Ptt>) -> Result<Hook, String> {
+pub fn spawn(chord: Chord, hands_free: bool, tx: Sender<Ptt>) -> Result<Hook, String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
     let handle = thread::Builder::new()
         .name(String::from("walkie-hook"))
-        .spawn(move || pump(chord, tx, ready_tx))
+        .spawn(move || pump(chord, hands_free, tx, ready_tx))
         .map_err(|e| format!("could not start the hook thread: {e}"))?;
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(thread_id)) => Ok(Hook { thread_id, handle: Some(handle) }),
@@ -486,12 +516,13 @@ pub fn spawn(chord: Chord, tx: Sender<Ptt>) -> Result<Hook, String> {
     }
 }
 
-fn pump(chord: Chord, tx: Sender<Ptt>, ready: Sender<Result<u32, String>>) {
+fn pump(chord: Chord, hands_free: bool, tx: Sender<Ptt>, ready: Sender<Result<u32, String>>) {
     if STATE
         .set(State {
             tx,
             chord: AtomicU32::new(chord.to_bits()),
             armed: AtomicBool::new(false),
+            hands_free: AtomicBool::new(hands_free),
             reset_gen: AtomicU64::new(0),
         })
         .is_err()
@@ -500,14 +531,10 @@ fn pump(chord: Chord, tx: Sender<Ptt>, ready: Sender<Result<u32, String>>) {
         return;
     }
 
-    // Force creation of this thread's Win32 message queue before reporting ready
-    // so an immediate `PostThreadMessageW(WM_QUIT)` in `Hook::drop` cannot race.
     let mut msg = MSG::default();
     unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
     let thread_id = unsafe { GetCurrentThreadId() };
 
-    // SAFETY: the callbacks only touch STATE/LOCAL and return; both hooks are
-    // tied to this thread's message queue by the null module handle and thread 0.
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL as i32, Some(callback), std::ptr::null_mut(), 0) };
     if hook.is_null() {
         let code = unsafe { GetLastError() };
@@ -518,19 +545,32 @@ fn pump(chord: Chord, tx: Sender<Ptt>, ready: Sender<Result<u32, String>>) {
         )));
         return;
     }
-    // The mouse hook is installed with the keyboard one: a side button on the
-    // mouse is a shortcut a person can hold as easily as a chord, and it must not
-    // also act in the window behind it. A failure here is not fatal — the keyboard
-    // chord still works.
     let mouse =
         unsafe { SetWindowsHookExW(WH_MOUSE_LL as i32, Some(mouse_callback), std::ptr::null_mut(), 0) };
+    let timer_id = unsafe { SetTimer(std::ptr::null_mut(), 0, 50, None) };
     let _ = ready.send(Ok(thread_id));
 
     loop {
-        // SAFETY: standard Win32 message pump on the thread that installed the hook.
         let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
         if got == 0 || got == -1 {
             break;
+        }
+        if msg.message == WM_TIMER
+            && let Some(state) = STATE.get()
+        {
+            let ptt = LOCAL.with(|cell| {
+                let mut local = cell.borrow_mut();
+                sync_local(&mut local, state);
+                let act = local.gesture.on_tick(Instant::now());
+                if matches!(act, Some(GestureAction::Finish)) {
+                    local.active_chord = None;
+                    state.armed.store(false, Ordering::Release);
+                }
+                act.map(action_to_ptt)
+            });
+            if let Some(ev) = ptt {
+                let _ = state.tx.send(ev);
+            }
         }
         unsafe {
             TranslateMessage(&msg);
@@ -538,9 +578,10 @@ fn pump(chord: Chord, tx: Sender<Ptt>, ready: Sender<Result<u32, String>>) {
         }
     }
 
-    // SAFETY: both handles came from SetWindowsHookExW above and are not used
-    // after this.
     unsafe {
+        if timer_id != 0 {
+            KillTimer(std::ptr::null_mut(), timer_id);
+        }
         if !mouse.is_null() {
             UnhookWindowsHookEx(mouse);
         }
@@ -557,11 +598,15 @@ fn is_physically_down(vk: u16) -> bool {
 }
 
 fn sync_local(local: &mut HookLocal, state: &State) {
+    local
+        .gesture
+        .set_hands_free_enabled(state.hands_free.load(Ordering::Acquire));
     let generation = state.reset_gen.load(Ordering::Acquire);
     if local.seen_gen != generation {
         local.down = [false; 256];
         local.active_chord = None;
         local.swallowed_mouse = 0;
+        local.gesture.reset(false);
         local.seen_gen = generation;
     }
 }
@@ -611,24 +656,36 @@ fn apply_transition(
     pressed: bool,
     phys_down: impl Fn(u16) -> bool,
 ) -> Option<Ptt> {
+    let now = Instant::now();
     let slot = (vk & 0xff) as usize;
     if pressed {
         local.down[slot] = true;
-        if !armed.load(Ordering::Acquire) && configured.matches(&local.down) {
+        if configured.matches(&local.down) {
             if !reconcile_modifiers(configured, vk, &mut local.down, phys_down) {
                 return None;
             }
-            local.active_chord = Some(configured);
-            armed.store(true, Ordering::Release);
-            return Some(Ptt::Down);
+            if let Some(act) = local.gesture.on_chord_down(now) {
+                if matches!(act, GestureAction::Start | GestureAction::LockHandsFree) {
+                    local.active_chord = Some(configured);
+                    armed.store(true, Ordering::Release);
+                } else if matches!(act, GestureAction::Finish) {
+                    local.active_chord = None;
+                    armed.store(false, Ordering::Release);
+                }
+                return Some(action_to_ptt(act));
+            }
         }
     } else {
         local.down[slot] = false;
         let active = local.active_chord.unwrap_or(configured);
-        if armed.load(Ordering::Acquire) && active.is_member(vk) {
-            local.active_chord = None;
-            armed.store(false, Ordering::Release);
-            return Some(Ptt::Up);
+        if active.is_member(vk)
+            && let Some(act) = local.gesture.on_chord_up(now)
+        {
+            if matches!(act, GestureAction::Finish) {
+                local.active_chord = None;
+                armed.store(false, Ordering::Release);
+            }
+            return Some(action_to_ptt(act));
         }
     }
     None
@@ -691,13 +748,36 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     };
     if let Some((vk, pressed)) = event {
         let configured = current_chord(state);
-        let ptt = LOCAL.with(|cell| {
+        let (ptt, swallow) = LOCAL.with(|cell| {
             let mut local = cell.borrow_mut();
             sync_local(&mut local, state);
-            apply_transition(&mut local, configured, &state.armed, vk, pressed, is_physically_down)
+            if vk == VK_ESCAPE
+                && (local.gesture.is_active() || local.gesture.is_swallowing_escape())
+                && configured.vk != VK_ESCAPE
+            {
+                let (act, sup) = local.gesture.on_escape(pressed);
+                if act.is_some() {
+                    local.active_chord = None;
+                    state.armed.store(false, Ordering::Release);
+                }
+                (act.map(action_to_ptt), sup)
+            } else {
+                let ptt = apply_transition(
+                    &mut local,
+                    configured,
+                    &state.armed,
+                    vk,
+                    pressed,
+                    is_physically_down,
+                );
+                (ptt, false)
+            }
         });
         if let Some(ptt) = ptt {
             let _ = state.tx.send(ptt);
+        }
+        if swallow {
+            return 1;
         }
     }
     chain(wparam, lparam)
@@ -850,6 +930,7 @@ mod tests {
     #[test]
     fn names_round_trip() {
         assert_eq!(Chord::parse("shift+f9").expect("parses").describe(), "Shift+F9");
+        assert_eq!(Chord::parse("ctrl+esc").expect("parses").describe(), "Ctrl+Esc");
         assert_eq!(Chord::parse("ctrl+alt+space").expect("parses").describe(), "Ctrl+Alt+Space");
         assert_eq!(Chord::parse("win+1").expect("parses").describe(), "Win+1");
     }

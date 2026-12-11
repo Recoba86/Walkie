@@ -2,10 +2,9 @@
 //
 // Native macOS Settings & First-Run Shortcut Onboarding window.
 //
-// On first interactive launch (`!onboarding_done`), opens in onboarding mode so
-// the user can confirm the default `Ctrl+Opt+D` shortcut, pick a preset, or
-// record their own custom shortcut — plus grant Microphone and Accessibility
-// permissions right from the same screen.
+// Supports `Fn` (Globe), `RightOpt`, `RightCmd`, chords, and Mouse3–5, plus
+// Double-Tap Hands-Free, Delivery mode, Sound cues, English Latinization,
+// Microphone picker, and live Microphone / Accessibility permissions.
 
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::Sender;
@@ -15,22 +14,23 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSPopUpButton, NSTextField, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSPopUpButton, NSTextField, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use crate::app::{Cmd, Event, Settings};
+use crate::config::DeliveryMode;
 use crate::platform::macos::hotkey::{self, CaptureOutcome, Chord};
 use crate::platform::macos::permissions::{self, MicStatus};
 
-const WIN_W: f64 = 520.0;
-const WIN_H: f64 = 520.0;
+const WIN_W: f64 = 540.0;
+const WIN_H: f64 = 610.0;
 
 const PRESETS: &[(&str, &str)] = &[
     ("Ctrl + Opt + D (Default)", "ctrl+opt+d"),
+    ("Fn / Globe (single key — disable macOS Emoji on Fn)", "fn"),
     ("Right Option (single key)", "rightopt"),
     ("Right Command (single key)", "rightcmd"),
     ("Ctrl + Shift + Space", "ctrl+shift+space"),
@@ -102,7 +102,7 @@ define_class!(
                             }
                             CaptureOutcome::NeedsModifier => {
                                 state.chord_hint.setStringValue(&NSString::from_str(
-                                    "Needs a modifier (e.g. Ctrl+Opt+D), RightOpt/RightCmd, or Mouse3–5.",
+                                    "Needs a modifier (e.g. Ctrl+Opt+D), Fn/RightOpt/RightCmd, or Mouse3–5.",
                                 ));
                             }
                         }
@@ -137,10 +137,12 @@ define_class!(
                         state
                             .chord_field
                             .setStringValue(&NSString::from_str(&chord.describe()));
-                        state.chord_hint.setStringValue(&NSString::from_str(&format!(
-                            "Selected preset: {}",
-                            chord.describe()
-                        )));
+                        let hint = if *cfg_str == "fn" {
+                            "Selected Fn: set System Settings → Keyboard → Press 🌐 key to → Do Nothing."
+                        } else {
+                            "Preset selected — click Save to apply."
+                        };
+                        state.chord_hint.setStringValue(&NSString::from_str(hint));
                     }
                 });
             }
@@ -215,12 +217,24 @@ define_class!(
                 };
                 let live = state.live_check.state() == NSControlStateValueOn;
                 let autostart = state.autostart_check.state() == NSControlStateValueOn;
+                let hands_free_double_tap = state.hands_free_check.state() == NSControlStateValueOn;
+                let sound_cues = state.sound_check.state() == NSControlStateValueOn;
+                let latinize_english_terms = state.latinize_check.state() == NSControlStateValueOn;
+                let delivery_mode = if state.delivery_popup.indexOfSelectedItem() == 1 {
+                    DeliveryMode::ClipboardPaste
+                } else {
+                    DeliveryMode::DirectType
+                };
 
                 let _ = self.ivars().tx.send(Event::Cmd(Cmd::ApplySettings(Box::new(Settings {
                     device,
                     chord: parsed.config_string(),
                     live,
                     autostart,
+                    hands_free_double_tap,
+                    delivery_mode,
+                    sound_cues,
+                    latinize_english_terms,
                 }))));
                 state.window.orderOut(None);
             });
@@ -249,6 +263,10 @@ struct SettingsState {
     preset_popup: Retained<NSPopUpButton>,
     chord_hint: Retained<NSTextField>,
     mic_popup: Retained<NSPopUpButton>,
+    delivery_popup: Retained<NSPopUpButton>,
+    hands_free_check: Retained<NSButton>,
+    latinize_check: Retained<NSButton>,
+    sound_check: Retained<NSButton>,
     live_check: Retained<NSButton>,
     autostart_check: Retained<NSButton>,
     mic_perm_lbl: Retained<NSTextField>,
@@ -309,7 +327,6 @@ fn make_btn(
     b
 }
 
-/// Open the Settings / First-Run Onboarding window on the main thread.
 pub fn open(tx: Sender<Event>, values: Settings, devices: Vec<String>, onboarding: bool) {
     DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else { return };
@@ -321,21 +338,20 @@ pub fn open(tx: Sender<Event>, values: Settings, devices: Vec<String>, onboardin
             let guard = cell.borrow();
             let Some(state) = guard.as_ref() else { return };
 
-            // Populate values
             if onboarding {
                 state.window.setTitle(&NSString::from_str("Welcome to Walkie"));
                 state
                     .header_title
-                    .setStringValue(&NSString::from_str("Choose Your Hold-to-Talk Shortcut"));
+                    .setStringValue(&NSString::from_str("Set Up Your Hold-to-Talk Shortcut"));
                 state.header_sub.setStringValue(&NSString::from_str(
-                    "Hold your shortcut in any app to speak, then release to type. You can change it anytime in Settings.",
+                    "Hold your shortcut to speak, or tap twice quickly for Hands-Free mode. Change anytime in Settings.",
                 ));
                 state.save_btn.setTitle(&NSString::from_str("Save & Start Walkie"));
             } else {
-                state.window.setTitle(&NSString::from_str("Walkie Settings"));
-                state.header_title.setStringValue(&NSString::from_str("Walkie Settings"));
+                state.window.setTitle(&NSString::from_str("Walkie Shortcut & Permissions"));
+                state.header_title.setStringValue(&NSString::from_str("Shortcut & Permissions"));
                 state.header_sub.setStringValue(&NSString::from_str(
-                    "Configure your shortcut, microphone, behavior, and macOS permissions.",
+                    "Record or pick your push-to-talk shortcut, microphone, delivery mode, and macOS permissions.",
                 ));
                 state.save_btn.setTitle(&NSString::from_str("Save"));
             }
@@ -345,7 +361,7 @@ pub fn open(tx: Sender<Event>, values: Settings, devices: Vec<String>, onboardin
                 .unwrap_or_else(|_| values.chord.clone());
             state.chord_field.setStringValue(&NSString::from_str(&shown_chord));
             state.chord_hint.setStringValue(&NSString::from_str(
-                "Click Record Shortcut, choose a preset, or type a chord (e.g. Ctrl+Opt+D, RightOpt, Mouse4).",
+                "Click Record Shortcut, choose a preset (including Fn / RightOpt / Mouse4), or type a chord.",
             ));
             state.preset_popup.selectItemAtIndex(0);
 
@@ -363,6 +379,25 @@ pub fn open(tx: Sender<Event>, values: Settings, devices: Vec<String>, onboardin
             }
             state.mic_popup.selectItemAtIndex(selected_idx);
 
+            state.delivery_popup.selectItemAtIndex(match values.delivery_mode {
+                DeliveryMode::DirectType => 0,
+                DeliveryMode::ClipboardPaste => 1,
+            });
+            state.hands_free_check.setState(if values.hands_free_double_tap {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            state.latinize_check.setState(if values.latinize_english_terms {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            state.sound_check.setState(if values.sound_cues {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
             state.live_check.setState(if values.live {
                 NSControlStateValueOn
             } else {
@@ -423,31 +458,24 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*target)));
-    if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
-        window.setAppearance(Some(&dark));
-    }
-    window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.09, 0.09, 0.115, 1.0,
-    )));
     window.center();
 
     let root = NSView::initWithFrame(mtm.alloc(), rect);
-    let white = NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.96, 0.98, 1.0);
-    let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.68, 0.74, 1.0);
-    let accent = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.48, 0.18, 1.0);
+    let primary = NSColor::labelColor();
+    let muted = NSColor::secondaryLabelColor();
+    let accent = NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.44, 0.14, 1.0);
 
-    // Header
     let header_title = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 48.0), NSSize::new(WIN_W - 48.0, 24.0)),
-        "Walkie Settings",
+        NSRect::new(NSPoint::new(24.0, WIN_H - 46.0), NSSize::new(WIN_W - 48.0, 24.0)),
+        "Shortcut & Permissions",
         17.0,
         true,
-        &white,
+        &primary,
     );
     let header_sub = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 86.0), NSSize::new(WIN_W - 48.0, 34.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 84.0), NSSize::new(WIN_W - 48.0, 34.0)),
         "",
         12.0,
         false,
@@ -460,7 +488,7 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
     // Section 1: Shortcut
     let s1 = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 120.0), NSSize::new(240.0, 20.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 116.0), NSSize::new(260.0, 20.0)),
         "Hold-to-Talk Shortcut",
         13.0,
         true,
@@ -470,14 +498,14 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let chord_field = NSTextField::initWithFrame(
         mtm.alloc(),
-        NSRect::new(NSPoint::new(24.0, WIN_H - 154.0), NSSize::new(220.0, 26.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 148.0), NSSize::new(230.0, 26.0)),
     );
     chord_field.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
     root.addSubview(&chord_field);
 
     let record_btn = make_btn(
         mtm,
-        NSRect::new(NSPoint::new(254.0, WIN_H - 156.0), NSSize::new(242.0, 30.0)),
+        NSRect::new(NSPoint::new(264.0, WIN_H - 150.0), NSSize::new(252.0, 30.0)),
         "Record Shortcut…",
         &target,
         sel!(onRecordShortcut:),
@@ -486,7 +514,7 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let preset_lbl = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 190.0), NSSize::new(110.0, 20.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 184.0), NSSize::new(100.0, 20.0)),
         "Quick preset:",
         12.0,
         false,
@@ -496,7 +524,7 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let preset_popup = NSPopUpButton::initWithFrame_pullsDown(
         mtm.alloc(),
-        NSRect::new(NSPoint::new(124.0, WIN_H - 194.0), NSSize::new(372.0, 26.0)),
+        NSRect::new(NSPoint::new(124.0, WIN_H - 188.0), NSSize::new(392.0, 26.0)),
         false,
     );
     preset_popup.addItemWithTitle(&NSString::from_str("Choose a preset shortcut…"));
@@ -511,7 +539,7 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let chord_hint = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 234.0), NSSize::new(WIN_W - 48.0, 34.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 226.0), NSSize::new(WIN_W - 48.0, 34.0)),
         "",
         11.5,
         false,
@@ -520,11 +548,11 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
     chord_hint.setMaximumNumberOfLines(2);
     root.addSubview(&chord_hint);
 
-    // Section 2: Microphone & Behavior
+    // Section 2: Audio, Delivery & Behavior
     let s2 = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 266.0), NSSize::new(240.0, 20.0)),
-        "Microphone & Behavior",
+        NSRect::new(NSPoint::new(24.0, WIN_H - 256.0), NSSize::new(260.0, 20.0)),
+        "Audio, Typing & Behavior",
         13.0,
         true,
         &accent,
@@ -533,41 +561,67 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let mic_lbl = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 296.0), NSSize::new(90.0, 20.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 286.0), NSSize::new(96.0, 20.0)),
         "Microphone:",
         12.5,
         false,
-        &white,
+        &primary,
     );
     root.addSubview(&mic_lbl);
 
     let mic_popup = NSPopUpButton::initWithFrame_pullsDown(
         mtm.alloc(),
-        NSRect::new(NSPoint::new(124.0, WIN_H - 300.0), NSSize::new(372.0, 26.0)),
+        NSRect::new(NSPoint::new(124.0, WIN_H - 290.0), NSSize::new(392.0, 26.0)),
         false,
     );
     root.addSubview(&mic_popup);
 
-    let live_check = NSButton::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(24.0, WIN_H - 334.0), NSSize::new(360.0, 22.0)),
+    let del_lbl = make_label(
+        mtm,
+        NSRect::new(NSPoint::new(24.0, WIN_H - 320.0), NSSize::new(96.0, 20.0)),
+        "Text delivery:",
+        12.5,
+        false,
+        &primary,
     );
-    live_check.setButtonType(NSButtonType::Switch);
-    live_check.setTitle(&NSString::from_str("Show live preview while speaking"));
-    root.addSubview(&live_check);
+    root.addSubview(&del_lbl);
 
-    let autostart_check = NSButton::initWithFrame(
+    let delivery_popup = NSPopUpButton::initWithFrame_pullsDown(
         mtm.alloc(),
-        NSRect::new(NSPoint::new(24.0, WIN_H - 362.0), NSSize::new(360.0, 22.0)),
+        NSRect::new(NSPoint::new(124.0, WIN_H - 324.0), NSSize::new(392.0, 26.0)),
+        false,
     );
-    autostart_check.setButtonType(NSButtonType::Switch);
-    autostart_check.setTitle(&NSString::from_str("Start Walkie at login"));
-    root.addSubview(&autostart_check);
+    delivery_popup.addItemWithTitle(&NSString::from_str(DeliveryMode::DirectType.label()));
+    delivery_popup.addItemWithTitle(&NSString::from_str(DeliveryMode::ClipboardPaste.label()));
+    root.addSubview(&delivery_popup);
+
+    let make_chk = |y: f64, title: &str| {
+        let b = NSButton::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(24.0, y), NSSize::new(480.0, 22.0)),
+        );
+        b.setButtonType(NSButtonType::Switch);
+        b.setTitle(&NSString::from_str(title));
+        root.addSubview(&b);
+        b
+    };
+
+    let hands_free_check = make_chk(
+        WIN_H - 356.0,
+        "Double-tap shortcut to latch Hands-Free mode (Esc cancels)",
+    );
+    let latinize_check = make_chk(
+        WIN_H - 382.0,
+        "Convert English tech terms & proper nouns to Latin (GitHub, GPT, Skill…)",
+    );
+    let sound_check = make_chk(WIN_H - 408.0, "Play subtle sound cues on start / finish / cancel");
+    let live_check = make_chk(WIN_H - 434.0, "Show live preview card while speaking");
+    let autostart_check = make_chk(WIN_H - 460.0, "Start Walkie at login");
 
     // Section 3: macOS Permissions
     let s3 = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 398.0), NSSize::new(260.0, 20.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 494.0), NSSize::new(260.0, 20.0)),
         "macOS Permissions",
         13.0,
         true,
@@ -577,16 +631,16 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let mic_perm_lbl = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 426.0), NSSize::new(320.0, 20.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 522.0), NSSize::new(330.0, 20.0)),
         "Microphone: checking…",
         12.0,
         false,
-        &white,
+        &primary,
     );
     root.addSubview(&mic_perm_lbl);
     let mic_btn = make_btn(
         mtm,
-        NSRect::new(NSPoint::new(352.0, WIN_H - 430.0), NSSize::new(144.0, 26.0)),
+        NSRect::new(NSPoint::new(364.0, WIN_H - 526.0), NSSize::new(152.0, 26.0)),
         "Grant / Settings",
         &target,
         sel!(onGrantMic:),
@@ -595,26 +649,25 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let ax_perm_lbl = make_label(
         mtm,
-        NSRect::new(NSPoint::new(24.0, WIN_H - 458.0), NSSize::new(320.0, 20.0)),
+        NSRect::new(NSPoint::new(24.0, WIN_H - 552.0), NSSize::new(330.0, 20.0)),
         "Accessibility: checking…",
         12.0,
         false,
-        &white,
+        &primary,
     );
     root.addSubview(&ax_perm_lbl);
     let ax_btn = make_btn(
         mtm,
-        NSRect::new(NSPoint::new(352.0, WIN_H - 462.0), NSSize::new(144.0, 26.0)),
+        NSRect::new(NSPoint::new(364.0, WIN_H - 556.0), NSSize::new(152.0, 26.0)),
         "Grant / Settings",
         &target,
         sel!(onGrantAx:),
     );
     root.addSubview(&ax_btn);
 
-    // Footer buttons
     let recheck_btn = make_btn(
         mtm,
-        NSRect::new(NSPoint::new(24.0, 18.0), NSSize::new(142.0, 30.0)),
+        NSRect::new(NSPoint::new(24.0, 16.0), NSSize::new(148.0, 30.0)),
         "Recheck Permissions",
         &target,
         sel!(onRecheck:),
@@ -623,7 +676,7 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let cancel_btn = make_btn(
         mtm,
-        NSRect::new(NSPoint::new(258.0, 18.0), NSSize::new(84.0, 30.0)),
+        NSRect::new(NSPoint::new(272.0, 16.0), NSSize::new(84.0, 30.0)),
         "Cancel",
         &target,
         sel!(onCancel:),
@@ -632,7 +685,7 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
 
     let save_btn = make_btn(
         mtm,
-        NSRect::new(NSPoint::new(348.0, 18.0), NSSize::new(148.0, 30.0)),
+        NSRect::new(NSPoint::new(362.0, 16.0), NSSize::new(154.0, 30.0)),
         "Save",
         &target,
         sel!(onSave:),
@@ -652,6 +705,10 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
         preset_popup,
         chord_hint,
         mic_popup,
+        delivery_popup,
+        hands_free_check,
+        latinize_check,
+        sound_check,
         live_check,
         autostart_check,
         mic_perm_lbl,

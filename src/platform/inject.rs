@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Text insertion: `SendInput` with `KEYEVENTF_UNICODE`, one INPUT pair per UTF-16
-// code unit, exactly as §9.2 specifies.
-//
-// Unicode injection is chosen because it is what a keyboard would produce: the
-// target application lays out Persian, English and mixed text with its own bidi
-// engine, and the clipboard is never touched (so a transcript never reaches
-// Windows clipboard history). Surrogate pairs are kept intact in the same batch
-// so supplementary Unicode characters are never split across `SendInput` calls.
+// Windows text delivery:
+// - Direct Unicode `SendInput` (`KEYEVENTF_UNICODE`, default) with surrogate-safe
+//   batching, modifier-clear verification, top-level `HWND` + child `hwndFocus`
+//   (`GetGUIThreadInfo`) revalidation, and UIPI integrity protection.
+// - Explicit opt-in `DeliveryMode::ClipboardPaste` (`Ctrl+V`): serialized behind
+//   a mutex, checks for rich/non-text clipboard formats (refusing overwrite and
+//   falling back to direct typing when rich items exist), sets advisory
+//   transient/no-history clipboard formats, revalidates target before write &
+//   paste, and intentionally avoids unsafe timed restoration of old data.
+// - Explicit `copy_to_clipboard` for History Copy and "Copy Last Dictation".
 
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,36 +20,41 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    SendInput,
+    SendInput, VK_CONTROL,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowThreadProcessId, HWND_MESSAGE,
+};
 
-/// Units per `SendInput` call. Slow message pumps drop characters typed faster
-/// than about 1 ms apart, so batches are small and separated by a sleep.
+use crate::config::DeliveryMode;
+use crate::polish::{self, AppCategory};
+
 const BATCH: usize = 24;
-/// Pause between batches, and after the last one before returning.
 const BATCH_PAUSE: Duration = Duration::from_millis(1);
-/// Maximum time to wait for chord modifier keys to be physically released so
-/// `SendInput` does not trigger shortcuts in the target app.
 const MODIFIER_WAIT: Duration = Duration::from_millis(200);
+const VK_V: u16 = 0x56;
+
+static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
 const MODIFIER_VKS: &[i32] = &[
-    0x10, // VK_SHIFT
-    0xA0, // VK_LSHIFT
-    0xA1, // VK_RSHIFT
-    0x11, // VK_CONTROL
-    0xA2, // VK_LCONTROL
-    0xA3, // VK_RCONTROL
-    0x12, // VK_MENU
-    0xA4, // VK_LMENU
-    0xA5, // VK_RMENU
-    0x5B, // VK_LWIN
-    0x5C, // VK_RWIN
+    0x10, 0xA0, 0xA1, // Shift
+    0x11, 0xA2, 0xA3, // Ctrl
+    0x12, 0xA4, 0xA5, // Alt
+    0x5B, 0x5C, // Win
 ];
 
 struct OwnedHandle(HANDLE);
@@ -58,28 +66,90 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// The window that has focus right now, as a raw handle.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub hwnd: isize,
+    pub focus_hwnd: isize,
+    pub app_name: String,
+    pub category: AppCategory,
+}
+
 pub fn foreground() -> isize {
-    // SAFETY: no arguments, returns a borrowed handle value.
     unsafe { GetForegroundWindow() as isize }
 }
 
-/// Wait briefly for held modifier keys from the PTT chord to release so
-/// `KEYEVENTF_UNICODE` keystrokes do not collide with `Ctrl`/`Alt`/`Win`.
-fn wait_modifiers_clear(max_wait: Duration) {
-    let deadline = Instant::now() + max_wait;
-    while Instant::now() < deadline {
-        let any_down = MODIFIER_VKS
-            .iter()
-            .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0);
-        if !any_down {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
+fn focused_control(hwnd: isize) -> isize {
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut pid: u32 = 0;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd as HWND, &mut pid) };
+    if tid == 0 {
+        return 0;
+    }
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    if unsafe { GetGUIThreadInfo(tid, &mut info) } != 0 {
+        info.hwndFocus as isize
+    } else {
+        0
     }
 }
 
-/// Read a process token's integrity-level RID (e.g. Medium = 0x2000, High = 0x3000).
+fn process_basename(hwnd: isize) -> String {
+    if hwnd == 0 {
+        return String::from("Unknown");
+    }
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd as HWND, &mut pid) };
+    if pid == 0 {
+        return String::from("Unknown");
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return String::from("Unknown");
+    }
+    let h = OwnedHandle(h);
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut len) } == 0 || len == 0 {
+        return String::from("Unknown");
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    full.rsplit(['\\', '/']).next().unwrap_or("Unknown").to_owned()
+}
+
+pub fn snapshot_target() -> Target {
+    let hwnd = foreground();
+    let focus_hwnd = focused_control(hwnd);
+    let app_name = process_basename(hwnd);
+    let category = polish::classify_app(&app_name, None);
+    Target { hwnd, focus_hwnd, app_name, category }
+}
+
+fn any_modifier_down() -> bool {
+    MODIFIER_VKS
+        .iter()
+        .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0)
+}
+
+fn wait_modifiers_clear(max_wait: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if !any_modifier_down() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if any_modifier_down() {
+        Err(String::from(
+            "a modifier key was still held after release — stopped so no shortcut fires",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn token_integrity_rid(process: HANDLE) -> Option<u32> {
     let mut token: HANDLE = std::ptr::null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
@@ -125,9 +195,6 @@ fn token_integrity_rid(process: HANDLE) -> Option<u32> {
     Some(unsafe { *rid_ptr })
 }
 
-/// Best-effort UIPI check: returns `true` only when the foreground window's
-/// process clearly runs at a higher integrity level than Walkie (e.g. Admin),
-/// where Windows silently drops `SendInput`.
 fn target_is_elevated_above_us(hwnd: isize) -> bool {
     let Some(self_rid) = token_integrity_rid(unsafe { GetCurrentProcess() }) else {
         return false;
@@ -139,17 +206,50 @@ fn target_is_elevated_above_us(hwnd: isize) -> bool {
     }
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
-        return false;
+        // Access denied on OpenProcess for a foreground app usually means elevated/protected.
+        return true;
     }
     let proc_handle = OwnedHandle(proc_handle);
     match token_integrity_rid(proc_handle.0) {
         Some(target_rid) => target_rid > self_rid,
-        None => false,
+        // Treat unreadable target integrity as protected rather than silently typing.
+        None => true,
     }
 }
 
-/// Split UTF-16 code units into batches of at most `max_batch`, never separating
-/// a high surrogate (`0xD800..=0xDBFF`) from its trailing low surrogate (`0xDC00..=0xDFFF`).
+pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
+    let now = foreground();
+    if now == 0 {
+        return Err(String::from("no window currently has focus — not typing"));
+    }
+    if target.hwnd != 0 && now != target.hwnd {
+        return Err(if sent == 0 {
+            String::from("the focused window changed while decoding — not typing")
+        } else {
+            format!("the focused window changed mid-typing after {sent} unit(s) — stopped")
+        });
+    }
+    if target.focus_hwnd != 0 {
+        let now_focus = focused_control(now);
+        if now_focus != target.focus_hwnd {
+            return Err(if sent == 0 {
+                String::from("the focused control changed inside the window — not typing")
+            } else {
+                format!("the focused control changed after {sent} unit(s) — stopped")
+            });
+        }
+    }
+    if target_is_elevated_above_us(now) {
+        return Err(String::from(
+            "the focused window is running as Administrator or protected, which blocks Walkie from typing into it",
+        ));
+    }
+    if any_modifier_down() {
+        return Err(String::from("a modifier key was pressed during typing — stopped"));
+    }
+    Ok(())
+}
+
 fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
     let step = max_batch.max(2);
     let mut out = Vec::new();
@@ -169,7 +269,6 @@ fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
     out
 }
 
-/// One `INPUT` pair: press then release, no virtual key, the code unit in `wScan`.
 fn unit(value: u16, keyup: bool) -> INPUT {
     let mut flags = KEYEVENTF_UNICODE;
     if keyup {
@@ -189,49 +288,221 @@ fn unit(value: u16, keyup: bool) -> INPUT {
     }
 }
 
-/// Type `text` into whatever window has focus, but only if it is still `expect`.
-///
-/// Returns the number of UTF-16 units sent. An error means nothing (or only part)
-/// was typed because focus moved, no window had focus, or the target window is
-/// elevated above Walkie (UIPI).
-pub fn insert(text: &str, expect: isize) -> Result<usize, String> {
+fn vk_input(vk: u16, keyup: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if keyup { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> bool {
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+    if hmem.is_null() {
+        return false;
+    }
+    let ptr = unsafe { GlobalLock(hmem) } as *mut u8;
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        GlobalUnlock(hmem);
+        !SetClipboardData(format, hmem).is_null()
+    }
+}
+
+/// Create a temporary message-only window owned by this thread so
+/// `OpenClipboard(owner)` + `EmptyClipboard` + `SetClipboardData` always has a
+/// valid non-NULL owner HWND (MSDN requirement).
+struct ClipboardOwner(HWND);
+impl ClipboardOwner {
+    fn create() -> Result<Self, String> {
+        let cls = wide_nul("STATIC");
+        let empty = wide_nul("");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                empty.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            Err(String::from("could not create message-only clipboard owner window"))
+        } else {
+            Ok(Self(hwnd))
+        }
+    }
+}
+impl Drop for ClipboardOwner {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+}
+
+/// Explicitly copy UTF-8 text to the Windows clipboard (used by History Copy).
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let _guard = CLIPBOARD_LOCK.lock().map_err(|_| String::from("clipboard lock poisoned"))?;
+    write_clipboard_locked(text, false, false).map(|_| ())
+}
+
+/// Atomically open the clipboard with a Walkie-owned HWND, inspect all formats
+/// via `EnumClipboardFormats` when `require_plain` is true, and write `text`.
+/// Returns `Ok(true)` if written, `Ok(false)` if rich non-text data was preserved.
+fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> Result<bool, String> {
+    let owner = ClipboardOwner::create()?;
+    let units = wide_nul(text);
+    let byte_slice =
+        unsafe { std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) };
+
+    let fmt_monitor =
+        unsafe { RegisterClipboardFormatW(wide_nul("ExcludeClipboardContentFromMonitorProcessing").as_ptr()) };
+    let fmt_history =
+        unsafe { RegisterClipboardFormatW(wide_nul("CanIncludeInClipboardHistory").as_ptr()) };
+
+    if unsafe { OpenClipboard(owner.0) } == 0 {
+        return Err(String::from("could not open Windows clipboard"));
+    }
+
+    if require_plain {
+        const CF_TEXT: u32 = 1;
+        const CF_OEMTEXT: u32 = 7;
+        const CF_LOCALE: u32 = 16;
+        let mut fmt = 0u32;
+        loop {
+            fmt = unsafe { EnumClipboardFormats(fmt) };
+            if fmt == 0 {
+                break;
+            }
+            let allowed = fmt == CF_UNICODETEXT as u32
+                || fmt == CF_TEXT
+                || fmt == CF_OEMTEXT
+                || fmt == CF_LOCALE
+                || (fmt_monitor != 0 && fmt == fmt_monitor)
+                || (fmt_history != 0 && fmt == fmt_history);
+            if !allowed {
+                unsafe { CloseClipboard() };
+                return Ok(false);
+            }
+        }
+    }
+
+    let ok = unsafe {
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err(String::from("EmptyClipboard failed"));
+        }
+        let placed = set_global_bytes(CF_UNICODETEXT as u32, byte_slice);
+        if placed && transient {
+            let zero: [u8; 4] = 0u32.to_le_bytes();
+            if fmt_monitor != 0 {
+                let _ = set_global_bytes(fmt_monitor, &zero);
+            }
+            if fmt_history != 0 {
+                let _ = set_global_bytes(fmt_history, &zero);
+            }
+        }
+        CloseClipboard();
+        placed
+    };
+    if ok {
+        Ok(true)
+    } else {
+        Err(String::from("SetClipboardData failed"))
+    }
+}
+
+fn send_ctrl_v() -> Result<(), String> {
+    let inputs = [
+        vk_input(VK_CONTROL, false),
+        vk_input(VK_V, false),
+        vk_input(VK_V, true),
+        vk_input(VK_CONTROL, true),
+    ];
+    let typed = unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+    };
+    if typed as usize != inputs.len() {
+        let code = unsafe { GetLastError() };
+        return Err(format!("SendInput Ctrl+V accepted {typed}/4 events (error {code})"));
+    }
+    thread::sleep(Duration::from_millis(20));
+    Ok(())
+}
+
+/// Deliver `text` into `target` using `mode`.
+pub fn deliver(
+    text: &str,
+    target: &Target,
+    mode: DeliveryMode,
+) -> Result<(usize, Option<&'static str>), String> {
     if text.is_empty() {
-        return Ok(0);
+        return Ok((0, None));
+    }
+    wait_modifiers_clear(MODIFIER_WAIT)?;
+    validate_target(target, 0)?;
+
+    if mode == DeliveryMode::ClipboardPaste {
+        let _guard = CLIPBOARD_LOCK.lock().map_err(|_| String::from("clipboard lock poisoned"))?;
+        validate_target(target, 0)?;
+        if !write_clipboard_locked(text, true, true)? {
+            drop(_guard);
+            let n = insert_direct_validated(text, target)?;
+            return Ok((n, Some("kept rich clipboard; typed directly")));
+        }
+        validate_target(target, 0)?;
+        send_ctrl_v()?;
+        return Ok((text.encode_utf16().count(), Some("pasted")));
     }
 
-    wait_modifiers_clear(MODIFIER_WAIT);
+    let n = insert_direct_validated(text, target)?;
+    Ok((n, None))
+}
 
-    let now = foreground();
-    if now == 0 {
-        return Err(String::from("no window currently has focus — not typing"));
-    }
-    if expect != 0 && now != expect {
-        return Err(format!(
-            "the focused window changed while decoding (was 0x{expect:x}, now 0x{now:x}) — \
-             not typing into a different application"
-        ));
-    }
-    if target_is_elevated_above_us(now) {
-        return Err(String::from(
-            "the focused window is running as Administrator, which blocks Walkie from typing into it",
-        ));
-    }
+pub fn insert(text: &str, expect: isize) -> Result<usize, String> {
+    let target = Target {
+        hwnd: expect,
+        focus_hwnd: 0,
+        app_name: String::new(),
+        category: AppCategory::Other,
+    };
+    deliver(text, &target, DeliveryMode::DirectType).map(|(n, _)| n)
+}
 
+fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String> {
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut sent = 0usize;
     for chunk in batch_utf16(&units, BATCH) {
-        let current = foreground();
-        if current == 0 || (expect != 0 && current != expect) || current != now {
-            return Err(format!(
-                "the focused window changed mid-typing after {sent} unit(s) — stopped"
-            ));
+        if sent > 0 {
+            validate_target(target, sent)?;
         }
         let mut inputs: Vec<INPUT> = Vec::with_capacity(chunk.len() * 2);
         for &value in chunk {
             inputs.push(unit(value, false));
             inputs.push(unit(value, true));
         }
-        // SAFETY: `inputs` is a valid, correctly sized INPUT array for the call.
         let typed = unsafe {
             SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
         };
@@ -246,8 +517,6 @@ pub fn insert(text: &str, expect: isize) -> Result<usize, String> {
         sent += chunk.len();
         thread::sleep(BATCH_PAUSE);
     }
-
-    // Give the target's message pump a moment with the last keystroke.
     thread::sleep(Duration::from_millis(20));
     Ok(sent)
 }
@@ -258,7 +527,6 @@ mod tests {
 
     #[test]
     fn batch_utf16_never_splits_surrogate_pairs() {
-        // 23 ASCII units + 1 emoji (2 UTF-16 code units at indices 23..25) + trailing text.
         let text = format!("{}😀 سلام", "a".repeat(23));
         let units: Vec<u16> = text.encode_utf16().collect();
         let batches = batch_utf16(&units, BATCH);

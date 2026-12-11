@@ -35,7 +35,18 @@ use crate::langs::{self, Detector, Pools};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Signal {
     Continue,
+    /// Short tap released: buffer incoming audio into `gap_buf` (do not push to
+    /// ASR yet) pending a possible second tap within 350 ms.
+    HoldGap,
+    /// Second tap latched Hands-Free: flush `gap_buf` into the active ASR
+    /// session and keep recording with a finite Hands-Free cap.
+    ResumeFromGap,
+    /// End recording normally and decode. If stopped while in `HoldGap`,
+    /// discards `gap_buf` so ASR finishes at the exact original key-up boundary.
     Stop,
+    /// Cancel recording immediately: close capture and discard without decoding,
+    /// polishing, delivering, or saving to history.
+    Cancel,
 }
 
 /// How long to wait between rings-empty polls. Not an audio block: it only bounds
@@ -54,6 +65,10 @@ pub struct Config {
     /// The model the session starts in: the one that wrote the last sentence, so
     /// the common case needs no second decode.
     pub start_pack: Option<String>,
+    /// Optional explicit language lock (`Some("fa")`, `Some("en")`, ...). When
+    /// set and covered by an installed pack, selects that pack before
+    /// `Session::new` and skips `tinylid` second-pass re-decode.
+    pub lang_lock: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +79,8 @@ pub enum End {
     Capped,
     /// The device stopped delivering audio.
     DeviceLost,
+    /// Interrupted or cancelled (`Esc`, Secure Event Input, tap timeout, quit).
+    Cancelled,
 }
 
 pub struct Utterance {
@@ -175,12 +192,42 @@ pub fn record(
     mut on_live: impl FnMut(&str),
     mut on_level: impl FnMut(f32),
 ) -> Result<Utterance, String> {
-    let start = pools
-        .start_pack(cfg.start_pack.as_deref())
-        .ok_or_else(|| String::from("no language model is installed"))?;
+    let locked = cfg
+        .lang_lock
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+
+    let (start, locked_active) = if let Some(code) = locked {
+        let preferred = cfg.start_pack.as_deref().unwrap_or("");
+        if let Some(pack) = pools.pack_for_installed(code, preferred) {
+            (pack, Some(code.to_owned()))
+        } else {
+            let fallback = pools
+                .start_pack(cfg.start_pack.as_deref())
+                .ok_or_else(|| String::from("no language model is installed"))?;
+            (fallback, None)
+        }
+    } else {
+        let fallback = pools
+            .start_pack(cfg.start_pack.as_deref())
+            .ok_or_else(|| String::from("no language model is installed"))?;
+        (fallback, None)
+    };
     let pack_file = String::from(start.file);
     let models = pools.get(&pack_file)?;
-    let active = session_codes(&models, start.langs);
+    let active = if let Some(ref code) = locked_active {
+        // Strict language lock: pass ONLY the locked language code (not bilingual
+        // `session_langs`, which adds `en` alongside `fa`).
+        let dec = declared(&models);
+        if let Some(exact) = dec.iter().find(|d| d.eq_ignore_ascii_case(code)) {
+            vec![exact.clone()]
+        } else {
+            session_codes(&models, start.langs)
+        }
+    } else {
+        session_codes(&models, start.langs)
+    };
 
     let (mut capture, consumer) = capture::start(cfg.device.as_deref())?;
     let open_ms = capture.info.open_ms;
@@ -192,6 +239,7 @@ pub fn record(
 
     let block = (SR * cfg.blocks_ms / 1000).max(1);
     let mut pending: Vec<f32> = Vec::with_capacity(block * 4);
+    let mut gap_buf: Vec<f32> = Vec::new();
     let mut scratch = vec![0f32; 4096];
     let mut push_ms: Vec<f64> = Vec::new();
     // Everything the microphone gave, at 16 kHz: the language decided at the end
@@ -202,6 +250,9 @@ pub fn record(
     let mut end = End::Released;
     let mut released_at = started;
     let mut finished = false;
+    let mut cancelled = false;
+    let mut in_gap = false;
+    let mut hands_free = false;
 
     // The preview only changes when the decoder says something new, which is far
     // less often than audio arrives; the comparison keeps it to one string build
@@ -221,30 +272,84 @@ pub fn record(
     }
 
     while !finished {
-        let got = consumer.read(&mut scratch);
-        if got > 0 {
-            // The loudest sample of this block, for the recording pill: it is
-            // something to look at, never something the decoder uses.
-            let peak = scratch[..got].iter().fold(0.0f32, |loudest, sample| loudest.max(sample.abs()));
-            on_level(peak);
-            pending.extend_from_slice(&scratch[..got]);
-            history.extend_from_slice(&scratch[..got]);
-            while pending.len() >= block {
-                let t = Instant::now();
-                let events = session.push(&pending[..block]);
-                push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                acc.absorb(events);
-                preview!();
-                pending.drain(..block);
+        // Poll state transitions BEFORE draining/pushing newly arrived audio so
+        // `HoldGap`, `Stop`, and `Cancel` are honored at the exact key-up edge.
+        match poll() {
+            Signal::Continue => {}
+            Signal::HoldGap => {
+                if !in_gap {
+                    in_gap = true;
+                    released_at = Instant::now();
+                }
+            }
+            Signal::ResumeFromGap => {
+                in_gap = false;
+                hands_free = true;
+                if !gap_buf.is_empty() {
+                    pending.extend_from_slice(&gap_buf);
+                    history.extend_from_slice(&gap_buf);
+                    gap_buf.clear();
+                    while pending.len() >= block {
+                        let t = Instant::now();
+                        let events = session.push(&pending[..block]);
+                        push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        acc.absorb(events);
+                        preview!();
+                        pending.drain(..block);
+                    }
+                }
+            }
+            Signal::Stop => {
+                if !in_gap {
+                    released_at = Instant::now();
+                }
+                finished = true;
+            }
+            Signal::Cancel => {
+                released_at = Instant::now();
+                end = End::Cancelled;
+                cancelled = true;
+                finished = true;
             }
         }
 
-        if poll() == Signal::Stop {
-            released_at = Instant::now();
-            finished = true;
+        if finished {
+            break;
         }
 
-        if !finished && cfg.max_hold_s > 0.0 && started.elapsed().as_secs_f64() > cfg.max_hold_s {
+        let got = consumer.read(&mut scratch);
+        if got > 0 {
+            let peak = scratch[..got]
+                .iter()
+                .fold(0.0f32, |loudest, sample| loudest.max(sample.abs()));
+            on_level(peak);
+            if in_gap {
+                // Hold gap audio separately until we know whether tap 2 latches.
+                gap_buf.extend_from_slice(&scratch[..got]);
+            } else {
+                pending.extend_from_slice(&scratch[..got]);
+                history.extend_from_slice(&scratch[..got]);
+                while pending.len() >= block {
+                    let t = Instant::now();
+                    let events = session.push(&pending[..block]);
+                    push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    acc.absorb(events);
+                    preview!();
+                    pending.drain(..block);
+                }
+            }
+        }
+
+        let effective_cap_s = if hands_free {
+            if cfg.max_hold_s > 0.0 {
+                cfg.max_hold_s
+            } else {
+                crate::gesture::HANDS_FREE_FALLBACK_CAP_S
+            }
+        } else {
+            cfg.max_hold_s
+        };
+        if !finished && effective_cap_s > 0.0 && started.elapsed().as_secs_f64() > effective_cap_s {
             released_at = Instant::now();
             end = End::Capped;
             finished = true;
@@ -259,17 +364,44 @@ pub fn record(
         }
     }
 
-    // Stopping closes the device, drains what the callback already wrote, flushes
-    // the resampler's tail and closes the 16 kHz ring — the last phoneme is in
-    // there, so the drain below is not optional.
+    // Close the device cleanly before either discarding or finishing.
     let summary = capture.stop()?;
-    loop {
-        let got = consumer.read(&mut scratch);
-        if got == 0 {
-            break;
+    if cancelled {
+        return Ok(Utterance {
+            text: String::new(),
+            words: 0,
+            commits: 0,
+            lang: session.lang().to_string(),
+            pack: pack_file,
+            device,
+            open_ms,
+            blocks_ms: cfg.blocks_ms,
+            capture_s: summary.elapsed_ms / 1000.0,
+            callbacks: summary.callbacks,
+            frames: summary.frames,
+            dropped: summary.dropped_in + summary.dropped_out,
+            pushes: push_ms.len(),
+            push_ms,
+            finish_ms: 0.0,
+            held_ms: released_at.duration_since(started).as_secs_f64() * 1000.0,
+            release_to_text_ms: 0.0,
+            end: End::Cancelled,
+        });
+    }
+
+    // If stopped on PendingGap expiry, discard `gap_buf` and skip draining post-release
+    // audio so nothing spoken after the original key-up enters the transcript.
+    if !in_gap {
+        loop {
+            let got = consumer.read(&mut scratch);
+            if got == 0 {
+                break;
+            }
+            pending.extend_from_slice(&scratch[..got]);
+            history.extend_from_slice(&scratch[..got]);
         }
-        pending.extend_from_slice(&scratch[..got]);
-        history.extend_from_slice(&scratch[..got]);
+    } else {
+        gap_buf.clear();
     }
     while pending.len() >= block {
         let t = Instant::now();
@@ -299,10 +431,9 @@ pub fn record(
     let mut lang = session.lang().to_string();
     let mut pack_used = pack_file;
 
-    // What the recording was really in. A short phrase is where the detector is
-    // least sure, so the question is asked of the whole hold, and a different
-    // installed model writes it again only when the active pack does not cover it.
-    if let Some(det) = detector
+    // Bypass tinylid second-pass re-decode when the user locked a specific language.
+    if locked_active.is_none()
+        && let Some(det) = detector
         && let Some((found, _p)) = det.sure(&history, 0.60)
         && let Some(pack) = pools.pack_for_installed(&found, &pack_used)
         && pack.file != pack_used

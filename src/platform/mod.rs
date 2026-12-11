@@ -24,6 +24,8 @@ pub mod overlay;
 #[cfg(windows)]
 pub mod settings;
 #[cfg(windows)]
+pub mod sound;
+#[cfg(windows)]
 pub mod surface;
 #[cfg(windows)]
 pub mod tray;

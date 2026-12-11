@@ -48,6 +48,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{Cmd, Event, Settings};
+use crate::config::DeliveryMode;
 use crate::platform::hotkey::{self, Chord};
 use crate::platform::icon;
 
@@ -62,6 +63,10 @@ const ID_COMBO: usize = 101;
 const ID_CAPTURE: usize = 102;
 const ID_LIVE: usize = 103;
 const ID_START: usize = 104;
+const ID_HANDS_FREE: usize = 105;
+const ID_LATINIZE: usize = 106;
+const ID_SOUND: usize = 107;
+const ID_CLIPBOARD: usize = 108;
 /// `IDOK` and `IDCANCEL`: the ids the dialog manager sends for Enter and Esc, so
 /// both keys work without a dialog resource.
 const ID_OK: usize = 1;
@@ -72,8 +77,8 @@ const ID_CANCEL: usize = 2;
 const BST_CHECKED: usize = 1;
 
 /// Client size in device-independent pixels, scaled by the screen DPI.
-const CLIENT_W: i32 = 428;
-const CLIENT_H: i32 = 268;
+const CLIENT_W: i32 = 448;
+const CLIENT_H: i32 = 374;
 
 const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
@@ -255,6 +260,10 @@ struct Model {
     capture: HWND,
     live: HWND,
     start: HWND,
+    hands_free: HWND,
+    latinize: HWND,
+    sound: HWND,
+    clipboard: HWND,
     hint: HWND,
     ok: HWND,
     cancel: HWND,
@@ -416,6 +425,10 @@ fn run(
             capture: std::ptr::null_mut(),
             live: std::ptr::null_mut(),
             start: std::ptr::null_mut(),
+            hands_free: std::ptr::null_mut(),
+            latinize: std::ptr::null_mut(),
+            sound: std::ptr::null_mut(),
+            clipboard: std::ptr::null_mut(),
             hint: std::ptr::null_mut(),
             ok: std::ptr::null_mut(),
             cancel: std::ptr::null_mut(),
@@ -449,7 +462,7 @@ fn run(
 /// Create the controls and put the current values in them.
 unsafe fn fill(m: &mut Model, values: &Settings) {
     let dpi = m.dpi;
-    let width = px(400, dpi);
+    let width = px(420, dpi);
     let left = px(14, dpi);
     // Every control, labels included, gets the same font. A label left with the
     // class font comes out bold and a size larger than the fields beside it.
@@ -472,14 +485,54 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         px(200, dpi),
         ID_COMBO,
     );
-    add("STATIC", "Shortcut (hold to talk)", 0, left, px(72, dpi), width, px(18, dpi), 0);
+    add("STATIC", "Shortcut (hold to talk; tap twice for Hands-Free)", 0, left, px(72, dpi), width, px(18, dpi), 0);
     m.capture = add("BUTTON", "", 0, left, px(92, dpi), width, px(28, dpi), ID_CAPTURE);
+    m.hands_free = add(
+        "BUTTON",
+        "Double-tap shortcut for Hands-Free mode (Esc cancels)",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        left,
+        px(130, dpi),
+        width,
+        px(22, dpi),
+        ID_HANDS_FREE,
+    );
+    m.latinize = add(
+        "BUTTON",
+        "Convert English tech terms & names to Latin (GitHub, GPT, Skill…)",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        left,
+        px(156, dpi),
+        width,
+        px(22, dpi),
+        ID_LATINIZE,
+    );
+    m.sound = add(
+        "BUTTON",
+        "Play subtle sound cues on start / finish / cancel",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        left,
+        px(182, dpi),
+        width,
+        px(22, dpi),
+        ID_SOUND,
+    );
+    m.clipboard = add(
+        "BUTTON",
+        "Paste via clipboard (plain-text safe; keeps rich clipboard)",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        left,
+        px(208, dpi),
+        width,
+        px(22, dpi),
+        ID_CLIPBOARD,
+    );
     m.live = add(
         "BUTTON",
         "Show the words while I speak (live preview)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(132, dpi),
+        px(234, dpi),
         width,
         px(22, dpi),
         ID_LIVE,
@@ -489,20 +542,18 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Start with Windows",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(158, dpi),
+        px(260, dpi),
         width,
         px(22, dpi),
         ID_START,
     );
-    // Two lines at 13 px: the hint is one sentence plus a second one, and a short
-    // box would clip the second line.
-    m.hint = add("STATIC", HINT_START, 0, left, px(190, dpi), width, px(34, dpi), 0);
+    m.hint = add("STATIC", HINT_START, 0, left, px(292, dpi), width, px(34, dpi), 0);
     m.ok = add(
         "BUTTON",
         "OK",
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         px(CLIENT_W - 14 - 84, dpi),
-        px(228, dpi),
+        px(334, dpi),
         px(84, dpi),
         px(26, dpi),
         ID_OK,
@@ -512,7 +563,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Cancel",
         WS_TABSTOP,
         px(CLIENT_W - 14 - 84 - 8 - 84, dpi),
-        px(228, dpi),
+        px(334, dpi),
         px(84, dpi),
         px(26, dpi),
         ID_CANCEL,
@@ -542,6 +593,15 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
 
     let mark = |on: bool| if on { BST_CHECKED } else { 0 };
     unsafe {
+        SendMessageW(m.hands_free, BM_SETCHECK, mark(values.hands_free_double_tap), 0);
+        SendMessageW(m.latinize, BM_SETCHECK, mark(values.latinize_english_terms), 0);
+        SendMessageW(m.sound, BM_SETCHECK, mark(values.sound_cues), 0);
+        SendMessageW(
+            m.clipboard,
+            BM_SETCHECK,
+            mark(values.delivery_mode == DeliveryMode::ClipboardPaste),
+            0,
+        );
         SendMessageW(m.live, BM_SETCHECK, mark(values.live), 0);
         SendMessageW(m.start, BM_SETCHECK, mark(values.autostart), 0);
         SetWindowTextW(m.capture, wide(&label_for(&m.chord)).as_ptr());
@@ -645,9 +705,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn submit(hwnd: HWND, raw: *mut Model) {
     // Copy handles and values out of `Model` and drop the borrow *before*
     // `SendMessageW` or `DestroyWindow` (which synchronously frees `raw` in `WM_DESTROY`).
-    let (combo, live_ctl, start_ctl, devices, chord, tx) = {
+    let (combo, live_ctl, start_ctl, hf_ctl, lat_ctl, snd_ctl, clip_ctl, devices, chord, tx) = {
         let m = unsafe { &*raw };
-        (m.combo, m.live, m.start, m.devices.clone(), m.chord.clone(), m.tx.clone())
+        (
+            m.combo,
+            m.live,
+            m.start,
+            m.hands_free,
+            m.latinize,
+            m.sound,
+            m.clipboard,
+            m.devices.clone(),
+            m.chord.clone(),
+            m.tx.clone(),
+        )
     };
     let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
     let device = if sel <= 0 { None } else { devices.get(sel as usize - 1).cloned() };
@@ -658,6 +729,14 @@ unsafe fn submit(hwnd: HWND, raw: *mut Model) {
         chord,
         live: checked(live_ctl),
         autostart: checked(start_ctl),
+        hands_free_double_tap: checked(hf_ctl),
+        delivery_mode: if checked(clip_ctl) {
+            DeliveryMode::ClipboardPaste
+        } else {
+            DeliveryMode::DirectType
+        },
+        sound_cues: checked(snd_ctl),
+        latinize_english_terms: checked(lat_ctl),
     };
     let _ = tx.send(Event::Cmd(Cmd::ApplySettings(Box::new(next))));
     unsafe { DestroyWindow(hwnd) };
@@ -878,6 +957,10 @@ mod tests {
             chord: String::from("ctrl+alt+d"),
             live: true,
             autostart: false,
+            hands_free_double_tap: true,
+            delivery_mode: DeliveryMode::DirectType,
+            sound_cues: true,
+            latinize_english_terms: true,
         };
         let devices = vec![String::from("Microphone (Test)"), String::from("Line in")];
         let window = open(tx, values, devices).expect("the window is created");

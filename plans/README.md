@@ -38,6 +38,7 @@ Execute in the order below respecting dependencies. Each executor: read the plan
 |------|-------|----------|--------|------------|--------|
 | [018](018-unblock-non-windows-core-compilation.md) | Unblock macOS/non-Windows compilation of the shared Walkie core library | P1 | S | 016, 017 | DONE |
 | [019](019-macos-port-architecture-and-roadmap.md) | macOS Port — Architecture, Platform Abstraction, and Staged Implementation Roadmap | P2 | L | 018 | DONE |
+| [020](020-v0.2-experience-ux-smart-text-history.md) | Walkie v0.2 — `Fn`/Hands-Free, Vocabulary Packs & English Latinizer, Per-App Styles, Searchable History & Sidebar UI | P2 | L | 019 | DONE |
 
 Status values: `TODO` | `IN PROGRESS` | `DONE` | `BLOCKED` (with one-line reason) | `REJECTED` (with one-line rationale)
 
