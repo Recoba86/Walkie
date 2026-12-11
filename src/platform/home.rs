@@ -66,7 +66,7 @@ const SURFACE_INSET: u32 = 0x0022_1710; // #101722
 const CARD_HI: u32 = 0x003B_291E;       // #1E293B
 const LINE: u32 = 0x0036_2920;          // subtle slate hairline
 const TEXT: u32 = 0x00FA_F7F4;          // #F4F7FA
-const MUTED: u32 = 0x00B8_A394;         // #94A3B8
+const MUTED: u32 = 0x00C6_B4A5;         // #A5B4C6 (crisp contrast on dark slate)
 const ACCENT: u32 = 0x00A6_B814;        // #14B8A6 (teal fill)
 const ACCENT_TEXT: u32 = 0x00BF_D42D;   // #2DD4BF (bright AA teal text)
 const ON_ACCENT: u32 = 0x0014_1606;
@@ -302,13 +302,13 @@ impl Fonts {
     fn new(families: &Families, dpi: i32) -> Fonts {
         let size = |value: f32| value * dpi as f32 / 96.0;
         Fonts {
-            title: families.font(size(19.0), true, true),
-            heading: families.font(size(15.0), true, true),
-            body: families.font(size(13.5), false, false),
-            body_bold: families.font(size(13.5), true, false),
-            small: families.font(size(12.0), false, false),
-            small_bold: families.font(size(12.0), true, false),
-            tiny: families.font(size(10.5), false, false),
+            title: families.font(size(20.0), true, true),
+            heading: families.font(size(15.5), true, true),
+            body: families.font(size(14.0), false, false),
+            body_bold: families.font(size(14.0), true, false),
+            small: families.font(size(12.5), false, false),
+            small_bold: families.font(size(12.5), true, false),
+            tiny: families.font(size(11.0), false, false),
         }
     }
 }
@@ -1117,8 +1117,8 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
     let hero = rect(dpi, 24, 120, CARD_W - 24, 216);
     c.round(&hero, px(14, dpi) as f32, Some(CARD), None);
     c.text(
-        "PUSH-TO-TALK CONSOLE · DOUBLE-TAP HANDS-FREE · ESC CANCELS",
-        &rect(dpi, 44, 132, 430, 150),
+        "PUSH-TO-TALK · DOUBLE-TAP HANDS-FREE · ESC CANCELS",
+        &rect(dpi, 44, 132, 434, 150),
         f.tiny.as_ref(),
         ACCENT_TEXT,
         Align::Left,
@@ -1191,7 +1191,7 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
                 Align::Left,
             );
             let snippet: String = entry.final_text.chars().take(46).collect();
-            c.text_bidi(&snippet, &rect(dpi, 44, 502, 384, 526), f.small.as_ref(), MUTED);
+            c.text_bidi(&snippet, &rect(dpi, 44, 502, 384, 526), f.body.as_ref(), TEXT);
         }
         None => {
             c.text("No dictations yet", &rect(dpi, 44, 480, 384, 502), f.small_bold.as_ref(), TEXT, Align::Left);

@@ -35,8 +35,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GpBitmap,
     GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpSolidFill, GpStringFormat,
     InterpolationModeHighQualityBicubic, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
-    StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap,
-    TextRenderingHintAntiAliasGridFit, UnitPixel,
+    StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap, TextRenderingHintAntiAlias,
+    UnitPixel,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
@@ -156,7 +156,10 @@ impl Canvas {
         unsafe {
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
             GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+            // Smooth grayscale antialiasing without grid-fitting: avoids uneven
+            // stroke weights on dark premultiplied layered windows and keeps
+            // connected Persian/Arabic cursive glyphs evenly aligned.
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
         }
         Some(Canvas { width, height, dc, dib, old, bits: bits as *mut u8, bitmap, g })
     }
@@ -415,10 +418,14 @@ pub enum Align {
     Right,
 }
 
-/// The typefaces the window uses: the display face for headings, the text face
-/// for everything else. Windows 11 ships both as variable fonts; on an older
-/// Windows the same names resolve to nothing and Segoe UI is used instead, so the
-/// layout never depends on a font that may be missing.
+/// The typefaces the window uses.
+///
+/// Always prefer classic static TrueType `"Segoe UI"` over Windows 11's
+/// `"Segoe UI Variable"`: legacy GDI+ (`gdiplus.dll`) does not support OpenType
+/// variable-font axes (`gvar`), so loading `"Segoe UI Variable"` renders regular
+/// text at a broken ultra-thin weight with corrupted hinting and weak Persian
+/// glyph fallback. Classic `"Segoe UI"` has proper Regular/Bold outlines and
+/// crisp Persian/Arabic shaping on Windows 10 and 11.
 pub struct Families {
     display: *mut GpFontFamily,
     text: *mut GpFontFamily,
@@ -429,8 +436,8 @@ impl Families {
         if !started() {
             return None;
         }
-        let display = first_family(&["Segoe UI Variable Display", "Segoe UI", "Tahoma"])?;
-        let text = first_family(&["Segoe UI Variable Text", "Segoe UI", "Tahoma"])?;
+        let display = first_family(&["Segoe UI", "Tahoma"])?;
+        let text = first_family(&["Segoe UI", "Tahoma"])?;
         Some(Families { display, text })
     }
 
