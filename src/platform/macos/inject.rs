@@ -28,7 +28,7 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFEqual, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
 };
 use objc2_foundation::{NSArray, NSString};
 
@@ -192,6 +192,11 @@ pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
     if target.pid <= 0 {
         return Err(String::from("no application had focus — not typing"));
     }
+    if !super::permissions::accessibility_trusted(false) {
+        return Err(String::from(
+            "Accessibility permission is required to type into other applications",
+        ));
+    }
     if is_secure_input_enabled() {
         return Err(String::from(
             "Secure Event Input is active (password field or protected terminal) — not typing",
@@ -205,22 +210,20 @@ pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
             format!("the focused application changed after {sent} unit(s) — stopped")
         });
     }
-    let Some(expected_el) = &target.focused else {
-        return Err(String::from(
-            "could not verify the focused text field (check Accessibility permission in Settings) — not typing",
-        ));
-    };
-    let Some(current_el) = focused_ax_element(target.pid) else {
-        return Err(String::from(
-            "the focused text field could not be revalidated — stopped to avoid typing in the wrong place",
-        ));
-    };
-    if !cf_equal(expected_el, &current_el) {
-        return Err(if sent == 0 {
-            String::from("the focused text field changed while decoding — not typing")
-        } else {
-            format!("the focused text field changed after {sent} unit(s) — stopped")
-        });
+    // Native Cocoa apps expose `AXFocusedUIElement`; Electron / Chromium / WebView
+    // apps often omit it unless AXManualAccessibility is active. Enforce element
+    // equality whenever the target exposed one, and rely on frontmost PID +
+    // `!IsSecureEventInputEnabled()` + Accessibility trust otherwise.
+    if let Some(expected_el) = &target.focused {
+        if let Some(current_el) = focused_ax_element(target.pid) {
+            if !cf_equal(expected_el, &current_el) {
+                return Err(if sent == 0 {
+                    String::from("the focused text field changed while decoding — not typing")
+                } else {
+                    format!("the focused text field changed after {sent} unit(s) — stopped")
+                });
+            }
+        }
     }
     if any_modifier_physically_down() {
         return Err(String::from("a modifier key was pressed during typing — stopped"));
@@ -339,7 +342,7 @@ fn current_pasteboard_change_count() -> isize {
     }
 }
 
-fn post_cmd_v(target: &Target) -> Result<(), String> {
+fn post_cmd_v(_target: &Target) -> Result<(), String> {
     let source = CGEventSource::new(CGEventSourceStateID::Private)
         .ok_or_else(|| String::from("could not create CGEventSource for paste"))?;
     let marker = inject_marker();
@@ -353,8 +356,8 @@ fn post_cmd_v(target: &Target) -> Result<(), String> {
     CGEvent::set_integer_value_field(Some(&down), CGEventField::EventSourceUserData, marker);
     CGEvent::set_integer_value_field(Some(&up), CGEventField::EventSourceUserData, marker);
 
-    CGEvent::post_to_pid(target.pid, Some(&down));
-    CGEvent::post_to_pid(target.pid, Some(&up));
+    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&down));
+    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&up));
     thread::sleep(Duration::from_millis(20));
     Ok(())
 }
@@ -434,8 +437,8 @@ fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String>
             CGEvent::keyboard_set_unicode_string(Some(&up), chunk.len() as _, chunk.as_ptr());
         }
 
-        CGEvent::post_to_pid(target.pid, Some(&down));
-        CGEvent::post_to_pid(target.pid, Some(&up));
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&down));
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&up));
 
         sent += chunk.len();
         thread::sleep(BATCH_PAUSE);

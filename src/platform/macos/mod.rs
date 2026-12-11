@@ -878,7 +878,7 @@ fn run_core_loop(
                 Cmd::Quit => break,
                 Cmd::OpenHome => home::show(app.tx.clone()),
                 Cmd::OpenHistory => home::open_tab(app.tx.clone(), 1),
-                Cmd::OpenLanguages => home::open_tab(app.tx.clone(), 6),
+                Cmd::OpenLanguages => home::open_tab(app.tx.clone(), 4),
                 Cmd::OpenSettings => open_settings_window(&app, false),
                 Cmd::RecheckPermissions => {
                     if hook.is_none() {

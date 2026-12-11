@@ -57,18 +57,20 @@ const SHADOW: i32 = 22;
 const W: i32 = CARD_W + SHADOW * 2;
 const H: i32 = CARD_H + SHADOW * 2;
 
-// The logo's palette: warm near-black, warm white, one orange (COLORREF is
-// 0x00BBGGRR, so these read blue-green-red).
-const BG: u32 = 0x0015_1314;
-const CARD: u32 = 0x001D_1A1E;
-const CARD_HERO: u32 = 0x001B_171A;
-const CARD_HI: u32 = 0x0028_232A;
-const LINE: u32 = 0x0034_2E36;
-const TEXT: u32 = 0x00F4_F1EC;
-const MUTED: u32 = 0x009E_98A0;
-const ACCENT: u32 = 0x002F_7AFF;
-const ON_ACCENT: u32 = 0x0009_1018;
-const GOOD: u32 = 0x0066_B476;
+// Walkie Studio palette: deep slate surfaces, crisp white type, Studio Teal
+// brand accent, semantic Emerald Green for Ready/OK, Amber for warnings
+// (COLORREF is 0x00BBGGRR).
+const BG: u32 = 0x001B_130E;
+const CARD: u32 = 0x0027_1C15;
+const CARD_HERO: u32 = 0x0024_1811;
+const CARD_HI: u32 = 0x003B_291E;
+const LINE: u32 = 0x0048_362A;
+const TEXT: u32 = 0x00FA_F7F4;
+const MUTED: u32 = 0x00B8_A394;
+const ACCENT: u32 = 0x00A6_B814;
+const ON_ACCENT: u32 = 0x0018_1A06;
+const GOOD: u32 = 0x005E_C522;
+const WARN: u32 = 0x000B_9EF5;
 
 /// What the window shows. Written by the main loop, read by the painter: one
 /// struct, one lock, and no way for the two to disagree about a value.
@@ -1044,15 +1046,17 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
         Align::Left,
     );
 
-    // Compact live status badge in header
+    // Compact semantic live status badge in header (Emerald Green when Ready, Teal when Listening, Amber on warning)
     let listening = view.status.starts_with("Listening");
+    let warning = view.status.contains("Could not") || view.status.contains("disconnected");
+    let badge_col = if warning { WARN } else if listening { ACCENT } else { GOOD };
     let badge_rc = rect(dpi, 404, 18, CARD_W - 66, 46);
-    c.round(&badge_rc, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&badge_rc, px(14, dpi) as f32, Some(CARD), Some((badge_col, hair(dpi))));
     c.circle(
         px(SHADOW + 420, dpi),
         px(SHADOW + 32, dpi),
         px(4, dpi).max(3),
-        if listening { ACCENT } else { GOOD },
+        badge_col,
     );
     let lang_tag = if view.lang_mode.eq_ignore_ascii_case("auto") {
         "Auto"
@@ -1063,7 +1067,7 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
         &format!("{} · {}", view.status, lang_tag),
         &rect(dpi, 430, 18, CARD_W - 74, 46),
         f.small_bold.as_ref(),
-        if listening { ACCENT } else { TEXT },
+        badge_col,
         Align::Left,
     );
 
@@ -1115,39 +1119,38 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
     let f = &m.fonts;
     let hover = m.hover;
 
-    // Hero Card with stylized waveform accent on the right
+    // Walkie Studio Console card with physical keycap shortcut display on the right
     let hero = rect(dpi, 24, 120, CARD_W - 24, 216);
     c.round(&hero, px(15, dpi) as f32, Some(CARD_HERO), Some((LINE, hair(dpi))));
-    c.round(&rect(dpi, 26, 134, 30, 202), px(2, dpi) as f32, Some(ACCENT), None);
+    c.round(&rect(dpi, 36, 122, CARD_W - 36, 125), px(2, dpi) as f32, Some(ACCENT), None);
     c.text(
-        "HOLD TO TALK · TAP TWICE FOR HANDS-FREE · ESC CANCELS",
-        &rect(dpi, 44, 128, 520, 146),
+        "PUSH-TO-TALK CONSOLE · DOUBLE-TAP HANDS-FREE · ESC CANCELS",
+        &rect(dpi, 44, 132, 430, 150),
         f.tiny.as_ref(),
         ACCENT,
         Align::Left,
     );
     c.text(
-        &format!("Hold {} and talk.", view.chord),
-        &rect(dpi, 44, 148, 520, 178),
-        f.title.as_ref(),
+        "Hold shortcut to speak, release to type.",
+        &rect(dpi, 44, 152, 430, 178),
+        f.heading.as_ref(),
         TEXT,
         Align::Left,
     );
     c.text(
         &view.detail,
-        &rect(dpi, 44, 182, 520, 204),
+        &rect(dpi, 44, 182, 430, 204),
         f.small.as_ref(),
         MUTED,
         Align::Left,
     );
 
-    // 5 stylized waveform bars on right side of hero card
-    const WAVE_H: [i32; 5] = [14, 26, 36, 22, 14];
-    for (i, &bh) in WAVE_H.iter().enumerate() {
-        let bx = 550 + i as i32 * 9;
-        let top = 168 - bh / 2;
-        c.round(&rect(dpi, bx, top, bx + 5, top + bh), px(2, dpi) as f32, Some(ACCENT), None);
-    }
+    // Physical keycap badge showing current shortcut
+    let key_well = rect(dpi, 444, 138, 602, 198);
+    c.round(&key_well, px(12, dpi) as f32, Some(BG), Some((LINE, hair(dpi))));
+    let key_cap = rect(dpi, 448, 141, 598, 192);
+    c.round(&key_cap, px(9, dpi) as f32, Some(CARD_HI), Some((ACCENT, hair(dpi))));
+    c.text(&view.chord, &key_cap, f.heading.as_ref(), TEXT, Align::Center);
 
     // 3 quick toggles in one card
     let rows = rect(dpi, 24, 228, CARD_W - 24, 396);
@@ -1599,7 +1602,7 @@ fn draw_ai(m: &Model, c: &Canvas, view: &View) {
     let status_col = if status_txt.starts_with("OK:") {
         GOOD
     } else if status_txt.starts_with("Error:") {
-        ACCENT
+        WARN
     } else {
         MUTED
     };

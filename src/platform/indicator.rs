@@ -70,11 +70,11 @@ const WIN_H: i32 = HEIGHT + SHADOW * 2;
 /// Clear of the taskbar. The preview card sits above this, at its own gap.
 const BOTTOM_GAP: i32 = 40;
 
-const BG: u32 = 0x0023_2020; // COLORREF 0x00BBGGRR: the card's warm near-black
-const FG: u32 = 0x00F5_F2EE;
-const MUTED: u32 = 0x009A_949C;
-const ACCENT: u32 = 0x002F_7AFF;
-const DOT: u32 = 0x004D_48E5;
+const BG: u32 = 0x0024_1811; // COLORREF 0x00BBGGRR: Walkie deep slate
+const FG: u32 = 0x00FA_F7F4;
+const MUTED: u32 = 0x00B8_A394;
+const ACCENT: u32 = 0x00A6_B814; // Walkie Studio Teal (#14B8A6)
+const DOT: u32 = 0x005E_C522; // Semantic Emerald Green
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 /// The last level the microphone reported, as `f32` bits.

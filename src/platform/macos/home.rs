@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Native macOS AppKit Sidebar Window (`940×670`) for Walkie:
-// - Left Sidebar navigation with custom pill active indicators:
-//   Home, History, Styles, AI Polish, Snippets, Vocabulary, Languages, Settings
-// - Supports System / Light / Dark appearance
-// - Custom dark hero card with waveform badge + 7-day weekly bar chart +
-//   custom-drawn History cards with native CoreText RTL/LTR Persian & English
-// - Dedicated Custom AI Polish page (any custom OpenAI-compatible Base URL,
-//   masked API Key stored outside config.json, Quick Presets, Test Connection)
-// - Closing the window hides it (`orderOut`) so Walkie stays resident in the
-//   menu bar.
+// Native macOS AppKit Studio Window (`920×650`) for Walkie:
+// - Original Walkie "Precision Radio Console" identity: Deep Studio Teal
+//   accent, Semantic Emerald Green for Ready/Connected, Sky Cyan for Listening,
+//   Amber strictly for Warnings/Permissions.
+// - Unified Top Pill Navigation Bar:
+//   Studio | History | Smart Text (Styles / Vocabulary / Snippets) |
+//   AI Polish | Languages | Settings
+// - Asymmetric 2-column Studio dashboard: Physical Keycap Radio Console on the
+//   left, 3 metric cards + 7-day activity & style + clean Recent Activity on
+//   the right (zero empty placeholder boxes).
+// - Full System / Light / Dark appearance support + native CoreText RTL/LTR.
 
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::Sender;
@@ -22,7 +23,7 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSBackingStoreType, NSBezierPath, NSBezelStyle, NSButton, NSButtonType, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSImageView, NSLineBreakMode, NSMutableParagraphStyle,
+    NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
     NSParagraphStyleAttributeName, NSPopUpButton, NSScrollView, NSSecureTextField,
     NSSegmentedControl, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowDelegate,
     NSWindowStyleMask, NSWritingDirection,
@@ -36,35 +37,49 @@ use crate::app::{Cmd, Event, View};
 use crate::config::{DeliveryMode, ThemeMode};
 use crate::history::{self, HistoryEntry, WeeklyStats};
 use crate::langs;
-use crate::platform::macos::tray::ns_image_from_rgba;
-use crate::platform::png;
 use crate::polish::{AppCategory, VOCAB_PACKS, WritingStyle};
 
-const WIN_W: f64 = 940.0;
-const WIN_H: f64 = 670.0;
-const SIDEBAR_W: f64 = 204.0;
-const CONTENT_X: f64 = SIDEBAR_W + 18.0;
-const CONTENT_W: f64 = WIN_W - SIDEBAR_W - 34.0;
+const WIN_W: f64 = 920.0;
+const WIN_H: f64 = 650.0;
+const HEADER_H: f64 = 62.0;
+const PAD_X: f64 = 20.0;
+const CONTENT_W: f64 = WIN_W - PAD_X * 2.0;
+const CONTENT_H: f64 = WIN_H - HEADER_H - 24.0;
 
-const NAV_ITEMS: &[(&str, &str)] = &[
-    ("◉", "Home"),
-    ("◷", "History"),
-    ("✦", "Styles"),
-    ("⚡", "AI Polish"),
-    ("⌘", "Snippets"),
-    ("Aa", "Vocabulary"),
-    ("◎", "Languages"),
-    ("⚙", "Settings"),
+const TOP_TABS: &[&str] = &[
+    "Studio",
+    "History",
+    "Smart Text",
+    "AI Polish",
+    "Languages",
+    "Settings",
 ];
 
+const TAB_HISTORY: usize = 1;
 const TAB_AI_POLISH: usize = 3;
 
-fn accent_color() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.46, 0.14, 1.0)
+// ---------------------------------------------------------------------------
+// Walkie Original Color Palette (Deep Studio Teal + Semantic Emerald / Amber)
+// ---------------------------------------------------------------------------
+
+fn teal_color() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.055, 0.580, 0.533, 1.0) // #0E9488
 }
 
-fn green_color() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.24, 0.72, 0.42, 1.0)
+fn teal_bright() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.078, 0.722, 0.651, 1.0) // #14B8A6
+}
+
+fn emerald_color() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.086, 0.639, 0.290, 1.0) // #16A34A
+}
+
+fn amber_color() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.851, 0.467, 0.024, 1.0) // #D97706
+}
+
+fn slate_dark() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.071, 0.098, 0.145, 1.0) // #121925
 }
 
 fn draw_attr_text(
@@ -109,117 +124,90 @@ fn draw_attr_text(
 }
 
 // ---------------------------------------------------------------------------
-// Custom drawn views (Hero Card, Surface Card, Sidebar Pill, History Card, Bars)
+// Custom Drawn Views (Brand Mark, Header, Nav Pills, Status Badge, Keycap, Cards)
 // ---------------------------------------------------------------------------
 
-struct HeroIvars;
+struct BrandMarkIvars;
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = HeroIvars]
-    struct HeroCardView;
+    #[ivars = BrandMarkIvars]
+    struct BrandMarkView;
 
-    impl HeroCardView {
+    impl BrandMarkView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
-            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.082, 0.082, 0.106, 1.0);
-            bg.setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 16.0, 16.0).fill();
+            slate_dark().setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 9.0, 9.0).fill();
 
-            // Subtle crisp border
-            let border = NSColor::colorWithSRGBRed_green_blue_alpha(0.24, 0.22, 0.28, 0.65);
-            border.setStroke();
+            teal_bright().colorWithAlphaComponent(0.45).setStroke();
             let inset = NSRect::new(
-                NSPoint::new(0.5, 0.5),
-                NSSize::new((b.size.width - 1.0).max(1.0), (b.size.height - 1.0).max(1.0)),
+                NSPoint::new(0.75, 0.75),
+                NSSize::new((b.size.width - 1.5).max(1.0), (b.size.height - 1.5).max(1.0)),
             );
-            let bp = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 15.5, 15.5);
-            bp.setLineWidth(1.0);
-            bp.stroke();
+            let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 8.5, 8.5);
+            ring.setLineWidth(1.2);
+            ring.stroke();
 
-            // Layered warm ambient radial glow on the right side
-            let cx = b.size.width - 78.0;
+            // Crisp 5-bar Walkie transceiver waveform mark (visible in both Light & Dark mode)
+            const BARS: [f64; 5] = [6.0, 13.0, 19.0, 12.0, 7.0];
+            let bw = 2.6;
+            let gap = 2.2;
+            let total = 5.0 * bw + 4.0 * gap;
+            let sx = (b.size.width - total) * 0.5;
             let cy = b.size.height * 0.5;
-            for (radius, alpha) in [(54.0, 0.08), (38.0, 0.16), (26.0, 0.24)] {
-                let glow = NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.48, 0.16, alpha);
-                glow.setFill();
-                let orb = NSRect::new(
-                    NSPoint::new(cx - radius, cy - radius),
-                    NSSize::new(radius * 2.0, radius * 2.0),
-                );
-                NSBezierPath::bezierPathWithOvalInRect(orb).fill();
-            }
-
-            // Crisp ring + 5 stylized waveform bars inside the orb
-            let ring = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.55, 0.22, 0.65);
-            ring.setStroke();
-            let r1 = NSRect::new(NSPoint::new(cx - 28.0, cy - 28.0), NSSize::new(56.0, 56.0));
-            let p1 = NSBezierPath::bezierPathWithOvalInRect(r1);
-            p1.setLineWidth(1.5);
-            p1.stroke();
-
-            let bar_col = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.58, 0.28, 0.95);
-            bar_col.setFill();
-            const HEIGHTS: [f64; 5] = [10.0, 20.0, 28.0, 18.0, 11.0];
-            let bar_w = 3.5;
-            let gap = 3.5;
-            let total_w = 5.0 * bar_w + 4.0 * gap;
-            let sx = cx - total_w * 0.5;
-            for (i, h) in HEIGHTS.iter().enumerate() {
-                let x = sx + i as f64 * (bar_w + gap);
-                let rect = NSRect::new(NSPoint::new(x, cy - h * 0.5), NSSize::new(bar_w, *h));
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 1.75, 1.75).fill();
+            for (i, h) in BARS.iter().enumerate() {
+                if i == 2 {
+                    teal_bright().setFill();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.96, 0.98, 0.94).setFill();
+                }
+                let x = sx + i as f64 * (bw + gap);
+                let r = NSRect::new(NSPoint::new(x, cy - h * 0.5), NSSize::new(bw, *h));
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.3, 1.3).fill();
             }
         }
     }
 );
 
-impl HeroCardView {
+impl BrandMarkView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(HeroIvars);
+        let this = mtm.alloc::<Self>().set_ivars(BrandMarkIvars);
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
 
-struct SurfaceCardIvars;
+struct HeaderBarIvars;
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = SurfaceCardIvars]
-    struct SurfaceCardView;
+    #[ivars = HeaderBarIvars]
+    struct HeaderBarView;
 
-    impl SurfaceCardView {
+    impl HeaderBarView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
             NSColor::controlBackgroundColor().setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 12.0, 12.0).fill();
-            NSColor::separatorColor().colorWithAlphaComponent(0.55).setStroke();
-            let inset = NSRect::new(
-                NSPoint::new(0.5, 0.5),
-                NSSize::new((b.size.width - 1.0).max(1.0), (b.size.height - 1.0).max(1.0)),
-            );
-            let p = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 11.5, 11.5);
-            p.setLineWidth(1.0);
-            p.stroke();
+            NSBezierPath::fillRect(b);
+            NSColor::separatorColor().colorWithAlphaComponent(0.6).setFill();
+            NSBezierPath::fillRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(b.size.width, 1.0)));
         }
     }
 );
 
-impl SurfaceCardView {
+impl HeaderBarView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(SurfaceCardIvars);
+        let this = mtm.alloc::<Self>().set_ivars(HeaderBarIvars);
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
 
-// Custom borderless pill navigation item for the sidebar.
-struct SidebarItemIvars {
+struct TopNavItemIvars {
     idx: usize,
-    glyph: &'static str,
     title: &'static str,
     selected: Cell<bool>,
 }
@@ -227,52 +215,43 @@ struct SidebarItemIvars {
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = SidebarItemIvars]
-    struct SidebarItemView;
+    #[ivars = TopNavItemIvars]
+    struct TopNavItemView;
 
-    impl SidebarItemView {
+    impl TopNavItemView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
             let sel = self.ivars().selected.get();
             if sel {
-                let fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.46, 0.14, 0.16);
-                fill.setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 9.0, 9.0).fill();
+                teal_color().colorWithAlphaComponent(0.14).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 8.0, 8.0).fill();
 
-                let bar = accent_color();
-                bar.setFill();
-                let bar_rc = NSRect::new(NSPoint::new(3.0, 7.0), NSSize::new(3.0, b.size.height - 14.0));
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bar_rc, 1.5, 1.5).fill();
+                teal_color().colorWithAlphaComponent(0.45).setStroke();
+                let inset = NSRect::new(
+                    NSPoint::new(0.5, 0.5),
+                    NSSize::new((b.size.width - 1.0).max(1.0), (b.size.height - 1.0).max(1.0)),
+                );
+                let bp = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 7.5, 7.5);
+                bp.setLineWidth(1.0);
+                bp.stroke();
             }
 
-            let glyph_col = if sel { accent_color() } else { NSColor::secondaryLabelColor() };
-            let text_col = if sel { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
-            let glyph_font = NSFont::systemFontOfSize(12.5);
-            let text_font = if sel {
-                NSFont::boldSystemFontOfSize(13.0)
+            let font = if sel {
+                NSFont::boldSystemFontOfSize(12.5)
             } else {
-                NSFont::systemFontOfSize(13.0)
+                NSFont::systemFontOfSize(12.5)
             };
-
-            draw_attr_text(
-                self.ivars().glyph,
-                NSRect::new(NSPoint::new(11.0, (b.size.height - 17.0) * 0.5), NSSize::new(22.0, 18.0)),
-                &glyph_font,
-                &glyph_col,
-                NSTextAlignment::Center,
-                false,
-                false,
-            );
+            let color = if sel { teal_color() } else { NSColor::secondaryLabelColor() };
             draw_attr_text(
                 self.ivars().title,
                 NSRect::new(
-                    NSPoint::new(36.0, (b.size.height - 17.0) * 0.5),
-                    NSSize::new(b.size.width - 42.0, 18.0),
+                    NSPoint::new(4.0, (b.size.height - 16.0) * 0.5),
+                    NSSize::new(b.size.width - 8.0, 17.0),
                 ),
-                &text_font,
-                &text_col,
-                NSTextAlignment::Left,
+                &font,
+                &color,
+                NSTextAlignment::Center,
                 false,
                 true,
             );
@@ -291,17 +270,10 @@ define_class!(
     }
 );
 
-impl SidebarItemView {
-    fn new(
-        mtm: MainThreadMarker,
-        frame: NSRect,
-        idx: usize,
-        glyph: &'static str,
-        title: &'static str,
-    ) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(SidebarItemIvars {
+impl TopNavItemView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, idx: usize, title: &'static str) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(TopNavItemIvars {
             idx,
-            glyph,
             title,
             selected: Cell::new(false),
         });
@@ -315,7 +287,240 @@ impl SidebarItemView {
     }
 }
 
-// Custom clickable card row for the History list (clean RTL/LTR CoreText preview).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BadgeTone {
+    Ready,     // Emerald Green
+    Listening, // Studio Teal
+    Warning,   // Amber
+}
+
+struct StatusBadgeIvars {
+    text: RefCell<String>,
+    tone: Cell<BadgeTone>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = StatusBadgeIvars]
+    struct StatusBadgeView;
+
+    impl StatusBadgeView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            let tone = self.ivars().tone.get();
+            let base = match tone {
+                BadgeTone::Ready => emerald_color(),
+                BadgeTone::Listening => teal_bright(),
+                BadgeTone::Warning => amber_color(),
+            };
+            base.colorWithAlphaComponent(0.13).setFill();
+            let rad = b.size.height * 0.5;
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, rad, rad).fill();
+
+            base.colorWithAlphaComponent(0.45).setStroke();
+            let inset = NSRect::new(
+                NSPoint::new(0.5, 0.5),
+                NSSize::new((b.size.width - 1.0).max(1.0), (b.size.height - 1.0).max(1.0)),
+            );
+            let p = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, rad - 0.5, rad - 0.5);
+            p.setLineWidth(1.0);
+            p.stroke();
+
+            base.setFill();
+            let dot_y = (b.size.height - 8.0) * 0.5;
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(11.0, dot_y),
+                NSSize::new(8.0, 8.0),
+            ))
+            .fill();
+
+            let font = NSFont::boldSystemFontOfSize(11.5);
+            let text = self.ivars().text.borrow();
+            draw_attr_text(
+                &text,
+                NSRect::new(
+                    NSPoint::new(24.0, (b.size.height - 15.0) * 0.5),
+                    NSSize::new((b.size.width - 32.0).max(20.0), 16.0),
+                ),
+                &font,
+                &base,
+                NSTextAlignment::Left,
+                false,
+                true,
+            );
+        }
+    }
+);
+
+impl StatusBadgeView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(StatusBadgeIvars {
+            text: RefCell::new(String::from("Ready · Auto")),
+            tone: Cell::new(BadgeTone::Ready),
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn update(&self, text: String, tone: BadgeTone) {
+        *self.ivars().text.borrow_mut() = text;
+        self.ivars().tone.set(tone);
+        self.setNeedsDisplay(true);
+    }
+}
+
+// Physical mechanical keycap widget for the Walkie Radio Console.
+struct KeycapIvars {
+    label: RefCell<String>,
+    tone: Cell<BadgeTone>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = KeycapIvars]
+    struct KeycapView;
+
+    impl KeycapView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            let tone = self.ivars().tone.get();
+            let accent = match tone {
+                BadgeTone::Ready => emerald_color(),
+                BadgeTone::Listening => teal_bright(),
+                BadgeTone::Warning => amber_color(),
+            };
+
+            // Outer recessed key well
+            let well = NSRect::new(NSPoint::new(2.0, 2.0), NSSize::new(b.size.width - 4.0, b.size.height - 4.0));
+            slate_dark().setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(well, 14.0, 14.0).fill();
+
+            // Raised keycap face (subtle 3D keycap bevel)
+            let cap = NSRect::new(
+                NSPoint::new(6.0, 9.0),
+                NSSize::new(b.size.width - 12.0, b.size.height - 14.0),
+            );
+            let cap_fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.115, 0.149, 0.208, 1.0);
+            cap_fill.setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cap, 10.0, 10.0).fill();
+
+            accent.colorWithAlphaComponent(0.60).setStroke();
+            let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cap, 10.0, 10.0);
+            border.setLineWidth(1.25);
+            border.stroke();
+
+            // Small LED indicator dot on top-right of keycap
+            accent.setFill();
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(cap.origin.x + cap.size.width - 16.0, cap.origin.y + cap.size.height - 15.0),
+                NSSize::new(7.0, 7.0),
+            ))
+            .fill();
+
+            let label = self.ivars().label.borrow();
+            let font_size = if label.len() <= 5 { 24.0 } else if label.len() <= 12 { 18.0 } else { 15.0 };
+            let font = NSFont::boldSystemFontOfSize(font_size);
+            let white = NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.98, 1.0, 1.0);
+            draw_attr_text(
+                &label,
+                NSRect::new(
+                    NSPoint::new(cap.origin.x + 12.0, cap.origin.y + (cap.size.height - font_size - 6.0) * 0.5),
+                    NSSize::new(cap.size.width - 24.0, font_size + 8.0),
+                ),
+                &font,
+                &white,
+                NSTextAlignment::Center,
+                false,
+                true,
+            );
+        }
+    }
+);
+
+impl KeycapView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(KeycapIvars {
+            label: RefCell::new(String::from("Fn")),
+            tone: Cell::new(BadgeTone::Ready),
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn update(&self, label: &str, tone: BadgeTone) {
+        *self.ivars().label.borrow_mut() = label.to_owned();
+        self.ivars().tone.set(tone);
+        self.setNeedsDisplay(true);
+    }
+}
+
+struct SurfaceCardIvars {
+    top_accent: bool,
+    warn_border: bool,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SurfaceCardIvars]
+    struct SurfaceCardView;
+
+    impl SurfaceCardView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            if self.ivars().warn_border {
+                amber_color().colorWithAlphaComponent(0.08).setFill();
+            } else {
+                NSColor::controlBackgroundColor().setFill();
+            }
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 12.0, 12.0).fill();
+
+            if self.ivars().warn_border {
+                amber_color().colorWithAlphaComponent(0.65).setStroke();
+            } else {
+                NSColor::separatorColor().colorWithAlphaComponent(0.55).setStroke();
+            }
+            let inset = NSRect::new(
+                NSPoint::new(0.5, 0.5),
+                NSSize::new((b.size.width - 1.0).max(1.0), (b.size.height - 1.0).max(1.0)),
+            );
+            let p = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 11.5, 11.5);
+            p.setLineWidth(1.0);
+            p.stroke();
+
+            if self.ivars().top_accent {
+                teal_color().setFill();
+                let bar = NSRect::new(
+                    NSPoint::new(16.0, b.size.height - 4.0),
+                    NSSize::new(b.size.width - 32.0, 3.0),
+                );
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bar, 1.5, 1.5).fill();
+            }
+        }
+    }
+);
+
+impl SurfaceCardView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        Self::styled(mtm, frame, false, false)
+    }
+
+    fn styled(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        top_accent: bool,
+        warn_border: bool,
+    ) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(SurfaceCardIvars { top_accent, warn_border });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
 struct HistoryRowIvars {
     entry_id: u64,
     meta: String,
@@ -336,14 +541,14 @@ define_class!(
             let b = self.bounds();
             let sel = self.ivars().selected.get();
             if sel {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.46, 0.14, 0.12).setFill();
+                teal_color().colorWithAlphaComponent(0.11).setFill();
             } else {
                 NSColor::controlBackgroundColor().setFill();
             }
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 10.0, 10.0).fill();
 
             if sel {
-                accent_color().colorWithAlphaComponent(0.85).setStroke();
+                teal_color().colorWithAlphaComponent(0.80).setStroke();
             } else {
                 NSColor::separatorColor().colorWithAlphaComponent(0.55).setStroke();
             }
@@ -355,11 +560,13 @@ define_class!(
             p.setLineWidth(if sel { 1.4 } else { 1.0 });
             p.stroke();
 
-            // Status dot
-            let dot_col = if self.ivars().ok { green_color() } else { accent_color() };
+            let dot_col = if self.ivars().ok { emerald_color() } else { amber_color() };
             dot_col.setFill();
-            let dot = NSRect::new(NSPoint::new(11.0, b.size.height - 20.0), NSSize::new(7.0, 7.0));
-            NSBezierPath::bezierPathWithOvalInRect(dot).fill();
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(11.0, b.size.height - 20.0),
+                NSSize::new(7.0, 7.0),
+            ))
+            .fill();
 
             let meta_font = NSFont::systemFontOfSize(10.5);
             let meta_col = NSColor::secondaryLabelColor();
@@ -448,22 +655,22 @@ define_class!(
             let labels = self.ivars().labels.borrow();
             let max_val = counts.iter().copied().max().unwrap_or(0).max(1) as f64;
 
-            let bar_w = 22.0;
-            let gap = ((b.size.width - 12.0 - 7.0 * bar_w) / 6.0).clamp(8.0, 26.0);
+            let bar_w = 20.0;
+            let gap = ((b.size.width - 8.0 - 7.0 * bar_w) / 6.0).clamp(6.0, 20.0);
             let max_h = (b.size.height - 22.0).max(10.0);
 
             for i in 0..7 {
-                let x = 6.0 + i as f64 * (bar_w + gap);
+                let x = 4.0 + i as f64 * (bar_w + gap);
                 let frac = (counts[i] as f64 / max_val).clamp(0.0, 1.0);
                 let h = (6.0 + frac * (max_h - 6.0)).clamp(6.0, max_h);
                 let color = if i == 6 {
-                    accent_color()
+                    teal_color()
                 } else {
                     NSColor::tertiaryLabelColor()
                 };
                 color.setFill();
                 let rect = NSRect::new(NSPoint::new(x, 18.0), NSSize::new(bar_w, h));
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 5.0, 5.0).fill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 4.5, 4.5).fill();
 
                 let lbl = labels[i].as_str();
                 let font = if i == 6 {
@@ -471,11 +678,7 @@ define_class!(
                 } else {
                     NSFont::systemFontOfSize(10.5)
                 };
-                let col = if i == 6 {
-                    NSColor::labelColor()
-                } else {
-                    NSColor::secondaryLabelColor()
-                };
+                let col = if i == 6 { teal_color() } else { NSColor::secondaryLabelColor() };
                 draw_attr_text(
                     lbl,
                     NSRect::new(NSPoint::new(x, 2.0), NSSize::new(bar_w, 14.0)),
@@ -513,7 +716,8 @@ impl WeeklyBarsView {
 struct HomeTargetIvars {
     tx: Sender<Event>,
     tab: Cell<usize>,
-    hist_category: Cell<usize>, // 0 = All, 1..=6 = AppCategory::ALL[i-1]
+    smart_subtab: Cell<usize>, // 0 = Styles, 1 = Vocabulary, 2 = Snippets
+    hist_category: Cell<usize>,
     selected_history_id: Cell<Option<u64>>,
     filtered_history: RefCell<Vec<HistoryEntry>>,
     history_row_views: RefCell<Vec<Retained<HistoryRowView>>>,
@@ -537,12 +741,33 @@ define_class!(
     }
 
     impl HomeTarget {
+        #[unsafe(method(onOpenHistoryTab:))]
+        fn on_open_history_tab(&self, _sender: Option<&AnyObject>) {
+            self.ivars().tab.set(TAB_HISTORY);
+            HOME.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    apply_tab(state, TAB_HISTORY);
+                }
+            });
+        }
+
         #[unsafe(method(onOpenAiTab:))]
         fn on_open_ai_tab(&self, _sender: Option<&AnyObject>) {
             self.ivars().tab.set(TAB_AI_POLISH);
             HOME.with(|cell| {
                 if let Some(state) = cell.borrow().as_ref() {
                     apply_tab(state, TAB_AI_POLISH);
+                }
+            });
+        }
+
+        #[unsafe(method(onSmartSubtabChanged:))]
+        fn on_smart_subtab_changed(&self, sender: Option<&NSSegmentedControl>) {
+            let idx = sender.map(|s| s.selectedSegment().max(0) as usize).unwrap_or(0);
+            self.ivars().smart_subtab.set(idx);
+            HOME.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    apply_smart_subtab(state, idx);
                 }
             });
         }
@@ -683,6 +908,7 @@ define_class!(
                     "Loaded {} template — edit Base URL / Model or paste your API key, then Test or Save.",
                     preset.label
                 )));
+                s.ai_test_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
             });
         }
 
@@ -841,7 +1067,7 @@ define_class!(
             }
         }
 
-        // --- Settings tab actions ---
+        // --- Settings actions ---
         #[unsafe(method(onToggleHandsFree:))]
         fn on_toggle_hands_free(&self, sender: Option<&NSButton>) {
             let on = sender.is_some_and(|b| b.state() == NSControlStateValueOn);
@@ -900,6 +1126,7 @@ impl HomeTarget {
         let this = mtm.alloc::<Self>().set_ivars(HomeTargetIvars {
             tx,
             tab: Cell::new(0),
+            smart_subtab: Cell::new(0),
             hist_category: Cell::new(0),
             selected_history_id: Cell::new(None),
             filtered_history: RefCell::new(Vec::new()),
@@ -920,27 +1147,31 @@ struct PackRowWidgets {
 struct HomeState {
     window: Retained<NSWindow>,
     target: Retained<HomeTarget>,
-    nav_items: Vec<Retained<SidebarItemView>>,
-    sidebar_footer: Retained<NSTextField>,
+    nav_items: Vec<Retained<TopNavItemView>>,
+    status_badge: Retained<StatusBadgeView>,
     panes: Vec<Retained<NSView>>,
 
-    // Home pane widgets
-    status_pill: Retained<NSTextField>,
-    hero_chord_lbl: Retained<NSTextField>,
-    hero_detail_lbl: Retained<NSTextField>,
+    // Studio pane widgets
     perm_banner: Retained<SurfaceCardView>,
     perm_label: Retained<NSTextField>,
-    stats_card: Retained<SurfaceCardView>,
-    style_card: Retained<SurfaceCardView>,
-    recent_header: Retained<NSTextField>,
-    recent_cards: Vec<Retained<SurfaceCardView>>,
+    console_card: Retained<SurfaceCardView>,
+    keycap_view: Retained<KeycapView>,
+    console_detail_lbl: Retained<NSTextField>,
+    console_hf_chk: Retained<NSButton>,
+    console_live_chk: Retained<NSButton>,
+    console_lat_chk: Retained<NSButton>,
+    console_snd_chk: Retained<NSButton>,
+    kpi_cards: Vec<Retained<SurfaceCardView>>,
     stat_words_lbl: Retained<NSTextField>,
     stat_dicts_lbl: Retained<NSTextField>,
     stat_wpm_lbl: Retained<NSTextField>,
+    activity_card: Retained<SurfaceCardView>,
     weekly_bars: Retained<WeeklyBarsView>,
     quick_style_seg: Retained<NSSegmentedControl>,
-    recent_labels: Vec<Retained<NSTextField>>,
-    recent_copy_btns: Vec<Retained<NSButton>>,
+    studio_ai_btn: Retained<NSButton>,
+    recent_card: Retained<SurfaceCardView>,
+    recent_empty_lbl: Retained<NSTextField>,
+    recent_scroll: Retained<NSScrollView>,
 
     // History pane widgets
     hist_enable_chk: Retained<NSButton>,
@@ -951,12 +1182,21 @@ struct HomeState {
     hist_detail_text: Retained<NSTextField>,
     hist_detail_note: Retained<NSTextField>,
 
-    // Styles pane widgets
+    // Smart Text subpanes (Styles | Vocabulary | Snippets)
+    smart_subpanes: Vec<Retained<NSView>>,
     style_segs: Vec<Retained<NSSegmentedControl>>,
     styles_ai_summary: Retained<NSTextField>,
+    latinize_chk: Retained<NSButton>,
+    pack_chks: Vec<Retained<NSButton>>,
+    vocab_from_field: Retained<NSTextField>,
+    vocab_to_field: Retained<NSTextField>,
+    vocab_scroll: Retained<NSScrollView>,
+    snip_trigger_field: Retained<NSTextField>,
+    snip_expand_field: Retained<NSTextField>,
+    snip_scroll: Retained<NSScrollView>,
 
     // AI Polish pane widgets
-    ai_status_pill: Retained<NSTextField>,
+    ai_status_badge: Retained<StatusBadgeView>,
     ai_enable_chk: Retained<NSButton>,
     ai_clean_chk: Retained<NSButton>,
     ai_provider_pop: Retained<NSPopUpButton>,
@@ -967,18 +1207,6 @@ struct HomeState {
     ai_clear_key_btn: Retained<NSButton>,
     ai_env_field: Retained<NSTextField>,
     ai_test_lbl: Retained<NSTextField>,
-
-    // Vocabulary pane widgets
-    latinize_chk: Retained<NSButton>,
-    pack_chks: Vec<Retained<NSButton>>,
-    vocab_from_field: Retained<NSTextField>,
-    vocab_to_field: Retained<NSTextField>,
-    vocab_scroll: Retained<NSScrollView>,
-
-    // Snippets pane widgets
-    snip_trigger_field: Retained<NSTextField>,
-    snip_expand_field: Retained<NSTextField>,
-    snip_scroll: Retained<NSScrollView>,
 
     // Languages pane widgets
     lang_mode_pop: Retained<NSPopUpButton>,
@@ -1108,153 +1336,95 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         let root = NSView::initWithFrame(mtm.alloc(), rect);
         let primary = NSColor::labelColor();
         let muted = NSColor::secondaryLabelColor();
-        let accent = accent_color();
-        let white = NSColor::colorWithSRGBRed_green_blue_alpha(0.97, 0.97, 0.99, 1.0);
-        let hero_muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.76, 0.82, 1.0);
+        let teal = teal_color();
+        let amber = amber_color();
 
-        // --- Left Sidebar ---
-        let sidebar = SurfaceCardView::new(
+        // ===================================================================
+        // UNIFIED TOP STUDIO HEADER BAR
+        // ===================================================================
+        let header = HeaderBarView::new(
             mtm,
-            NSRect::new(NSPoint::new(10.0, 10.0), NSSize::new(SIDEBAR_W - 10.0, WIN_H - 20.0)),
+            NSRect::new(NSPoint::new(0.0, WIN_H - HEADER_H), NSSize::new(WIN_W, HEADER_H)),
         );
-        let sb_h = WIN_H - 20.0;
-        if let Some(img) = png::idle().and_then(|r| ns_image_from_rgba(r, 34.0)) {
-            let iv = NSImageView::initWithFrame(
-                mtm.alloc(),
-                NSRect::new(NSPoint::new(14.0, sb_h - 52.0), NSSize::new(34.0, 34.0)),
-            );
-            iv.setImage(Some(&img));
-            sidebar.addSubview(&iv);
-        }
-        let brand = make_label(
+        let brand_mark = BrandMarkView::new(
             mtm,
-            NSRect::new(NSPoint::new(56.0, sb_h - 42.0), NSSize::new(124.0, 22.0)),
+            NSRect::new(NSPoint::new(20.0, 14.0), NSSize::new(34.0, 34.0)),
+        );
+        header.addSubview(&brand_mark);
+        header.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(62.0, 29.0), NSSize::new(92.0, 20.0)),
             "Walkie",
-            17.0,
+            16.5,
             true,
             &primary,
-        );
-        let brand_sub = make_label(
+        ));
+        header.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(56.0, sb_h - 57.0), NSSize::new(124.0, 15.0)),
-            "Voice Dictation",
+            NSRect::new(NSPoint::new(62.0, 13.0), NSSize::new(92.0, 15.0)),
+            concat!("v", env!("CARGO_PKG_VERSION"), " · Offline"),
             10.5,
             false,
             &muted,
-        );
-        sidebar.addSubview(&brand);
-        sidebar.addSubview(&brand_sub);
+        ));
 
-        let mut nav_items = Vec::with_capacity(NAV_ITEMS.len());
-        for (i, (glyph, title)) in NAV_ITEMS.iter().enumerate() {
-            let y = sb_h - 104.0 - (i as f64) * 38.0;
-            let item = SidebarItemView::new(
+        let mut nav_items = Vec::with_capacity(TOP_TABS.len());
+        let nav_start_x = 166.0;
+        let nav_w = 88.0;
+        let nav_gap = 4.0;
+        for (i, title) in TOP_TABS.iter().enumerate() {
+            let x = nav_start_x + (i as f64) * (nav_w + nav_gap);
+            let item = TopNavItemView::new(
                 mtm,
-                NSRect::new(NSPoint::new(10.0, y), NSSize::new(SIDEBAR_W - 30.0, 32.0)),
+                NSRect::new(NSPoint::new(x, 15.0), NSSize::new(nav_w, 32.0)),
                 i,
-                glyph,
                 title,
             );
-            sidebar.addSubview(&item);
+            header.addSubview(&item);
             nav_items.push(item);
         }
 
-        let sidebar_footer = make_label(
+        let status_badge = StatusBadgeView::new(
             mtm,
-            NSRect::new(NSPoint::new(14.0, 14.0), NSSize::new(SIDEBAR_W - 36.0, 34.0)),
-            concat!("Walkie v", env!("CARGO_PKG_VERSION"), "\n100% Offline Core"),
-            10.5,
-            false,
-            &muted,
+            NSRect::new(NSPoint::new(WIN_W - 186.0, 17.0), NSSize::new(166.0, 28.0)),
         );
-        sidebar_footer.setMaximumNumberOfLines(2);
-        sidebar.addSubview(&sidebar_footer);
-        root.addSubview(&sidebar);
+        header.addSubview(&status_badge);
+        root.addSubview(&header);
 
-        let pane_rect = NSRect::new(NSPoint::new(CONTENT_X, 12.0), NSSize::new(CONTENT_W, WIN_H - 24.0));
-        let ph = pane_rect.size.height;
+        let pane_rect = NSRect::new(NSPoint::new(PAD_X, 12.0), NSSize::new(CONTENT_W, CONTENT_H));
         let pw = pane_rect.size.width;
+        let ph = pane_rect.size.height;
 
         // ===================================================================
-        // PANE 0: HOME
+        // PANE 0: STUDIO (ORIGINAL ASYMMETRIC RADIO CONSOLE DASHBOARD)
         // ===================================================================
-        let p_home = NSView::initWithFrame(mtm.alloc(), pane_rect);
-        p_home.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(340.0, 28.0)),
-            "Walkie Dictation",
-            22.0,
-            true,
-            &primary,
-        ));
-        let status_pill = make_label(
-            mtm,
-            NSRect::new(NSPoint::new(pw - 260.0, ph - 28.0), NSSize::new(260.0, 22.0)),
-            "● Ready · Auto",
-            12.5,
-            true,
-            &accent,
-        );
-        status_pill.setAlignment(NSTextAlignment::Right);
-        p_home.addSubview(&status_pill);
+        let p_studio = NSView::initWithFrame(mtm.alloc(), pane_rect);
 
-        // Hero Hold-to-Talk Banner
-        let hero = HeroCardView::new(
+        // Amber permission warning bar (hidden when Accessibility + Mic are granted)
+        let perm_banner = SurfaceCardView::styled(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 168.0), NSSize::new(pw, 124.0)),
-        );
-        hero.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(22.0, 92.0), NSSize::new(420.0, 16.0)),
-            "HOLD TO TALK  ·  TAP TWICE FOR HANDS-FREE  ·  ESC CANCELS",
-            10.0,
-            true,
-            &accent,
-        ));
-        let hero_chord_lbl = make_label(
-            mtm,
-            NSRect::new(NSPoint::new(22.0, 50.0), NSSize::new(pw - 160.0, 36.0)),
-            "Hold Ctrl+Opt+D and talk.",
-            23.0,
-            true,
-            &white,
-        );
-        let hero_detail_lbl = make_label(
-            mtm,
-            NSRect::new(NSPoint::new(22.0, 14.0), NSSize::new(pw - 160.0, 32.0)),
-            "Speak Persian or English in any app. Release to type at your cursor.",
-            12.0,
+            NSRect::new(NSPoint::new(0.0, ph - 40.0), NSSize::new(pw, 40.0)),
             false,
-            &hero_muted,
-        );
-        hero_detail_lbl.setMaximumNumberOfLines(2);
-        hero.addSubview(&hero_chord_lbl);
-        hero.addSubview(&hero_detail_lbl);
-        p_home.addSubview(&hero);
-
-        // Permissions warning banner (shown only when Mic/Accessibility missing)
-        let perm_banner = SurfaceCardView::new(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 216.0), NSSize::new(pw, 38.0)),
+            true,
         );
         let perm_label = make_label(
             mtm,
-            NSRect::new(NSPoint::new(14.0, 10.0), NSSize::new(pw - 224.0, 18.0)),
+            NSRect::new(NSPoint::new(14.0, 11.0), NSSize::new(pw - 224.0, 18.0)),
             "",
             12.0,
             true,
-            &accent,
+            &amber,
         );
         let perm_fix = make_button(
             mtm,
-            NSRect::new(NSPoint::new(pw - 200.0, 5.0), NSSize::new(114.0, 26.0)),
+            NSRect::new(NSPoint::new(pw - 202.0, 6.0), NSSize::new(114.0, 26.0)),
             "Fix Permissions",
             &target,
             sel!(onOpenSettingsModal:),
         );
         let perm_recheck = make_button(
             mtm,
-            NSRect::new(NSPoint::new(pw - 82.0, 5.0), NSSize::new(72.0, 26.0)),
+            NSRect::new(NSPoint::new(pw - 82.0, 6.0), NSSize::new(72.0, 26.0)),
             "Recheck",
             &target,
             sel!(onRecheckPermissions:),
@@ -1263,105 +1433,223 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         perm_banner.addSubview(&perm_fix);
         perm_banner.addSubview(&perm_recheck);
         perm_banner.setHidden(true);
-        p_home.addSubview(&perm_banner);
+        p_studio.addSubview(&perm_banner);
 
-        // Two-column mid row: Weekly Stats Card (left) + Quick Style Card (right)
-        let mid_y = ph - 344.0;
-        let card_h = 162.0;
-        let left_w = (pw - 14.0) * 0.56;
-        let right_w = pw - 14.0 - left_w;
+        let left_w = 342.0;
+        let right_x = left_w + 16.0;
+        let right_w = pw - right_x;
 
-        let stats_card = SurfaceCardView::new(
+        // Left Column: Walkie Radio Console Card
+        let console_card = SurfaceCardView::styled(
             mtm,
-            NSRect::new(NSPoint::new(0.0, mid_y), NSSize::new(left_w, card_h)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(left_w, ph)),
+            true,
+            false,
         );
-        stats_card.addSubview(&make_label(
+        let kicker = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, card_h - 26.0), NSSize::new(180.0, 18.0)),
-            "This week (local)",
-            12.5,
+            NSRect::new(NSPoint::new(18.0, ph - 34.0), NSSize::new(left_w - 36.0, 16.0)),
+            "PUSH-TO-TALK CONSOLE",
+            10.5,
+            true,
+            &teal,
+        );
+        kicker.setAlignment(NSTextAlignment::Center);
+        console_card.addSubview(&kicker);
+
+        let keycap_view = KeycapView::new(
+            mtm,
+            NSRect::new(NSPoint::new(34.0, ph - 126.0), NSSize::new(left_w - 68.0, 78.0)),
+        );
+        console_card.addSubview(&keycap_view);
+
+        let guide1 = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, ph - 156.0), NSSize::new(left_w - 36.0, 20.0)),
+            "Hold to speak · Release to type",
+            13.5,
             true,
             &primary,
+        );
+        guide1.setAlignment(NSTextAlignment::Center);
+        let guide2 = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, ph - 178.0), NSSize::new(left_w - 36.0, 18.0)),
+            "Tap twice for Hands-Free · Esc cancels",
+            11.5,
+            false,
+            &muted,
+        );
+        guide2.setAlignment(NSTextAlignment::Center);
+        let console_detail_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, ph - 216.0), NSSize::new(left_w - 36.0, 32.0)),
+            "Ready to dictate in Persian & English.",
+            11.5,
+            false,
+            &muted,
+        );
+        console_detail_lbl.setAlignment(NSTextAlignment::Center);
+        console_detail_lbl.setMaximumNumberOfLines(2);
+        console_card.addSubview(&guide1);
+        console_card.addSubview(&guide2);
+        console_card.addSubview(&console_detail_lbl);
+
+        // Quick Controls inside Radio Console
+        console_card.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, 212.0), NSSize::new(left_w - 36.0, 18.0)),
+            "QUICK CONTROLS",
+            10.5,
+            true,
+            &teal,
         ));
+        let console_hf_chk = make_checkbox(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, 180.0), NSSize::new(left_w - 36.0, 22.0)),
+            "Double-tap Hands-Free lock",
+            &target,
+            sel!(onToggleHandsFree:),
+        );
+        let console_live_chk = make_checkbox(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, 150.0), NSSize::new(left_w - 36.0, 22.0)),
+            "Live preview card while speaking",
+            &target,
+            sel!(onToggleLive:),
+        );
+        let console_lat_chk = make_checkbox(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, 120.0), NSSize::new(left_w - 36.0, 22.0)),
+            "English tech terms → Latin script",
+            &target,
+            sel!(onToggleLatinize:),
+        );
+        let console_snd_chk = make_checkbox(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, 90.0), NSSize::new(left_w - 36.0, 22.0)),
+            "Subtle audio cues",
+            &target,
+            sel!(onToggleSound:),
+        );
+        console_card.addSubview(&console_hf_chk);
+        console_card.addSubview(&console_live_chk);
+        console_card.addSubview(&console_lat_chk);
+        console_card.addSubview(&console_snd_chk);
+
+        let console_copy_btn = make_button(
+            mtm,
+            NSRect::new(NSPoint::new(18.0, 18.0), NSSize::new(148.0, 30.0)),
+            "Copy Last",
+            &target,
+            sel!(onCopyLast:),
+        );
+        let console_cfg_btn = make_button(
+            mtm,
+            NSRect::new(NSPoint::new(174.0, 18.0), NSSize::new(150.0, 30.0)),
+            "Shortcut & Mic…",
+            &target,
+            sel!(onOpenSettingsModal:),
+        );
+        console_card.addSubview(&console_copy_btn);
+        console_card.addSubview(&console_cfg_btn);
+        p_studio.addSubview(&console_card);
+
+        // Right Column Top: 3 Individual KPI Metric Cards
+        let kpi_h = 84.0;
+        let kpi_gap = 12.0;
+        let kpi_w = (right_w - kpi_gap * 2.0) / 3.0;
+        let mut kpi_cards = Vec::new();
         let stat_words_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, card_h - 60.0), NSSize::new(115.0, 28.0)),
+            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(kpi_w - 32.0, 32.0)),
             "0",
-            22.0,
+            25.0,
             true,
             &primary,
         );
         let stat_dicts_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(138.0, card_h - 60.0), NSSize::new(100.0, 28.0)),
+            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(kpi_w - 32.0, 32.0)),
             "0",
-            22.0,
+            25.0,
             true,
             &primary,
         );
         let stat_wpm_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(244.0, card_h - 60.0), NSSize::new(110.0, 28.0)),
+            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(kpi_w - 32.0, 32.0)),
             "0",
-            22.0,
+            25.0,
             true,
             &primary,
         );
-        stats_card.addSubview(&stat_words_lbl);
-        stats_card.addSubview(&stat_dicts_lbl);
-        stats_card.addSubview(&stat_wpm_lbl);
-        stats_card.addSubview(&make_label(
+        for (i, (title, val_lbl)) in [
+            ("WORDS (7 DAYS)", &stat_words_lbl),
+            ("DICTATIONS", &stat_dicts_lbl),
+            ("PACE (WPM)", &stat_wpm_lbl),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = right_x + (i as f64) * (kpi_w + kpi_gap);
+            let card = SurfaceCardView::new(
+                mtm,
+                NSRect::new(NSPoint::new(x, ph - kpi_h), NSSize::new(kpi_w, kpi_h)),
+            );
+            card.addSubview(&make_label(
+                mtm,
+                NSRect::new(NSPoint::new(16.0, kpi_h - 28.0), NSSize::new(kpi_w - 32.0, 16.0)),
+                title,
+                10.0,
+                true,
+                &muted,
+            ));
+            card.addSubview(val_lbl);
+            p_studio.addSubview(&card);
+            kpi_cards.push(card);
+        }
+
+        // Right Column Mid: 7-Day Activity + Quick Style Card
+        let act_h = 152.0;
+        let act_y = ph - kpi_h - 14.0 - act_h;
+        let activity_card = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(16.0, card_h - 76.0), NSSize::new(115.0, 16.0)),
-            "words",
-            11.0,
-            false,
-            &muted,
-        ));
-        stats_card.addSubview(&make_label(
+            NSRect::new(NSPoint::new(right_x, act_y), NSSize::new(right_w, act_h)),
+        );
+        activity_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(138.0, card_h - 76.0), NSSize::new(100.0, 16.0)),
-            "dictations",
-            11.0,
-            false,
-            &muted,
-        ));
-        stats_card.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(244.0, card_h - 76.0), NSSize::new(110.0, 16.0)),
-            "words / min",
-            11.0,
-            false,
-            &muted,
+            NSRect::new(NSPoint::new(16.0, act_h - 28.0), NSSize::new(180.0, 18.0)),
+            "7-Day Activity",
+            12.5,
+            true,
+            &primary,
         ));
         let weekly_bars = WeeklyBarsView::new(
             mtm,
-            NSRect::new(NSPoint::new(12.0, 10.0), NSSize::new(left_w - 24.0, 66.0)),
+            NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(230.0, act_h - 46.0)),
         );
-        stats_card.addSubview(&weekly_bars);
-        p_home.addSubview(&stats_card);
+        activity_card.addSubview(&weekly_bars);
 
-        let style_card = SurfaceCardView::new(
+        let st_x = 258.0;
+        let st_w = right_w - st_x - 16.0;
+        activity_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(left_w + 14.0, mid_y), NSSize::new(right_w, card_h)),
-        );
-        style_card.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(16.0, card_h - 26.0), NSSize::new(200.0, 18.0)),
-            "Default writing style",
+            NSRect::new(NSPoint::new(st_x, act_h - 28.0), NSSize::new(st_w, 18.0)),
+            "Default Writing Style",
             12.5,
             true,
             &primary,
         ));
         let quick_style_seg = NSSegmentedControl::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(14.0, card_h - 66.0), NSSize::new(right_w - 28.0, 28.0)),
+            NSRect::new(NSPoint::new(st_x, act_h - 66.0), NSSize::new(st_w, 26.0)),
         );
         quick_style_seg.setSegmentCount(3);
         quick_style_seg.setLabel_forSegment(&NSString::from_str("As spoken"), 0);
         quick_style_seg.setLabel_forSegment(&NSString::from_str("Clean"), 1);
         quick_style_seg.setLabel_forSegment(&NSString::from_str("Formal"), 2);
-        let qsw = (right_w - 34.0) / 3.0;
+        let qsw = (st_w - 6.0) / 3.0;
         for s_i in 0..3 {
             quick_style_seg.setWidth_forSegment(qsw, s_i);
         }
@@ -1369,75 +1657,73 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             quick_style_seg.setTarget(Some(&target));
             quick_style_seg.setAction(Some(sel!(onQuickStyleChanged:)));
         }
-        style_card.addSubview(&quick_style_seg);
-        let style_note = make_label(
+        activity_card.addSubview(&quick_style_seg);
+
+        let st_hint = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 46.0), NSSize::new(right_w - 32.0, 40.0)),
-            "Clean fixes Persian ZWNJ & converts enabled English terms offline. Configure per-app rules in Styles.",
+            NSRect::new(NSPoint::new(st_x, 46.0), NSSize::new(st_w, 34.0)),
+            "Clean fixes Persian ZWNJ & English terms offline.",
             11.0,
             false,
             &muted,
         );
-        style_note.setMaximumNumberOfLines(3);
-        style_card.addSubview(&style_note);
-        let copy_last_btn = make_button(
-            mtm,
-            NSRect::new(NSPoint::new(14.0, 12.0), NSSize::new(right_w - 28.0, 26.0)),
-            "Copy Last Dictation",
-            &target,
-            sel!(onCopyLast:),
-        );
-        style_card.addSubview(&copy_last_btn);
-        p_home.addSubview(&style_card);
+        st_hint.setMaximumNumberOfLines(2);
+        activity_card.addSubview(&st_hint);
 
-        // Recent dictations (up to 4 rows)
-        let recent_header = make_label(
+        let studio_ai_btn = make_button(
             mtm,
-            NSRect::new(NSPoint::new(0.0, mid_y - 32.0), NSSize::new(220.0, 20.0)),
-            "Recent dictations",
-            13.5,
+            NSRect::new(NSPoint::new(st_x, 12.0), NSSize::new(st_w, 26.0)),
+            "AI Polish: Off →",
+            &target,
+            sel!(onOpenAiTab:),
+        );
+        activity_card.addSubview(&studio_ai_btn);
+        p_studio.addSubview(&activity_card);
+
+        // Right Column Bottom: Single Clean Recent Activity Card (NO empty boxes!)
+        let rec_h = (act_y - 14.0).max(160.0);
+        let recent_card = SurfaceCardView::new(
+            mtm,
+            NSRect::new(NSPoint::new(right_x, 0.0), NSSize::new(right_w, rec_h)),
+        );
+        recent_card.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, rec_h - 32.0), NSSize::new(220.0, 20.0)),
+            "Recent Dictations",
+            13.0,
             true,
             &primary,
+        ));
+        let view_all_btn = make_button(
+            mtm,
+            NSRect::new(NSPoint::new(right_w - 110.0, rec_h - 34.0), NSSize::new(96.0, 24.0)),
+            "Open History",
+            &target,
+            sel!(onOpenHistoryTab:),
         );
-        p_home.addSubview(&recent_header);
-        let mut recent_cards = Vec::new();
-        let mut recent_labels = Vec::new();
-        let mut recent_copy_btns = Vec::new();
-        for i in 0..4 {
-            let y = mid_y - 74.0 - (i as f64) * 46.0;
-            let row_card = SurfaceCardView::new(
-                mtm,
-                NSRect::new(NSPoint::new(0.0, y), NSSize::new(pw, 40.0)),
-            );
-            let lbl = make_label(
-                mtm,
-                NSRect::new(NSPoint::new(14.0, 10.0), NSSize::new(pw - 96.0, 20.0)),
-                if i == 0 {
-                    "No dictations yet — hold your shortcut and speak."
-                } else {
-                    ""
-                },
-                12.5,
-                false,
-                &primary,
-            );
-            lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            let cp = make_button(
-                mtm,
-                NSRect::new(NSPoint::new(pw - 74.0, 7.0), NSSize::new(62.0, 26.0)),
-                "Copy",
-                &target,
-                sel!(onCopyRecent:),
-            );
-            cp.setTag(i as isize);
-            cp.setHidden(true);
-            row_card.addSubview(&lbl);
-            row_card.addSubview(&cp);
-            p_home.addSubview(&row_card);
-            recent_cards.push(row_card);
-            recent_labels.push(lbl);
-            recent_copy_btns.push(cp);
-        }
+        recent_card.addSubview(&view_all_btn);
+
+        let recent_empty_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(24.0, (rec_h - 60.0) * 0.5), NSSize::new(right_w - 48.0, 42.0)),
+            "No dictations yet — hold your shortcut in any app and speak.",
+            12.5,
+            false,
+            &muted,
+        );
+        recent_empty_lbl.setAlignment(NSTextAlignment::Center);
+        recent_empty_lbl.setMaximumNumberOfLines(2);
+        recent_card.addSubview(&recent_empty_lbl);
+
+        let recent_scroll = NSScrollView::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(10.0, 10.0), NSSize::new(right_w - 20.0, rec_h - 50.0)),
+        );
+        recent_scroll.setHasVerticalScroller(true);
+        recent_scroll.setDrawsBackground(false);
+        recent_scroll.setHidden(true);
+        recent_card.addSubview(&recent_scroll);
+        p_studio.addSubview(&recent_card);
 
         // ===================================================================
         // PANE 1: HISTORY
@@ -1445,15 +1731,15 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         let p_hist = NSView::initWithFrame(mtm.alloc(), pane_rect);
         p_hist.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(220.0, 28.0)),
-            "History",
-            22.0,
+            NSRect::new(NSPoint::new(0.0, ph - 30.0), NSSize::new(220.0, 26.0)),
+            "Dictation History",
+            20.0,
             true,
             &primary,
         ));
         let clear_hist_btn = make_button(
             mtm,
-            NSRect::new(NSPoint::new(pw - 118.0, ph - 32.0), NSSize::new(118.0, 28.0)),
+            NSRect::new(NSPoint::new(pw - 118.0, ph - 30.0), NSSize::new(118.0, 28.0)),
             "Clear History",
             &target,
             sel!(onClearHistory:),
@@ -1462,14 +1748,14 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         let hist_enable_chk = make_checkbox(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 62.0), NSSize::new(350.0, 22.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 58.0), NSSize::new(360.0, 22.0)),
             "Save history locally on this Mac (opt-in, stays offline)",
             &target,
             sel!(onHistoryPolicyChanged:),
         );
         let hist_raw_chk = make_checkbox(
             mtm,
-            NSRect::new(NSPoint::new(362.0, ph - 62.0), NSSize::new(280.0, 22.0)),
+            NSRect::new(NSPoint::new(374.0, ph - 58.0), NSSize::new(280.0, 22.0)),
             "Also keep raw pre-polish text",
             &target,
             sel!(onHistoryPolicyChanged:),
@@ -1479,7 +1765,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         let hist_search_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, ph - 98.0), NSSize::new(240.0, 26.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 94.0), NSSize::new(270.0, 26.0)),
         );
         hist_search_field.setPlaceholderString(Some(&NSString::from_str("Search dictations…")));
         unsafe {
@@ -1490,11 +1776,11 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         let hist_filter = NSSegmentedControl::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(248.0, ph - 99.0), NSSize::new(pw - 248.0, 28.0)),
+            NSRect::new(NSPoint::new(280.0, ph - 95.0), NSSize::new(pw - 280.0, 28.0)),
         );
         hist_filter.setSegmentCount(7);
         let flabels = ["All", "Email", "Chat", "Notes", "Code", "Term", "Other"];
-        let fw = (pw - 256.0) / 7.0;
+        let fw = (pw - 288.0) / 7.0;
         for (i, l) in flabels.iter().enumerate() {
             hist_filter.setLabel_forSegment(&NSString::from_str(l), i as isize);
             hist_filter.setWidth_forSegment(fw, i as isize);
@@ -1506,9 +1792,9 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         }
         p_hist.addSubview(&hist_filter);
 
-        let list_w = (pw - 14.0) * 0.52;
-        let det_w = pw - 14.0 - list_w;
-        let body_h = ph - 114.0;
+        let list_w = (pw - 16.0) * 0.50;
+        let det_w = pw - 16.0 - list_w;
+        let body_h = ph - 110.0;
 
         let hist_scroll = NSScrollView::initWithFrame(
             mtm.alloc(),
@@ -1520,7 +1806,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         let detail_card = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(list_w + 14.0, 0.0), NSSize::new(det_w, body_h)),
+            NSRect::new(NSPoint::new(list_w + 16.0, 0.0), NSSize::new(det_w, body_h)),
         );
         let hist_detail_meta = make_label(
             mtm,
@@ -1573,46 +1859,68 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         p_hist.setHidden(true);
 
         // ===================================================================
-        // PANE 2: STYLES (PER APP)
+        // PANE 2: SMART TEXT (SUB-TABS: STYLES | VOCABULARY | SNIPPETS)
         // ===================================================================
-        let p_styles = NSView::initWithFrame(mtm.alloc(), pane_rect);
-        p_styles.addSubview(&make_label(
+        let p_smart = NSView::initWithFrame(mtm.alloc(), pane_rect);
+        p_smart.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(380.0, 28.0)),
-            "Writing Styles (Per App)",
-            22.0,
+            NSRect::new(NSPoint::new(0.0, ph - 30.0), NSSize::new(260.0, 26.0)),
+            "Smart Text",
+            20.0,
             true,
             &primary,
         ));
-        p_styles.addSubview(&make_label(
+        let smart_seg = NSSegmentedControl::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(pw - 420.0, ph - 32.0), NSSize::new(420.0, 28.0)),
+        );
+        smart_seg.setSegmentCount(3);
+        smart_seg.setLabel_forSegment(&NSString::from_str("Per-App Styles"), 0);
+        smart_seg.setLabel_forSegment(&NSString::from_str("Vocabulary & Packs"), 1);
+        smart_seg.setLabel_forSegment(&NSString::from_str("Voice Snippets"), 2);
+        for k in 0..3 {
+            smart_seg.setWidth_forSegment(138.0, k);
+        }
+        smart_seg.setSelectedSegment(0);
+        unsafe {
+            smart_seg.setTarget(Some(&target));
+            smart_seg.setAction(Some(sel!(onSmartSubtabChanged:)));
+        }
+        p_smart.addSubview(&smart_seg);
+
+        let sub_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, ph - 46.0));
+        let sh = sub_rect.size.height;
+
+        // Subpane 0: Per-App Styles
+        let sp_styles = NSView::initWithFrame(mtm.alloc(), sub_rect);
+        sp_styles.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 54.0), NSSize::new(pw, 18.0)),
-            "Walkie detects the active app category automatically. Clean works 100% offline; Formal uses optional Custom AI Polish when enabled.",
+            NSRect::new(NSPoint::new(0.0, sh - 22.0), NSSize::new(pw, 18.0)),
+            "Walkie detects the active app category automatically. Clean works 100% offline; Formal uses optional AI Polish when enabled.",
             11.5,
             false,
             &muted,
         ));
-
         let cat_w = (pw - 16.0) * 0.56;
         let ex_w = pw - 16.0 - cat_w;
         let mut style_segs = Vec::new();
         for (i, cat) in AppCategory::ALL.iter().enumerate() {
-            let y = ph - 134.0 - (i as f64) * 74.0;
+            let y = sh - 96.0 - (i as f64) * 70.0;
             let card = SurfaceCardView::new(
                 mtm,
-                NSRect::new(NSPoint::new(0.0, y), NSSize::new(cat_w, 66.0)),
+                NSRect::new(NSPoint::new(0.0, y), NSSize::new(cat_w, 62.0)),
             );
             card.addSubview(&make_label(
                 mtm,
-                NSRect::new(NSPoint::new(14.0, 39.0), NSSize::new(172.0, 18.0)),
+                NSRect::new(NSPoint::new(14.0, 36.0), NSSize::new(220.0, 18.0)),
                 cat.label(),
-                13.0,
+                12.5,
                 true,
                 &primary,
             ));
             card.addSubview(&make_label(
                 mtm,
-                NSRect::new(NSPoint::new(14.0, 10.0), NSSize::new(cat_w - 28.0, 16.0)),
+                NSRect::new(NSPoint::new(14.0, 9.0), NSSize::new(cat_w - 28.0, 16.0)),
                 cat.subtitle(),
                 10.5,
                 false,
@@ -1620,7 +1928,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             ));
             let seg = NSSegmentedControl::initWithFrame(
                 mtm.alloc(),
-                NSRect::new(NSPoint::new(cat_w - 214.0, 32.0), NSSize::new(202.0, 25.0)),
+                NSRect::new(NSPoint::new(cat_w - 214.0, 30.0), NSSize::new(202.0, 24.0)),
             );
             seg.setSegmentCount(3);
             seg.setLabel_forSegment(&NSString::from_str("As spoken"), 0);
@@ -1635,28 +1943,27 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
                 seg.setAction(Some(sel!(onCategoryStyleChanged:)));
             }
             card.addSubview(&seg);
-            p_styles.addSubview(&card);
+            sp_styles.addSubview(&card);
             style_segs.push(seg);
         }
 
-        // Right column: spacious 3-way example card + quick link to AI Polish tab
         let ex_card = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(cat_w + 16.0, ph - 360.0), NSSize::new(ex_w, 292.0)),
+            NSRect::new(NSPoint::new(cat_w + 16.0, sh - 310.0), NSSize::new(ex_w, 276.0)),
         );
         ex_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 260.0), NSSize::new(ex_w - 32.0, 20.0)),
-            "Same sentence, three ways",
-            13.5,
+            NSRect::new(NSPoint::new(16.0, 246.0), NSSize::new(ex_w - 32.0, 20.0)),
+            "Formatting comparison",
+            13.0,
             true,
             &primary,
         ));
         let ex_body = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 16.0), NSSize::new(ex_w - 32.0, 236.0)),
+            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(ex_w - 32.0, 224.0)),
             "",
-            12.5,
+            12.0,
             false,
             &primary,
         );
@@ -1664,91 +1971,219 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         set_natural_bidi_text(
             &ex_body,
             "AS SPOKEN:\nسلام می تونیم کد رو روی گیت هاب بذاریم\n\nCLEAN (۱۰۰٪ آفلاین):\nسلام، می‌تونیم کد رو روی GitHub بذاریم\n\nFORMAL (با Custom AI Polish):\nسلام، آیا می‌توانیم کد را روی GitHub قرار دهیم؟",
-            12.5,
+            12.0,
         );
         ex_card.addSubview(&ex_body);
-        p_styles.addSubview(&ex_card);
+        sp_styles.addSubview(&ex_card);
 
-        let ai_promo_card = SurfaceCardView::new(
+        let ai_link_card = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(cat_w + 16.0, ph - 504.0), NSSize::new(ex_w, 130.0)),
+            NSRect::new(NSPoint::new(cat_w + 16.0, sh - 446.0), NSSize::new(ex_w, 122.0)),
         );
-        ai_promo_card.addSubview(&make_label(
+        ai_link_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 98.0), NSSize::new(ex_w - 32.0, 20.0)),
+            NSRect::new(NSPoint::new(16.0, 92.0), NSSize::new(ex_w - 32.0, 18.0)),
             "Optional Custom AI Polish",
-            13.0,
+            12.5,
             true,
-            &accent,
+            &teal,
         ));
         let styles_ai_summary = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 52.0), NSSize::new(ex_w - 32.0, 40.0)),
-            "Currently Off (100% offline). Connect any custom OpenAI-compatible API (Base URL + API Key) or local Ollama.",
-            11.5,
+            NSRect::new(NSPoint::new(16.0, 48.0), NSSize::new(ex_w - 32.0, 38.0)),
+            "Currently Off (100% offline). Connect any custom OpenAI-compatible API or local Ollama.",
+            11.0,
             false,
             &muted,
         );
         styles_ai_summary.setMaximumNumberOfLines(3);
         let open_ai_btn = make_button(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(ex_w - 32.0, 28.0)),
-            "Configure Custom AI Polish →",
+            NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(ex_w - 32.0, 28.0)),
+            "Open AI Polish Settings →",
             &target,
             sel!(onOpenAiTab:),
         );
-        ai_promo_card.addSubview(&styles_ai_summary);
-        ai_promo_card.addSubview(&open_ai_btn);
-        p_styles.addSubview(&ai_promo_card);
-        p_styles.setHidden(true);
+        ai_link_card.addSubview(&styles_ai_summary);
+        ai_link_card.addSubview(&open_ai_btn);
+        sp_styles.addSubview(&ai_link_card);
 
-        // ===================================================================
-        // PANE 3: CUSTOM AI POLISH (DEDICATED SPACIOUS PAGE)
-        // ===================================================================
-        let p_ai = NSView::initWithFrame(mtm.alloc(), pane_rect);
-        p_ai.addSubview(&make_label(
+        // Subpane 1: Vocabulary & Packs
+        let sp_vocab = NSView::initWithFrame(mtm.alloc(), sub_rect);
+        let latinize_chk = make_checkbox(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(340.0, 28.0)),
-            "Custom AI Polish",
-            22.0,
-            true,
-            &primary,
-        ));
-        let ai_status_pill = make_label(
-            mtm,
-            NSRect::new(NSPoint::new(pw - 260.0, ph - 28.0), NSSize::new(260.0, 22.0)),
-            "● Off · 100% Offline",
-            12.5,
-            true,
-            &muted,
+            NSRect::new(NSPoint::new(0.0, sh - 26.0), NSSize::new(pw, 22.0)),
+            "Convert English tech terms & proper nouns to Latin script (GitHub, GPT, Opus, Skill…)",
+            &target,
+            sel!(onToggleLatinize:),
         );
-        ai_status_pill.setAlignment(NSTextAlignment::Right);
-        p_ai.addSubview(&ai_status_pill);
-        p_ai.addSubview(&make_label(
+        sp_vocab.addSubview(&latinize_chk);
+
+        sp_vocab.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 54.0), NSSize::new(pw, 18.0)),
-            "Optionally polish dictations using any custom OpenAI-compatible API (Base URL + API Key) or a local server.",
+            NSRect::new(NSPoint::new(0.0, sh - 54.0), NSSize::new(340.0, 18.0)),
+            "BUILT-IN VOCABULARY PACKS",
+            10.5,
+            true,
+            &teal,
+        ));
+        let pack_col_w = (pw - 14.0) * 0.5;
+        let mut pack_chks = Vec::new();
+        for (i, pack) in VOCAB_PACKS.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let x = (col as f64) * (pack_col_w + 14.0);
+            let y = sh - 118.0 - (row as f64) * 62.0;
+            let card = SurfaceCardView::new(
+                mtm,
+                NSRect::new(NSPoint::new(x, y), NSSize::new(pack_col_w, 54.0)),
+            );
+            let chk = make_checkbox(
+                mtm,
+                NSRect::new(NSPoint::new(12.0, 26.0), NSSize::new(pack_col_w - 24.0, 20.0)),
+                &format!("{} ({} terms)", pack.name, pack.entries.len()),
+                &target,
+                sel!(onToggleVocabPack:),
+            );
+            chk.setTag(i as isize);
+            card.addSubview(&chk);
+            card.addSubview(&make_label(
+                mtm,
+                NSRect::new(NSPoint::new(30.0, 6.0), NSSize::new(pack_col_w - 42.0, 16.0)),
+                pack.description,
+                10.5,
+                false,
+                &muted,
+            ));
+            sp_vocab.addSubview(&card);
+            pack_chks.push(chk);
+        }
+
+        let cust_top = sh - 208.0;
+        sp_vocab.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, cust_top), NSSize::new(360.0, 18.0)),
+            "CUSTOM VOCABULARY OVERRIDES (HIGHEST PRIORITY)",
+            10.5,
+            true,
+            &teal,
+        ));
+        let vocab_from_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(0.0, cust_top - 34.0), NSSize::new(260.0, 26.0)),
+        );
+        vocab_from_field.setPlaceholderString(Some(&NSString::from_str("Spoken (e.g. واکی)")));
+        let vocab_to_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(268.0, cust_top - 34.0), NSSize::new(pw - 364.0, 26.0)),
+        );
+        vocab_to_field.setPlaceholderString(Some(&NSString::from_str("Write as (e.g. Walkie)")));
+        let vocab_add = make_button(
+            mtm,
+            NSRect::new(NSPoint::new(pw - 88.0, cust_top - 35.0), NSSize::new(88.0, 28.0)),
+            "Add",
+            &target,
+            sel!(onAddVocab:),
+        );
+        sp_vocab.addSubview(&vocab_from_field);
+        sp_vocab.addSubview(&vocab_to_field);
+        sp_vocab.addSubview(&vocab_add);
+
+        let vocab_scroll = NSScrollView::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, cust_top - 46.0)),
+        );
+        vocab_scroll.setHasVerticalScroller(true);
+        vocab_scroll.setDrawsBackground(false);
+        sp_vocab.addSubview(&vocab_scroll);
+        sp_vocab.setHidden(true);
+
+        // Subpane 2: Voice Snippets
+        let sp_snip = NSView::initWithFrame(mtm.alloc(), sub_rect);
+        sp_snip.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, sh - 22.0), NSSize::new(pw, 18.0)),
+            "Say a short trigger phrase and Walkie expands it automatically (e.g. \"ایمیل من\" → your@email.com).",
             12.0,
             false,
             &muted,
         ));
+        let snip_trigger_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(0.0, sh - 60.0), NSSize::new(250.0, 26.0)),
+        );
+        snip_trigger_field.setPlaceholderString(Some(&NSString::from_str("Trigger phrase…")));
+        let snip_expand_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(258.0, sh - 60.0), NSSize::new(pw - 354.0, 26.0)),
+        );
+        snip_expand_field.setPlaceholderString(Some(&NSString::from_str("Expanded text…")));
+        let snip_add = make_button(
+            mtm,
+            NSRect::new(NSPoint::new(pw - 88.0, sh - 61.0), NSSize::new(88.0, 28.0)),
+            "Add",
+            &target,
+            sel!(onAddSnippet:),
+        );
+        sp_snip.addSubview(&snip_trigger_field);
+        sp_snip.addSubview(&snip_expand_field);
+        sp_snip.addSubview(&snip_add);
 
-        // Card 1: Enable & Scope
+        let snip_scroll = NSScrollView::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, sh - 76.0)),
+        );
+        snip_scroll.setHasVerticalScroller(true);
+        snip_scroll.setDrawsBackground(false);
+        sp_snip.addSubview(&snip_scroll);
+        sp_snip.setHidden(true);
+
+        p_smart.addSubview(&sp_styles);
+        p_smart.addSubview(&sp_vocab);
+        p_smart.addSubview(&sp_snip);
+        p_smart.setHidden(true);
+
+        // ===================================================================
+        // PANE 3: CUSTOM AI POLISH
+        // ===================================================================
+        let p_ai = NSView::initWithFrame(mtm.alloc(), pane_rect);
+        p_ai.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, ph - 30.0), NSSize::new(340.0, 26.0)),
+            "Custom AI Polish",
+            20.0,
+            true,
+            &primary,
+        ));
+        let ai_status_badge = StatusBadgeView::new(
+            mtm,
+            NSRect::new(NSPoint::new(pw - 196.0, ph - 31.0), NSSize::new(196.0, 26.0)),
+        );
+        p_ai.addSubview(&ai_status_badge);
+        p_ai.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, ph - 52.0), NSSize::new(pw, 18.0)),
+            "Optionally polish dictations using any custom OpenAI-compatible Base URL + API Key, or a local server.",
+            11.5,
+            false,
+            &muted,
+        ));
+
         let ai_top_card = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 144.0), NSSize::new(pw, 76.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 134.0), NSSize::new(pw, 72.0)),
         );
         let ai_enable_chk = NSButton::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(16.0, 44.0), NSSize::new(pw - 32.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 40.0), NSSize::new(pw - 32.0, 22.0)),
         );
         ai_enable_chk.setButtonType(NSButtonType::Switch);
         ai_enable_chk.setTitle(&NSString::from_str(
-            "Enable optional AI Polish (strict 3.5 s timeout, silent offline fallback)",
+            "Enable optional AI Polish (strict 3.5 s timeout, automatic offline fallback)",
         ));
         let ai_clean_chk = NSButton::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(pw - 32.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(pw - 32.0, 22.0)),
         );
         ai_clean_chk.setButtonType(NSButtonType::Switch);
         ai_clean_chk.setTitle(&NSString::from_str(
@@ -1758,26 +2193,24 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ai_top_card.addSubview(&ai_clean_chk);
         p_ai.addSubview(&ai_top_card);
 
-        // Card 2: Custom Endpoint, Quick Presets, Model, Secure API Key & Test
-        let ai_form_h = 376.0;
-        let ai_form_y = ph - 156.0 - ai_form_h;
+        let ai_form_h = 344.0;
+        let ai_form_y = ph - 146.0 - ai_form_h;
         let ai_form_card = SurfaceCardView::new(
             mtm,
             NSRect::new(NSPoint::new(0.0, ai_form_y), NSSize::new(pw, ai_form_h)),
         );
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, ai_form_h - 30.0), NSSize::new(260.0, 18.0)),
-            "Custom API Endpoint & Credentials",
-            13.5,
+            NSRect::new(NSPoint::new(16.0, ai_form_h - 28.0), NSSize::new(320.0, 18.0)),
+            "CUSTOM API ENDPOINT & CREDENTIALS",
+            10.5,
             true,
-            &accent,
+            &teal,
         ));
 
-        // Quick-fill preset strip
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, ai_form_h - 60.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, ai_form_h - 56.0), NSSize::new(112.0, 18.0)),
             "Quick presets:",
             11.5,
             true,
@@ -1788,7 +2221,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             let px = 128.0 + (i as f64) * (preset_w + 6.0);
             let btn = make_button(
                 mtm,
-                NSRect::new(NSPoint::new(px, ai_form_h - 65.0), NSSize::new(preset_w, 26.0)),
+                NSRect::new(NSPoint::new(px, ai_form_h - 61.0), NSSize::new(preset_w, 25.0)),
                 preset.label,
                 &target,
                 sel!(onAiPresetClick:),
@@ -1797,10 +2230,9 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             ai_form_card.addSubview(&btn);
         }
 
-        // Provider mode popup
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, ai_form_h - 102.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, ai_form_h - 96.0), NSSize::new(112.0, 18.0)),
             "Connection:",
             12.0,
             true,
@@ -1808,17 +2240,16 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_provider_pop = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, ai_form_h - 107.0), NSSize::new(pw - 144.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, ai_form_h - 101.0), NSSize::new(pw - 144.0, 26.0)),
             false,
         );
         ai_provider_pop.addItemWithTitle(&NSString::from_str(AiProvider::OpenAiCompat.label()));
         ai_provider_pop.addItemWithTitle(&NSString::from_str(AiProvider::Ollama.label()));
         ai_form_card.addSubview(&ai_provider_pop);
 
-        // Base URL
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, ai_form_h - 142.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, ai_form_h - 134.0), NSSize::new(112.0, 18.0)),
             "Base URL:",
             12.0,
             true,
@@ -1826,7 +2257,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_endpoint_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, ai_form_h - 146.0), NSSize::new(pw - 144.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, ai_form_h - 138.0), NSSize::new(pw - 144.0, 26.0)),
         );
         ai_endpoint_field.setPlaceholderString(Some(&NSString::from_str(
             "https://api.openai.com/v1  or  https://your-custom-gateway.com/v1",
@@ -1834,17 +2265,16 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ai_form_card.addSubview(&ai_endpoint_field);
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(128.0, ai_form_h - 166.0), NSSize::new(pw - 144.0, 16.0)),
-            "Enter any OpenAI-compatible Base URL (or full /chat/completions URL) — path is normalized automatically.",
+            NSRect::new(NSPoint::new(128.0, ai_form_h - 157.0), NSSize::new(pw - 144.0, 15.0)),
+            "Any OpenAI-compatible Base URL (or full /chat/completions URL) — normalized automatically.",
             10.5,
             false,
             &muted,
         ));
 
-        // Model name
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, ai_form_h - 198.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, ai_form_h - 187.0), NSSize::new(112.0, 18.0)),
             "Model:",
             12.0,
             true,
@@ -1852,17 +2282,16 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_model_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, ai_form_h - 202.0), NSSize::new(pw - 144.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, ai_form_h - 191.0), NSSize::new(pw - 144.0, 26.0)),
         );
         ai_model_field.setPlaceholderString(Some(&NSString::from_str(
             "e.g. gpt-4o-mini, deepseek-chat, qwen2.5:3b, or custom model ID",
         )));
         ai_form_card.addSubview(&ai_model_field);
 
-        // API Key (NSSecureTextField) + saved badge + Clear Key button
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, ai_form_h - 240.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, ai_form_h - 227.0), NSSize::new(112.0, 18.0)),
             "API Key:",
             12.0,
             true,
@@ -1870,21 +2299,21 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_key_field = NSSecureTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, ai_form_h - 244.0), NSSize::new(pw - 248.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, ai_form_h - 231.0), NSSize::new(pw - 248.0, 26.0)),
         );
         ai_key_field.setPlaceholderString(Some(&NSString::from_str(
             "Paste API key (leave empty to keep existing saved key)",
         )));
         let ai_clear_key_btn = make_button(
             mtm,
-            NSRect::new(NSPoint::new(pw - 112.0, ai_form_h - 245.0), NSSize::new(96.0, 28.0)),
+            NSRect::new(NSPoint::new(pw - 112.0, ai_form_h - 232.0), NSSize::new(96.0, 28.0)),
             "Clear Key",
             &target,
             sel!(onClearAiKey:),
         );
         let ai_key_badge = make_label(
             mtm,
-            NSRect::new(NSPoint::new(128.0, ai_form_h - 266.0), NSSize::new(pw - 144.0, 16.0)),
+            NSRect::new(NSPoint::new(128.0, ai_form_h - 251.0), NSSize::new(pw - 144.0, 15.0)),
             "No API key saved yet (optional for local Ollama).",
             10.5,
             false,
@@ -1894,10 +2323,9 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ai_form_card.addSubview(&ai_clear_key_btn);
         ai_form_card.addSubview(&ai_key_badge);
 
-        // Optional Env Var fallback
         ai_form_card.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, ai_form_h - 298.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, ai_form_h - 280.0), NSSize::new(112.0, 18.0)),
             "Env fallback:",
             12.0,
             false,
@@ -1905,31 +2333,30 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_env_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, ai_form_h - 302.0), NSSize::new(pw - 144.0, 24.0)),
+            NSRect::new(NSPoint::new(128.0, ai_form_h - 284.0), NSSize::new(pw - 144.0, 24.0)),
         );
         ai_env_field.setPlaceholderString(Some(&NSString::from_str(
-            "Optional environment variable name (e.g. OPENAI_API_KEY) if no key saved above",
+            "Optional environment variable name (e.g. OPENAI_API_KEY)",
         )));
         ai_form_card.addSubview(&ai_env_field);
 
-        // Action bar: Test Connection + Save AI Settings + live status feedback
         let ai_test_btn = make_button(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 16.0), NSSize::new(150.0, 30.0)),
+            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(150.0, 28.0)),
             "Test Connection",
             &target,
             sel!(onTestAiPolish:),
         );
         let ai_save_btn = make_button(
             mtm,
-            NSRect::new(NSPoint::new(174.0, 16.0), NSSize::new(150.0, 30.0)),
+            NSRect::new(NSPoint::new(174.0, 14.0), NSSize::new(150.0, 28.0)),
             "Save AI Settings",
             &target,
             sel!(onSaveAiPolish:),
         );
         let ai_test_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(336.0, 14.0), NSSize::new(pw - 352.0, 34.0)),
+            NSRect::new(NSPoint::new(336.0, 12.0), NSSize::new(pw - 352.0, 32.0)),
             "Click Test Connection to verify your custom Base URL, model, and key.",
             11.0,
             false,
@@ -1941,186 +2368,38 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ai_form_card.addSubview(&ai_test_lbl);
         p_ai.addSubview(&ai_form_card);
 
-        // Card 3: Security & Privacy note
         let ai_priv_card = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 4.0), NSSize::new(pw, ai_form_y - 16.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, (ai_form_y - 12.0).max(48.0))),
         );
         let priv_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(pw - 32.0, (ai_form_y - 36.0).max(32.0))),
-            "Privacy & Security: AI Polish is off by default. Your API key is stored in a dedicated owner-only (0600) local secret file outside config.json and never logged. Remote APIs require HTTPS (with IP pinning & no redirects); local servers are restricted to 127.0.0.1 / localhost. Password fields (Secure Event Input) are never sent.",
+            NSRect::new(NSPoint::new(16.0, 8.0), NSSize::new(pw - 32.0, (ai_form_y - 26.0).max(32.0))),
+            "Privacy & Security: AI Polish is off by default. Your API key is saved in a dedicated owner-only (0600) local secret file outside config.json and never logged. Remote APIs require HTTPS (with IP pinning & no redirects); password fields (Secure Event Input) are never sent.",
             11.0,
             false,
             &muted,
         );
-        priv_lbl.setMaximumNumberOfLines(4);
+        priv_lbl.setMaximumNumberOfLines(3);
         ai_priv_card.addSubview(&priv_lbl);
         p_ai.addSubview(&ai_priv_card);
         p_ai.setHidden(true);
 
         // ===================================================================
-        // PANE 4: SNIPPETS
-        // ===================================================================
-        let p_snip = NSView::initWithFrame(mtm.alloc(), pane_rect);
-        p_snip.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(260.0, 28.0)),
-            "Voice Snippets",
-            22.0,
-            true,
-            &primary,
-        ));
-        p_snip.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 54.0), NSSize::new(pw, 18.0)),
-            "Say a short trigger phrase and Walkie expands it automatically (e.g. \"ایمیل من\" → your@email.com).",
-            12.0,
-            false,
-            &muted,
-        ));
-        let snip_trigger_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, ph - 92.0), NSSize::new(210.0, 26.0)),
-        );
-        snip_trigger_field.setPlaceholderString(Some(&NSString::from_str("Trigger phrase…")));
-        let snip_expand_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(218.0, ph - 92.0), NSSize::new(pw - 314.0, 26.0)),
-        );
-        snip_expand_field.setPlaceholderString(Some(&NSString::from_str("Expanded text…")));
-        let snip_add = make_button(
-            mtm,
-            NSRect::new(NSPoint::new(pw - 88.0, ph - 93.0), NSSize::new(88.0, 28.0)),
-            "Add",
-            &target,
-            sel!(onAddSnippet:),
-        );
-        p_snip.addSubview(&snip_trigger_field);
-        p_snip.addSubview(&snip_expand_field);
-        p_snip.addSubview(&snip_add);
-
-        let snip_scroll = NSScrollView::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, ph - 108.0)),
-        );
-        snip_scroll.setHasVerticalScroller(true);
-        snip_scroll.setDrawsBackground(false);
-        p_snip.addSubview(&snip_scroll);
-        p_snip.setHidden(true);
-
-        // ===================================================================
-        // PANE 5: VOCABULARY & BUILT-IN PACKS
-        // ===================================================================
-        let p_vocab = NSView::initWithFrame(mtm.alloc(), pane_rect);
-        p_vocab.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(360.0, 28.0)),
-            "Vocabulary & English Terms",
-            22.0,
-            true,
-            &primary,
-        ));
-        let latinize_chk = make_checkbox(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 64.0), NSSize::new(pw, 24.0)),
-            "Convert English tech terms & proper nouns to Latin script (GitHub, GPT, Opus, Skill…)",
-            &target,
-            sel!(onToggleLatinize:),
-        );
-        p_vocab.addSubview(&latinize_chk);
-
-        p_vocab.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 94.0), NSSize::new(340.0, 20.0)),
-            "Built-in Vocabulary Packs (one-click toggle)",
-            13.0,
-            true,
-            &accent,
-        ));
-
-        let mut pack_chks = Vec::new();
-        for (i, pack) in VOCAB_PACKS.iter().enumerate() {
-            let y = ph - 146.0 - (i as f64) * 50.0;
-            let card = SurfaceCardView::new(
-                mtm,
-                NSRect::new(NSPoint::new(0.0, y), NSSize::new(pw, 44.0)),
-            );
-            let chk = make_checkbox(
-                mtm,
-                NSRect::new(NSPoint::new(14.0, 20.0), NSSize::new(pw - 28.0, 20.0)),
-                &format!("{} ({} terms)", pack.name, pack.entries.len()),
-                &target,
-                sel!(onToggleVocabPack:),
-            );
-            chk.setTag(i as isize);
-            card.addSubview(&chk);
-            card.addSubview(&make_label(
-                mtm,
-                NSRect::new(NSPoint::new(32.0, 4.0), NSSize::new(pw - 46.0, 15.0)),
-                pack.description,
-                10.5,
-                false,
-                &muted,
-            ));
-            p_vocab.addSubview(&card);
-            pack_chks.push(chk);
-        }
-
-        let cust_top = ph - 372.0;
-        p_vocab.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(0.0, cust_top), NSSize::new(360.0, 20.0)),
-            "Custom Vocabulary Overrides (highest priority)",
-            13.0,
-            true,
-            &accent,
-        ));
-        let vocab_from_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, cust_top - 34.0), NSSize::new(230.0, 26.0)),
-        );
-        vocab_from_field.setPlaceholderString(Some(&NSString::from_str("Spoken (e.g. واکی)")));
-        let vocab_to_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(238.0, cust_top - 34.0), NSSize::new(pw - 334.0, 26.0)),
-        );
-        vocab_to_field.setPlaceholderString(Some(&NSString::from_str("Write as (e.g. Walkie)")));
-        let vocab_add = make_button(
-            mtm,
-            NSRect::new(NSPoint::new(pw - 88.0, cust_top - 35.0), NSSize::new(88.0, 28.0)),
-            "Add",
-            &target,
-            sel!(onAddVocab:),
-        );
-        p_vocab.addSubview(&vocab_from_field);
-        p_vocab.addSubview(&vocab_to_field);
-        p_vocab.addSubview(&vocab_add);
-
-        let vocab_scroll = NSScrollView::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, cust_top - 46.0)),
-        );
-        vocab_scroll.setHasVerticalScroller(true);
-        vocab_scroll.setDrawsBackground(false);
-        p_vocab.addSubview(&vocab_scroll);
-        p_vocab.setHidden(true);
-
-        // ===================================================================
-        // PANE 6: LANGUAGES
+        // PANE 4: LANGUAGES
         // ===================================================================
         let p_langs = NSView::initWithFrame(mtm.alloc(), pane_rect);
         p_langs.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(260.0, 28.0)),
-            "Languages & Packs",
-            22.0,
+            NSRect::new(NSPoint::new(0.0, ph - 30.0), NSSize::new(260.0, 26.0)),
+            "Languages & Model Packs",
+            20.0,
             true,
             &primary,
         ));
         p_langs.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 66.0), NSSize::new(130.0, 20.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 64.0), NSSize::new(130.0, 20.0)),
             "Language mode:",
             12.5,
             true,
@@ -2128,7 +2407,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let lang_mode_pop = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(134.0, ph - 70.0), NSSize::new(320.0, 26.0)),
+            NSRect::new(NSPoint::new(134.0, ph - 68.0), NSSize::new(340.0, 26.0)),
             false,
         );
         for title in [
@@ -2153,12 +2432,12 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         let langs_scroll = NSScrollView::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, ph - 86.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, ph - 82.0)),
         );
         langs_scroll.setHasVerticalScroller(true);
         langs_scroll.setDrawsBackground(false);
-        let row_h = 58.0;
-        let total_h = (langs::PACKS.len() as f64 * row_h + 10.0).max(ph - 86.0);
+        let row_h = 56.0;
+        let total_h = (langs::PACKS.len() as f64 * row_h + 10.0).max(ph - 82.0);
         let doc_w = pw - 16.0;
         let langs_doc = NSView::initWithFrame(
             mtm.alloc(),
@@ -2173,7 +2452,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             );
             row_card.addSubview(&make_label(
                 mtm,
-                NSRect::new(NSPoint::new(14.0, 25.0), NSSize::new(360.0, 20.0)),
+                NSRect::new(NSPoint::new(14.0, 24.0), NSSize::new(420.0, 20.0)),
                 pack.name,
                 13.0,
                 true,
@@ -2181,7 +2460,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             ));
             row_card.addSubview(&make_label(
                 mtm,
-                NSRect::new(NSPoint::new(14.0, 7.0), NSSize::new(360.0, 16.0)),
+                NSRect::new(NSPoint::new(14.0, 6.0), NSSize::new(420.0, 16.0)),
                 &format!("{} · {} MB", pack.langs.join(", "), pack.mb),
                 11.0,
                 false,
@@ -2189,16 +2468,16 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             ));
             let status_label = make_label(
                 mtm,
-                NSRect::new(NSPoint::new(doc_w - 236.0, 15.0), NSSize::new(118.0, 20.0)),
+                NSRect::new(NSPoint::new(doc_w - 238.0, 14.0), NSSize::new(120.0, 20.0)),
                 "",
                 11.5,
                 true,
-                &accent,
+                &emerald_color(),
             );
             status_label.setAlignment(NSTextAlignment::Right);
             let download_btn = make_button(
                 mtm,
-                NSRect::new(NSPoint::new(doc_w - 112.0, 11.0), NSSize::new(98.0, 28.0)),
+                NSRect::new(NSPoint::new(doc_w - 112.0, 10.0), NSSize::new(98.0, 28.0)),
                 "Download",
                 &target,
                 sel!(onDownloadPack:),
@@ -2206,7 +2485,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             download_btn.setTag(i as isize);
             let remove_btn = make_button(
                 mtm,
-                NSRect::new(NSPoint::new(doc_w - 112.0, 11.0), NSSize::new(98.0, 28.0)),
+                NSRect::new(NSPoint::new(doc_w - 112.0, 10.0), NSSize::new(98.0, 28.0)),
                 "Remove",
                 &target,
                 sel!(onRemovePack:),
@@ -2227,35 +2506,34 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         p_langs.setHidden(true);
 
         // ===================================================================
-        // PANE 7: SETTINGS (GROUPED MODERN CARDS)
+        // PANE 5: SETTINGS
         // ===================================================================
         let p_set = NSView::initWithFrame(mtm.alloc(), pane_rect);
         p_set.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 32.0), NSSize::new(260.0, 28.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 30.0), NSSize::new(260.0, 26.0)),
             "Settings",
-            22.0,
+            20.0,
             true,
             &primary,
         ));
 
-        // Card A: Shortcut & Permissions
         let set_card1 = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 128.0), NSSize::new(pw, 82.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 122.0), NSSize::new(pw, 80.0)),
         );
         set_card1.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 54.0), NSSize::new(280.0, 18.0)),
-            "Shortcut & Permissions",
-            12.5,
+            NSRect::new(NSPoint::new(16.0, 52.0), NSSize::new(280.0, 18.0)),
+            "SHORTCUT & PERMISSIONS",
+            10.5,
             true,
-            &accent,
+            &teal,
         ));
         let set_chord_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 18.0), NSSize::new(380.0, 22.0)),
-            "Current shortcut: Ctrl+Opt+D",
+            NSRect::new(NSPoint::new(16.0, 18.0), NSSize::new(420.0, 22.0)),
+            "Current shortcut: Fn",
             14.5,
             true,
             &primary,
@@ -2271,36 +2549,35 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         set_card1.addSubview(&open_rec_btn);
         p_set.addSubview(&set_card1);
 
-        // Card B: Dictation & Delivery
         let set_card2 = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 324.0), NSSize::new(pw, 182.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 314.0), NSSize::new(pw, 178.0)),
         );
         set_card2.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 152.0), NSSize::new(280.0, 18.0)),
-            "Dictation & Delivery",
-            12.5,
+            NSRect::new(NSPoint::new(16.0, 150.0), NSSize::new(280.0, 18.0)),
+            "DICTATION & DELIVERY",
+            10.5,
             true,
-            &accent,
+            &teal,
         ));
         let set_hands_free_chk = make_checkbox(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 120.0), NSSize::new(pw - 32.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 118.0), NSSize::new(pw - 32.0, 22.0)),
             "Double-tap shortcut to latch Hands-Free mode (Esc cancels)",
             &target,
             sel!(onToggleHandsFree:),
         );
         let set_sound_chk = make_checkbox(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 90.0), NSSize::new(pw - 32.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 88.0), NSSize::new(pw - 32.0, 22.0)),
             "Play subtle sound cues on start / hands-free / finish / cancel",
             &target,
             sel!(onToggleSound:),
         );
         let set_live_chk = make_checkbox(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 60.0), NSSize::new(pw - 32.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 58.0), NSSize::new(pw - 32.0, 22.0)),
             "Show live preview card while speaking",
             &target,
             sel!(onToggleLive:),
@@ -2310,7 +2587,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         set_card2.addSubview(&set_live_chk);
         set_card2.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 20.0), NSSize::new(130.0, 20.0)),
+            NSRect::new(NSPoint::new(16.0, 18.0), NSSize::new(130.0, 20.0)),
             "Text delivery:",
             12.5,
             true,
@@ -2318,7 +2595,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let set_delivery_pop = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(150.0, 16.0), NSSize::new(340.0, 26.0)),
+            NSRect::new(NSPoint::new(150.0, 14.0), NSSize::new(340.0, 26.0)),
             false,
         );
         set_delivery_pop.addItemWithTitle(&NSString::from_str(DeliveryMode::DirectType.label()));
@@ -2330,18 +2607,17 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         set_card2.addSubview(&set_delivery_pop);
         p_set.addSubview(&set_card2);
 
-        // Card C: App, Appearance & Updates
         let set_card3 = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, ph - 498.0), NSSize::new(pw, 160.0)),
+            NSRect::new(NSPoint::new(0.0, ph - 486.0), NSSize::new(pw, 158.0)),
         );
         set_card3.addSubview(&make_label(
             mtm,
             NSRect::new(NSPoint::new(16.0, 130.0), NSSize::new(280.0, 18.0)),
-            "Appearance & Updates",
-            12.5,
+            "APPEARANCE & UPDATES",
+            10.5,
             true,
-            &accent,
+            &teal,
         ));
         let set_autostart_chk = make_checkbox(
             mtm,
@@ -2393,39 +2669,42 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         p_set.addSubview(&set_card3);
         p_set.setHidden(true);
 
-        root.addSubview(&p_home);
+        root.addSubview(&p_studio);
         root.addSubview(&p_hist);
-        root.addSubview(&p_styles);
+        root.addSubview(&p_smart);
         root.addSubview(&p_ai);
-        root.addSubview(&p_snip);
-        root.addSubview(&p_vocab);
         root.addSubview(&p_langs);
         root.addSubview(&p_set);
         window.setContentView(Some(&root));
 
-        let panes = vec![p_home, p_hist, p_styles, p_ai, p_snip, p_vocab, p_langs, p_set];
+        let panes = vec![p_studio, p_hist, p_smart, p_ai, p_langs, p_set];
+        let smart_subpanes = vec![sp_styles, sp_vocab, sp_snip];
         let state = HomeState {
             window,
             target,
             nav_items,
-            sidebar_footer,
+            status_badge,
             panes,
-            status_pill,
-            hero_chord_lbl,
-            hero_detail_lbl,
             perm_banner,
             perm_label,
-            stats_card,
-            style_card,
-            recent_header,
-            recent_cards,
+            console_card,
+            keycap_view,
+            console_detail_lbl,
+            console_hf_chk,
+            console_live_chk,
+            console_lat_chk,
+            console_snd_chk,
+            kpi_cards,
             stat_words_lbl,
             stat_dicts_lbl,
             stat_wpm_lbl,
+            activity_card,
             weekly_bars,
             quick_style_seg,
-            recent_labels,
-            recent_copy_btns,
+            studio_ai_btn,
+            recent_card,
+            recent_empty_lbl,
+            recent_scroll,
             hist_enable_chk,
             hist_raw_chk,
             hist_search_field,
@@ -2433,9 +2712,18 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             hist_detail_meta,
             hist_detail_text,
             hist_detail_note,
+            smart_subpanes,
             style_segs,
             styles_ai_summary,
-            ai_status_pill,
+            latinize_chk,
+            pack_chks,
+            vocab_from_field,
+            vocab_to_field,
+            vocab_scroll,
+            snip_trigger_field,
+            snip_expand_field,
+            snip_scroll,
+            ai_status_badge,
             ai_enable_chk,
             ai_clean_chk,
             ai_provider_pop,
@@ -2446,14 +2734,6 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             ai_clear_key_btn,
             ai_env_field,
             ai_test_lbl,
-            latinize_chk,
-            pack_chks,
-            vocab_from_field,
-            vocab_to_field,
-            vocab_scroll,
-            snip_trigger_field,
-            snip_expand_field,
-            snip_scroll,
             lang_mode_pop,
             pack_rows,
             set_chord_lbl,
@@ -2466,17 +2746,26 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             set_update_lbl,
         };
         apply_tab(&state, 0);
+        apply_smart_subtab(&state, 0);
         LAST_VIEW.with(|v| apply_view(mtm, &state, &v.borrow()));
         *cell.borrow_mut() = Some(state);
     });
 }
 
 fn apply_tab(state: &HomeState, idx: usize) {
+    let clamped = idx.min(state.panes.len().saturating_sub(1));
     for (i, pane) in state.panes.iter().enumerate() {
-        pane.setHidden(i != idx);
+        pane.setHidden(i != clamped);
     }
     for (i, item) in state.nav_items.iter().enumerate() {
-        item.set_selected(i == idx);
+        item.set_selected(i == clamped);
+    }
+}
+
+fn apply_smart_subtab(state: &HomeState, idx: usize) {
+    let clamped = idx.min(state.smart_subpanes.len().saturating_sub(1));
+    for (i, sp) in state.smart_subpanes.iter().enumerate() {
+        sp.setHidden(i != clamped);
     }
 }
 
@@ -2496,57 +2785,67 @@ fn apply_theme(window: &NSWindow, theme: ThemeMode) {
     }
 }
 
-fn reposition_home_cards(state: &HomeState, has_perm_banner: bool) {
-    let ph = WIN_H - 24.0;
+fn layout_studio_for_banner(state: &HomeState, has_perm: bool) {
     let pw = CONTENT_W;
-    let card_h = 162.0;
-    let left_w = (pw - 14.0) * 0.56;
-    let right_w = pw - 14.0 - left_w;
-    let shift = if has_perm_banner { 48.0 } else { 0.0 };
-    let mid_y = ph - 344.0 - shift;
+    let ph = CONTENT_H;
+    let top_h = if has_perm { ph - 52.0 } else { ph };
+    let left_w = 342.0;
+    let right_x = left_w + 16.0;
+    let right_w = pw - right_x;
 
     state
-        .stats_card
-        .setFrame(NSRect::new(NSPoint::new(0.0, mid_y), NSSize::new(left_w, card_h)));
-    state.style_card.setFrame(NSRect::new(
-        NSPoint::new(left_w + 14.0, mid_y),
-        NSSize::new(right_w, card_h),
-    ));
-    state.recent_header.setFrame(NSRect::new(
-        NSPoint::new(0.0, mid_y - 32.0),
-        NSSize::new(220.0, 20.0),
-    ));
-    let max_rows = if has_perm_banner { 3 } else { 4 };
-    for (i, card) in state.recent_cards.iter().enumerate() {
-        let y = mid_y - 74.0 - (i as f64) * 46.0;
-        card.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(pw, 40.0)));
-        card.setHidden(i >= max_rows);
+        .console_card
+        .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(left_w, top_h)));
+    let kpi_h = 84.0;
+    let kpi_gap = 12.0;
+    let kpi_w = (right_w - kpi_gap * 2.0) / 3.0;
+    for (i, card) in state.kpi_cards.iter().enumerate() {
+        let x = right_x + (i as f64) * (kpi_w + kpi_gap);
+        card.setFrame(NSRect::new(NSPoint::new(x, top_h - kpi_h), NSSize::new(kpi_w, kpi_h)));
     }
+    let act_h = 152.0;
+    let act_y = top_h - kpi_h - 14.0 - act_h;
+    state
+        .activity_card
+        .setFrame(NSRect::new(NSPoint::new(right_x, act_y), NSSize::new(right_w, act_h)));
+    let rec_h = (act_y - 14.0).max(120.0);
+    state
+        .recent_card
+        .setFrame(NSRect::new(NSPoint::new(right_x, 0.0), NSSize::new(right_w, rec_h)));
+    state.recent_scroll.setFrame(NSRect::new(
+        NSPoint::new(10.0, 10.0),
+        NSSize::new(right_w - 20.0, (rec_h - 48.0).max(60.0)),
+    ));
 }
 
 fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     apply_theme(&state.window, v.theme);
 
-    let ai_footer = if v.ai_polish.enabled {
-        concat!("Walkie v", env!("CARGO_PKG_VERSION"), "\nOffline Core + AI Polish")
-    } else {
-        concat!("Walkie v", env!("CARGO_PKG_VERSION"), "\n100% Offline · GPL-3.0")
-    };
-    state.sidebar_footer.setStringValue(&NSString::from_str(ai_footer));
-
-    // Home
     let lang_tag = if v.lang_mode.eq_ignore_ascii_case("auto") {
         "Auto"
     } else {
         v.lang_mode.as_str()
     };
-    state
-        .status_pill
-        .setStringValue(&NSString::from_str(&format!("● {} · {}", v.status, lang_tag)));
-    state
-        .hero_chord_lbl
-        .setStringValue(&NSString::from_str(&format!("Hold {} and talk.", v.chord)));
-    state.hero_detail_lbl.setStringValue(&NSString::from_str(&v.detail));
+    let tone = if v.permission_note.is_some()
+        || v.status.contains("Permissions")
+        || v.status.contains("Could not")
+        || v.status.contains("disconnected")
+        || v.status.contains("needed")
+    {
+        BadgeTone::Warning
+    } else if v.status.starts_with("Listening") {
+        BadgeTone::Listening
+    } else {
+        BadgeTone::Ready
+    };
+    let short_status = if tone == BadgeTone::Warning && v.permission_note.is_some() {
+        String::from("Permissions needed")
+    } else {
+        format!("{} · {}", v.status, lang_tag)
+    };
+    state.status_badge.update(short_status, tone);
+    state.keycap_view.update(&v.chord, tone);
+    state.console_detail_lbl.setStringValue(&NSString::from_str(&v.detail));
 
     let has_perm = v.permission_note.is_some();
     if let Some(note) = &v.permission_note {
@@ -2555,7 +2854,13 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     } else {
         state.perm_banner.setHidden(true);
     }
-    reposition_home_cards(state, has_perm);
+    layout_studio_for_banner(state, has_perm);
+
+    let on_off = |b: bool| if b { NSControlStateValueOn } else { NSControlStateValueOff };
+    state.console_hf_chk.setState(on_off(v.hands_free_double_tap));
+    state.console_live_chk.setState(on_off(v.live));
+    state.console_lat_chk.setState(on_off(v.latinize_english_terms));
+    state.console_snd_chk.setState(on_off(v.sound_cues));
 
     state
         .stat_words_lbl
@@ -2571,34 +2876,18 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     state
         .quick_style_seg
         .setSelectedSegment(v.styles.get(AppCategory::Other).to_index() as isize);
-
-    for i in 0..state.recent_labels.len() {
-        if let Some(e) = v.history.iter().rev().nth(i) {
-            let line = format!("{} · {}  —  {}", e.app_name, history::format_hhmm(e.ts), e.final_text);
-            set_natural_bidi_text(&state.recent_labels[i], &line, 12.0);
-            state.recent_copy_btns[i].setHidden(false);
-        } else {
-            let placeholder = if i == 0 {
-                "No dictations yet — hold your shortcut and speak."
-            } else {
-                ""
-            };
-            state.recent_labels[i].setStringValue(&NSString::from_str(placeholder));
-            state.recent_copy_btns[i].setHidden(true);
-        }
-    }
-
-    // History policy & list
-    state.hist_enable_chk.setState(if v.history_enabled {
-        NSControlStateValueOn
+    let ai_btn_lbl = if v.ai_polish.enabled {
+        format!("AI Polish: On ({}) →", v.ai_polish.model)
     } else {
-        NSControlStateValueOff
-    });
-    state.hist_raw_chk.setState(if v.store_raw_text {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
+        String::from("AI Polish: Off (Configure) →")
+    };
+    state.studio_ai_btn.setTitle(&NSString::from_str(&ai_btn_lbl));
+
+    rebuild_recent_list(mtm, state, v);
+
+    // History
+    state.hist_enable_chk.setState(on_off(v.history_enabled));
+    state.hist_raw_chk.setState(on_off(v.store_raw_text));
     rebuild_history_list(state, v);
 
     // Styles & AI summary
@@ -2609,7 +2898,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     }
     let styles_ai_txt = if v.ai_polish.enabled {
         format!(
-            "Active: {} ({}). Formal{} dictations use your custom AI endpoint with automatic offline fallback.",
+            "Active: {} ({}). Formal{} dictations use your custom AI endpoint with offline fallback.",
             v.ai_polish.model,
             match v.ai_polish.provider {
                 AiProvider::OpenAiCompat => "Custom HTTPS API",
@@ -2627,31 +2916,17 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     // AI Polish page
     if v.ai_polish.enabled {
         let mode_lbl = match v.ai_polish.provider {
-            AiProvider::OpenAiCompat => "Custom API",
-            AiProvider::Ollama => "Local Server",
+            AiProvider::OpenAiCompat => "Active · Custom API",
+            AiProvider::Ollama => "Active · Local Server",
         };
-        state
-            .ai_status_pill
-            .setStringValue(&NSString::from_str(&format!("● Active · {mode_lbl}")));
-        state.ai_status_pill.setTextColor(Some(&green_color()));
+        state.ai_status_badge.update(mode_lbl.to_owned(), BadgeTone::Ready);
     } else {
         state
-            .ai_status_pill
-            .setStringValue(&NSString::from_str("● Off · 100% Offline"));
-        state
-            .ai_status_pill
-            .setTextColor(Some(&NSColor::secondaryLabelColor()));
+            .ai_status_badge
+            .update(String::from("Off · 100% Offline"), BadgeTone::Listening);
     }
-    state.ai_enable_chk.setState(if v.ai_polish.enabled {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
-    state.ai_clean_chk.setState(if v.ai_polish.enhance_clean {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
+    state.ai_enable_chk.setState(on_off(v.ai_polish.enabled));
+    state.ai_clean_chk.setState(on_off(v.ai_polish.enhance_clean));
     if !state.target.ivars().ai_fields_loaded.replace(true) {
         state.ai_provider_pop.selectItemAtIndex(match v.ai_polish.provider {
             AiProvider::OpenAiCompat => 0,
@@ -2671,7 +2946,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         state
             .ai_key_badge
             .setStringValue(&NSString::from_str("✓ API key saved securely (0600 outside config.json)."));
-        state.ai_key_badge.setTextColor(Some(&green_color()));
+        state.ai_key_badge.setTextColor(Some(&emerald_color()));
         state.ai_clear_key_btn.setEnabled(true);
     } else {
         state.ai_key_badge.setStringValue(&NSString::from_str(
@@ -2685,9 +2960,9 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     if let Some(status) = &v.ai_test_status {
         state.ai_test_lbl.setStringValue(&NSString::from_str(status));
         if status.starts_with('✓') {
-            state.ai_test_lbl.setTextColor(Some(&green_color()));
+            state.ai_test_lbl.setTextColor(Some(&emerald_color()));
         } else if status.starts_with('✕') {
-            state.ai_test_lbl.setTextColor(Some(&accent_color()));
+            state.ai_test_lbl.setTextColor(Some(&amber_color()));
         } else {
             state
                 .ai_test_lbl
@@ -2696,21 +2971,15 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     }
 
     // Vocabulary
-    state.latinize_chk.setState(if v.latinize_english_terms {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
+    state.latinize_chk.setState(on_off(v.latinize_english_terms));
     for (i, pack) in VOCAB_PACKS.iter().enumerate() {
         if let Some(chk) = state.pack_chks.get(i) {
             let on = v.enabled_vocab_packs.iter().any(|id| id == pack.id);
-            chk.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            chk.setState(on_off(on));
             chk.setEnabled(v.latinize_english_terms);
         }
     }
     rebuild_vocab_list(mtm, state, v);
-
-    // Snippets
     rebuild_snippets_list(mtm, state, v);
 
     // Languages
@@ -2741,10 +3010,12 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
                 format!("Downloading {:.1} MB", *got as f64 / (1024.0 * 1024.0))
             };
             row.status_label.setStringValue(&NSString::from_str(&pct));
+            row.status_label.setTextColor(Some(&teal_color()));
             row.download_btn.setHidden(true);
             row.remove_btn.setHidden(true);
         } else if is_installed {
             row.download_btn.setHidden(true);
+            row.status_label.setTextColor(Some(&emerald_color()));
             if is_removable {
                 row.status_label.setStringValue(&NSString::from_str("Installed"));
                 row.remove_btn.setHidden(false);
@@ -2760,30 +3031,14 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         }
     }
 
-    // Settings tab
+    // Settings
     state
         .set_chord_lbl
         .setStringValue(&NSString::from_str(&format!("Current shortcut: {}", v.chord)));
-    state.set_hands_free_chk.setState(if v.hands_free_double_tap {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
-    state.set_sound_chk.setState(if v.sound_cues {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
-    state.set_live_chk.setState(if v.live {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
-    state.set_autostart_chk.setState(if v.autostart {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
+    state.set_hands_free_chk.setState(on_off(v.hands_free_double_tap));
+    state.set_sound_chk.setState(on_off(v.sound_cues));
+    state.set_live_chk.setState(on_off(v.live));
+    state.set_autostart_chk.setState(on_off(v.autostart));
     state.set_delivery_pop.selectItemAtIndex(match v.delivery_mode {
         DeliveryMode::DirectType => 0,
         DeliveryMode::ClipboardPaste => 1,
@@ -2796,6 +3051,64 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     if let Some(upd) = &v.update_status {
         state.set_update_lbl.setStringValue(&NSString::from_str(upd));
     }
+}
+
+fn rebuild_recent_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
+    if v.history.is_empty() {
+        state.recent_empty_lbl.setStringValue(&NSString::from_str(&format!(
+            "No dictations yet — hold {} in any app and speak.",
+            v.chord
+        )));
+        state.recent_empty_lbl.setHidden(false);
+        state.recent_scroll.setHidden(true);
+        return;
+    }
+    state.recent_empty_lbl.setHidden(true);
+    state.recent_scroll.setHidden(false);
+
+    let items: Vec<&HistoryEntry> = v.history.iter().rev().take(8).collect();
+    let row_h = 46.0;
+    let w = state.recent_scroll.frame().size.width - 14.0;
+    let total_h = ((items.len() as f64) * row_h + 4.0).max(state.recent_scroll.frame().size.height);
+    let doc = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, total_h)),
+    );
+    let muted = NSColor::secondaryLabelColor();
+    for (i, e) in items.iter().enumerate() {
+        let y = total_h - ((i + 1) as f64) * row_h;
+        let meta = format!("{} · {} · {}", e.app_name, history::format_hhmm(e.ts), e.style.label());
+        doc.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(8.0, y + 26.0), NSSize::new(w - 86.0, 14.0)),
+            &meta,
+            10.5,
+            false,
+            &muted,
+        ));
+        let txt = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(8.0, y + 5.0), NSSize::new(w - 86.0, 19.0)),
+            "",
+            12.5,
+            false,
+            &NSColor::labelColor(),
+        );
+        txt.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        set_natural_bidi_text(&txt, &e.final_text, 12.5);
+        let cp = make_button(
+            mtm,
+            NSRect::new(NSPoint::new(w - 70.0, y + 9.0), NSSize::new(62.0, 26.0)),
+            "Copy",
+            &state.target,
+            sel!(onCopyRecent:),
+        );
+        cp.setTag(i as isize);
+        doc.addSubview(&txt);
+        doc.addSubview(&cp);
+    }
+    state.recent_scroll.setDocumentView(Some(&doc));
+    doc.scrollPoint(NSPoint::new(0.0, total_h));
 }
 
 fn rebuild_history_list(state: &HomeState, v: &View) {

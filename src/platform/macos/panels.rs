@@ -117,10 +117,10 @@ define_class!(
 
             let words = WORDS.load(Ordering::Relaxed);
             let bar_color = if words > 0 {
-                // Walkie orange (#FF7A2F) once speech has started landing.
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.478, 0.184, 1.0)
+                // Walkie Studio Teal (#14B8A6) once speech has started landing.
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.078, 0.722, 0.651, 1.0)
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.93, 0.97, 0.92)
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.95, 0.98, 0.92)
             };
             bar_color.setFill();
 

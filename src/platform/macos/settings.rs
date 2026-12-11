@@ -466,7 +466,7 @@ fn build_window(mtm: MainThreadMarker, tx: Sender<Event>, devices: Vec<String>) 
     let root = NSView::initWithFrame(mtm.alloc(), rect);
     let primary = NSColor::labelColor();
     let muted = NSColor::secondaryLabelColor();
-    let accent = NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.44, 0.14, 1.0);
+    let accent = NSColor::colorWithSRGBRed_green_blue_alpha(0.055, 0.580, 0.533, 1.0);
 
     let header_title = make_label(
         mtm,
