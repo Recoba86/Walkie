@@ -41,7 +41,7 @@
 ### ویندوز (Windows x64)
 
 1. فایل <code dir="ltr">Walkie-vX.Y.Z-windows-x64.zip</code> را استخراج کنید (پوشهٔ <code dir="ltr">models/</code> کنار <code dir="ltr">Walkie.exe</code> بماند).
-2. فایل <code dir="ltr">Walkie.exe</code> را اجرا کنید و میانبر دلخواه را انتخاب یا ضبط کنید (پیش‌فرض: <code dir="ltr">Ctrl+Alt+D</code> یا هر کلید تکی مثل <code dir="ltr">RightCtrl</code> یا <code dir="ltr">PgDn</code>).
+2. فایل <code dir="ltr">Walkie.exe</code> را اجرا کنید و میانبر دلخواه را انتخاب کنید (پیش‌فرض: <code dir="ltr">Ctrl+Alt+D</code> یا هر کلید تکی مثل <code dir="ltr">RightCtrl</code> یا <code dir="ltr">PgDn</code>).
 3. کلید را نگه دارید و صحبت کنید — یا دو بار سریع بزنید تا حالت **Hands-Free** قفل شود (کلید <code dir="ltr">Esc</code> ضبط را لغو می‌کند).
 
 ### مک (macOS 13+ · Apple Silicon)
