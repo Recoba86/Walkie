@@ -73,27 +73,6 @@ pub fn is_standalone_mouse(vk: u16) -> bool {
     matches!(vk, VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2)
 }
 
-/// Non-typing navigation, function, and lock keys that may act as a standalone
-/// push-to-talk trigger without a modifier (just like Discord / TeamSpeak PTT),
-/// while ordinary letter/number/punctuation keys still require a modifier.
-pub fn is_standalone_key(vk: u16) -> bool {
-    matches!(
-        vk,
-        0x13 // Pause
-        | 0x14 // CapsLock
-        | 0x21 // PageUp
-        | 0x22 // PageDown
-        | 0x23 // End
-        | 0x24 // Home
-        | 0x2C // PrintScreen
-        | 0x2D // Insert
-        | 0x2E // Delete
-        | 0x70..=0x87 // F1..=F24
-        | 0x90 // NumLock
-        | 0x91 // ScrollLock
-    )
-}
-
 /// A held chord: the modifiers that must be down plus the trigger key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
@@ -176,24 +155,13 @@ impl Chord {
             }
         }
 
-        // Middle/side mouse buttons and dedicated non-typing keys (F1..F24,
-        // PageUp/PageDown/Home/End/Insert/Delete/Pause/CapsLock/ScrollLock) are
-        // allowed standalone; typing keys and left/right click still require a modifier.
-        if !any_modifier
-            && !chord.modifier_only
-            && !is_standalone_mouse(chord.vk)
-            && !is_standalone_key(chord.vk)
-        {
-            if is_mouse(chord.vk) {
-                return Err(format!(
-                    "{text:?} needs a modifier — bare left/right click would block normal clicking; \
-                     use ctrl+{text}, a side button such as mouse5, or a keyboard chord"
-                ));
-            }
+        // Any keyboard key and middle/side mouse buttons may be used standalone;
+        // only bare left/right click (`Mouse1`, `Mouse2`) still require a modifier
+        // so they can never block normal clicking across Windows.
+        if !any_modifier && is_mouse(chord.vk) && !is_standalone_mouse(chord.vk) {
             return Err(format!(
-                "{text:?} has no modifier — a bare typing key would dictate while typing; \
-                 use ctrl+alt+d, a single key such as rightctrl / f9 / pagedown / insert, \
-                 or a mouse button such as mouse5"
+                "{text:?} needs a modifier — bare left/right click would block normal clicking; \
+                 use ctrl+{text}, a side button such as mouse5, or any keyboard key"
             ));
         }
         if chord.modifier_only && any_modifier {
@@ -311,8 +279,8 @@ fn parse_key(name: &str) -> Option<u16> {
         "delete" | "del" => 0x2E,
         "home" => 0x24,
         "end" => 0x23,
-        "pageup" => 0x21,
-        "pagedown" => 0x22,
+        "pageup" | "pgup" => 0x21,
+        "pagedown" | "pgdn" => 0x22,
         "left" => 0x25,
         "up" => 0x26,
         "right" => 0x27,
@@ -322,6 +290,23 @@ fn parse_key(name: &str) -> Option<u16> {
         "scrolllock" => 0x91,
         "pause" => 0x13,
         "printscreen" => 0x2C,
+        "apps" | "contextmenu" => 0x5D,
+        "numpad0" => 0x60,
+        "numpad1" => 0x61,
+        "numpad2" => 0x62,
+        "numpad3" => 0x63,
+        "numpad4" => 0x64,
+        "numpad5" => 0x65,
+        "numpad6" => 0x66,
+        "numpad7" => 0x67,
+        "numpad8" => 0x68,
+        "numpad9" => 0x69,
+        "numpadmul" | "multiply" => 0x6A,
+        "numpadadd" | "add" => 0x6B,
+        "numpadsub" | "subtract" => 0x6D,
+        "numpaddec" | "decimal" => 0x6E,
+        "numpaddiv" | "divide" => 0x6F,
+        "oem102" => 0xE2,
         "`" | "backtick" | "grave" => 0xC0,
         "-" | "minus" => 0xBD,
         "=" | "equals" => 0xBB,
@@ -334,6 +319,14 @@ fn parse_key(name: &str) -> Option<u16> {
         "." | "period" => 0xBE,
         "/" | "slash" => 0xBF,
         _ => {
+            if let Some(hex) = lower.strip_prefix("vk0x").or_else(|| lower.strip_prefix("vk 0x")) {
+                if let Ok(v) = u16::from_str_radix(hex, 16)
+                    && (1..=0xFF).contains(&v)
+                {
+                    return Some(v);
+                }
+                return None;
+            }
             let digits = lower.strip_prefix('f').and_then(|n| n.parse::<u16>().ok());
             match digits {
                 Some(n) if (1..=24).contains(&n) => 0x6F + n,
@@ -388,6 +381,14 @@ fn key_name(vk: u16) -> String {
         0x91 => String::from("ScrollLock"),
         0x13 => String::from("Pause"),
         0x2C => String::from("PrintScreen"),
+        0x5D => String::from("Apps"),
+        0x60..=0x69 => format!("Numpad{}", vk - 0x60),
+        0x6A => String::from("NumpadMul"),
+        0x6B => String::from("NumpadAdd"),
+        0x6D => String::from("NumpadSub"),
+        0x6E => String::from("NumpadDec"),
+        0x6F => String::from("NumpadDiv"),
+        0xE2 => String::from("OEM102"),
         0xC0 => String::from("Backtick"),
         0xBD => String::from("Minus"),
         0xBB => String::from("Equals"),
@@ -402,7 +403,7 @@ fn key_name(vk: u16) -> String {
         v if (0x41..=0x5A).contains(&v) => char::from_u32(v as u32).unwrap_or('?').to_string(),
         v if (0x30..=0x39).contains(&v) => char::from_u32(v as u32).unwrap_or('?').to_string(),
         v if (0x70..=0x87).contains(&v) => format!("F{}", v - 0x6F),
-        v => format!("VK 0x{v:02X}"),
+        v => format!("VK0x{v:02X}"),
     }
 }
 
@@ -918,19 +919,19 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_key_is_rejected() {
-        assert!(Chord::parse("d").is_err());
-        assert!(Chord::parse("space").is_err());
+    fn standalone_keyboard_keys_are_allowed_and_invalid_chords_rejected() {
         assert!(Chord::parse("ctrl+").is_err());
         assert!(Chord::parse("hyper+d").is_err());
-        // Dedicated non-typing keys are allowed standalone.
-        assert!(Chord::parse("f9").is_ok());
-        assert!(Chord::parse("pagedown").is_ok());
-        assert!(Chord::parse("pageup").is_ok());
-        assert!(Chord::parse("end").is_ok());
-        assert!(Chord::parse("del").is_ok());
-        assert!(Chord::parse("insert").is_ok());
-        assert!(Chord::parse("pause").is_ok());
+        // Any keyboard key is allowed standalone (including typing, nav, F-keys, numpad, OEM VKs).
+        for spec in [
+            "d", "space", "backtick", "left", "f9", "pagedown", "pageup", "pgdn", "pgup",
+            "end", "home", "del", "insert", "pause", "capslock", "numpad0", "leftctrl", "vk0xe8",
+        ] {
+            let c = Chord::parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
+            let rt = Chord::parse(&c.describe().to_lowercase())
+                .unwrap_or_else(|e| panic!("round-trip {spec}: {e}"));
+            assert_eq!(c, rt);
+        }
     }
 
     #[test]
@@ -958,8 +959,9 @@ mod tests {
         assert!(!held.matches(&reached(&[VK_XBUTTON2])));
         assert!(held.matches(&reached(&[VK_CONTROL, VK_XBUTTON2])));
         assert_eq!(held.describe(), "Ctrl+Mouse5");
-        // A bare keyboard key stays refused: it would dictate while typing.
-        assert!(Chord::parse("d").is_err());
+        // Bare primary mouse buttons remain refused so clicking UI still works.
+        assert!(Chord::parse("mouse1").is_err());
+        assert!(Chord::parse("mouse2").is_err());
     }
 
     #[test]

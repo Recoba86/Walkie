@@ -113,7 +113,6 @@ const HINT_START: &str =
 enum Captured {
     Chord(Chord),
     Cancelled,
-    NeedsModifier,
 }
 
 struct Capture {
@@ -171,7 +170,7 @@ impl Capture {
             if hotkey::is_modifier(vk) {
                 self.set_modifier(vk, true);
                 self.swallowed[slot] = true;
-                if is_right_modifier(vk) && !self.busy {
+                if !self.busy && self.lone == 0 {
                     self.lone = vk;
                 } else {
                     self.busy = true;
@@ -188,13 +187,7 @@ impl Capture {
                 vk,
                 modifier_only: false,
             };
-            self.result = Some(
-                if chord.ctrl || chord.alt || chord.shift || chord.win || hotkey::is_standalone_key(vk) {
-                    Captured::Chord(chord)
-                } else {
-                    Captured::NeedsModifier
-                },
-            );
+            self.result = Some(Captured::Chord(chord));
             (true, true)
         } else {
             if hotkey::is_modifier(vk) {
@@ -1259,9 +1252,6 @@ unsafe fn finish_capture(raw: *mut Model) {
                     Some("That key is not supported. Use a letter, a number or an F-key.")
                 }
             }
-            Some(Captured::NeedsModifier) => {
-                Some("Typing keys need Ctrl/Alt/Shift/Win — or press F1-F24, PgUp/PgDn, End, Del, Pause, RightCtrl, or Mouse4/5.")
-            }
             Some(Captured::Cancelled) => Some("Shortcut unchanged."),
             None => None,
         };
@@ -1363,10 +1353,6 @@ unsafe extern "system" fn capture_mouse_hook(code: i32, wparam: WPARAM, lparam: 
         unsafe { PostMessageW(hwnd, WM_CHORD, 0, 0) };
     }
     if swallow { 1 } else { pass(wparam, lparam) }
-}
-
-fn is_right_modifier(vk: u16) -> bool {
-    matches!(vk, VK_RSHIFT | VK_RCONTROL | VK_RMENU | VK_RWIN)
 }
 
 #[cfg(test)]

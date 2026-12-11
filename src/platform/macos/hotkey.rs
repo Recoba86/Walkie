@@ -82,10 +82,6 @@ pub fn is_modifier(code: u16) -> bool {
     )
 }
 
-fn is_standalone_modifier(code: u16) -> bool {
-    matches!(code, KC_CMD_R | KC_OPT_R | KC_CTRL_R | KC_SHIFT_R | KC_FN)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
     pub ctrl: bool,
@@ -173,14 +169,12 @@ impl Chord {
             }
         }
 
-        if !any_mod && !chord.modifier_only && !is_standalone_mouse(chord.code) {
-            if is_mouse(chord.code) {
-                return Err(format!(
-                    "{text:?} needs a modifier — bare left/right click would block normal clicking"
-                ));
-            }
+        // Any keyboard key and middle/side mouse buttons may be used standalone;
+        // only bare left/right click (`Mouse1`, `Mouse2`) still require a modifier
+        // so they can never block normal clicking across macOS.
+        if !any_mod && is_mouse(chord.code) && !is_standalone_mouse(chord.code) {
             return Err(format!(
-                "{text:?} needs a modifier (such as Ctrl+Opt+D), a single modifier key (such as RightOpt), or Mouse3/4/5"
+                "{text:?} needs a modifier — bare left/right click would block normal clicking"
             ));
         }
         if chord.modifier_only && any_mod {
@@ -403,23 +397,32 @@ fn parse_key(name: &str) -> Option<u16> {
         "f12" => 111,
         "f15" => 113,
         "home" => 115,
-        "pageup" => 116,
+        "pageup" | "pgup" => 116,
         "del" | "forwarddelete" => 117,
         "f4" => 118,
         "end" => 119,
         "f2" => 120,
-        "pagedown" => 121,
+        "pagedown" | "pgdn" => 121,
         "f1" => 122,
         "left" => 123,
         "right" => 124,
         "down" => 125,
         "up" => 126,
+        "insert" | "help" => 114,
         "mouse1" | "mouseleft" | "m1" => MOUSE1,
         "mouse2" | "mouseright" | "m2" => MOUSE2,
         "mouse3" | "mousemiddle" | "m3" => MOUSE3,
         "mouse4" | "xbutton1" | "m4" => MOUSE4,
         "mouse5" | "xbutton2" | "m5" => MOUSE5,
-        _ => return None,
+        _ => {
+            if let Some(num) = lower.strip_prefix("key")
+                && let Ok(kc) = num.parse::<u16>()
+                && kc < 256
+            {
+                return Some(kc);
+            }
+            return None;
+        }
     };
     Some(code)
 }
@@ -1259,7 +1262,7 @@ fn handle_capture(shared: &SharedState, code: u16, pressed: bool) -> Option<bool
                         KC_CMD_L | KC_CMD_R => cap.cmd = true,
                         _ => {}
                     }
-                    if is_standalone_modifier(code) && !cap.busy {
+                    if !cap.busy && cap.lone_mod == 0 {
                         cap.lone_mod = code;
                     } else {
                         cap.busy = true;
@@ -1276,11 +1279,7 @@ fn handle_capture(shared: &SharedState, code: u16, pressed: bool) -> Option<bool
                         code,
                         modifier_only: false,
                     };
-                    finish_outcome = Some(if chord.ctrl || chord.opt || chord.shift || chord.cmd {
-                        CaptureOutcome::Chord(chord)
-                    } else {
-                        CaptureOutcome::NeedsModifier
-                    });
+                    finish_outcome = Some(CaptureOutcome::Chord(chord));
                     swallow = true;
                 }
             } else {
@@ -1357,8 +1356,16 @@ mod tests {
     }
 
     #[test]
-    fn bare_keys_and_primary_mouse_buttons_are_rejected() {
-        assert!(Chord::parse("d").is_err());
+    fn standalone_keys_work_and_primary_mouse_buttons_remain_rejected() {
+        for spec in [
+            "d", "f9", "pagedown", "pageup", "pgdn", "pgup", "home", "end", "del", "insert",
+            "backtick", "leftopt", "key82",
+        ] {
+            let c = Chord::parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
+            let rt = Chord::parse(&c.config_string())
+                .unwrap_or_else(|e| panic!("round-trip {spec}: {e}"));
+            assert_eq!(c, rt);
+        }
         assert!(Chord::parse("mouse1").is_err());
         assert!(Chord::parse("mouse2").is_err());
         assert!(Chord::parse("ctrl+rightopt").is_err());
