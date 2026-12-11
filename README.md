@@ -1,143 +1,145 @@
-# Walkie
+> **زبان:** **فارسی** | [English](README.en.md)
 
-**Hold-to-talk offline speech dictation for Windows and macOS (Apple Silicon).**
+# Walkie (واکی)
 
-Hold a shortcut in any application, speak naturally in Persian, English, or any installed language pack, and release — Walkie types the text right at your cursor. Everything runs **100% locally on your CPU** with zero mandatory cloud APIs or telemetry.
+**تایپ صوتی ۱۰۰٪ آفلاین و سریع (نگه‌دار و صحبت کن) برای ویندوز و مک (Apple Silicon)**
 
----
-
-## Features
-
-- **100% Offline & Private Core** — Powered by [`tinyasr`](https://github.com/dkaraush/tinyasr), [`tinylid`](https://github.com/dkaraush/tinylid), and Silero VAD running directly in Rust. Audio never leaves your device.
-- **Persian & English Out of the Box** — Ships with the `en-fa` model, Silero VAD, and spoken language detector bundled.
-- **11 One-Click Downloadable Language Packs** — Add Russian/Ukrainian, Chinese, Spanish/Portuguese, French/German, Arabic, Indonesian/Malay, Hindi/Marathi/Urdu, Turkish/Azerbaijani, Khmer, Hebrew, or Dutch/Italian directly inside the app (every download is pinned to a commit and verified via SHA-256).
-- **Automatic Spoken Language Detection or Language Lock** — Detects spoken language automatically via `tinylid`, or lock directly to Persian (`fa`), English (`en`), or any installed pack to skip re-decoding.
-- **Hold-to-Talk + Double-Tap Hands-Free** — Hold your shortcut (including **`Fn` / Globe** on macOS, `RightOpt`, `RightCmd`, chords, or `Mouse4`/`Mouse5`) for quick replies, or **tap twice quickly** to latch Hands-Free recording for long dictations. Press **`Esc`** anytime to cancel and discard.
-- **Smart Persian/English Tech Text (`Vocabulary Packs` & `Snippets`)** — One-click toggleable vocabulary packs (**AI & LLMs**, **Software, Git & DevOps**, **Brands, Apps & Formats**, **Everyday Tech Loanwords**) automatically convert English proper nouns & technical terms to Latin script (`GitHub`, `GPT`, `Opus`, `Skill`, `repo`, …) while preserving Persian plurals (`Skill‌ها`, `bug‌ها`) and fixing Persian half-spaces (`می‌تونیم`, `نمی‌دونم`) — 100% offline with zero latency. Add personal custom vocabulary rules and voice snippets too.
-- **Per-App Writing Styles (`As spoken` / `Clean` / `Formal`)** — Automatically detects the active app category (**Email**, **Messaging**, **Documents & Notes**, **Code & IDEs**, **Terminals**, **Everything else**) and applies your chosen style.
-- **Optional Custom AI Polish (Any OpenAI-Compatible API or Local Server)** — Strictly **off by default**. Connect **any custom OpenAI-compatible Base URL + API Key + Model** (your own gateway/proxy, OpenAI, OpenRouter, DeepSeek, Groq, or local Ollama / LM Studio) with one-click quick presets and a built-in **Test Connection** button. API keys are stored securely outside `config.json` (Windows Credential Manager on Windows, owner-only `0600` local secret file on macOS) and never logged.
-- **Searchable Local History & Weekly Stats** — View recent dictations, search & filter by app category, copy any dictation with one click, and track weekly word count, words/min, and a 7-day bar chart locally. Persistent disk storage (`history.json`) is strictly opt-in.
-- **Modern Native Desktop UI on Both Platforms** — Native AppKit sidebar window on macOS (System/Light/Dark appearance, CoreText RTL/LTR Persian/English preview, floating HUD pill, subtle sound cues) and custom per-pixel antialiased dark UI on Windows x64.
+در هر برنامه‌ای که هستید کلید میانبر را نگه دارید، به فارسی، انگلیسی یا هر زبان نصب‌شدهٔ دیگری طبیعی صحبت کنید و رها کنید — **Walkie** متن را دقیقاً در محل مکان‌نما تایپ می‌کند. کل پردازش گفتار **۱۰۰٪ به‌صورت محلی روی CPU دستگاه شما** انجام می‌شود، بدون نیاز به اینترنت، بدون اشتراک پولی و بدون ارسال صدا به سرور.
 
 ---
 
-## Download & Install
+## امکانات اصلی
 
-Grab the latest pre-built binaries from the [**GitHub Releases**](https://github.com/Recoba86/Walkie/releases/latest) page.
-
-### Windows (x64)
-
-1. Download `Walkie-vX.Y.Z-windows-x64.zip` and extract it anywhere (keep the `models/` folder next to `Walkie.exe`).
-2. Double-click `Walkie.exe`.
-3. On first launch, confirm or capture your shortcut (default: **`Ctrl+Alt+D`**).
-4. Hold your shortcut in any app, speak, and release to type at the cursor — or tap twice quickly for **Hands-Free** mode (`Esc` cancels).
+- **هستهٔ ۱۰۰٪ آفلاین و خصوصی** — مبتنی بر [`tinyasr`](https://github.com/dkaraush/tinyasr)، [`tinylid`](https://github.com/dkaraush/tinylid) و Silero VAD با اجرای مستقیم در Rust. صدای شما هرگز از دستگاه خارج نمی‌شود.
+- **آمادهٔ استفاده برای فارسی و انگلیسی** — مدل دوزبانهٔ `en-fa`، تشخیص گفتار Silero VAD و تشخیص خودکار زبان به‌صورت پیش‌فرض همراه برنامه نصب هستند.
+- **۱۱ بستهٔ زبانی با دانلود تک‌کلیکه** — امکان افزودن روسی/اوکراینی، چینی، اسپانیایی/پرتغالی، فرانسوی/آلمانی، عربی، اندونزیایی/مالایی، هندی/اردو، ترکی/آذربایجانی، خمر، عبری و هلندی/ایتالیایی مستقیماً از داخل برنامه (همهٔ فایل‌ها با کامیت ثابت و بررسی SHA-256 دانلود می‌شوند).
+- **تشخیص خودکار زبان یا قفل روی یک زبان** — بدون نیاز به عوض کردن زبان کیبورد، Walkie خودش از روی صدای شما زبان را تشخیص می‌دهد؛ یا می‌توانید زبان را مستقیماً روی فارسی (`fa`)، انگلیسی (`en`) یا هر بستهٔ دیگری قفل کنید.
+- **حالت نگه‌داشتن کلید + حالت بدون دست (Hands-Free)** — برای پیام‌های کوتاه کلید میانبر را نگه دارید (از جمله کلید تک‌انگشتی **`Fn` / Globe** در مک، `RightOpt`، `RightCmd`، میانبرهای ترکیبی یا `Mouse4`/`Mouse5`)، یا برای متن‌های طولانی **دو بار سریع کلید را بزنید** تا ضبط قفل شود. هر زمان با **`Esc`** می‌توانید ضبط را لغو و حذف کنید.
+- **هوشمندی متن فارسی و اصطلاحات فنی (`Vocabulary Packs` و `Snippets`)** — بسته‌های آمادهٔ واژگان با فعال‌سازی تک‌کلیکه (**AI & LLMs**، **Software, Git & DevOps**، **Brands, Apps & Formats**، **Everyday Tech Loanwords**) به‌صورت خودکار اسم‌های خاص و اصطلاحات انگلیسی وسط جملهٔ فارسی را به حروف لاتین می‌نویسند (`GitHub`، `GPT`، `Opus`، `Skill`، `repo` و…)، پسوندهای جمع فارسی را حفظ می‌کنند (`Skill‌ها`، `bug‌ها`) و نیم‌فاصله‌های فارسی را اصلاح می‌کنند (`می‌تونیم`، `نمی‌دونم`) — ۱۰۰٪ آفلاین و بدون تأخیر. همچنین می‌توانید واژگان شخصی و میان‌برهای صوتی (`Snippets`) خودتان را اضافه کنید.
+- **سبک نوشتار به تفکیک نوع برنامه (`As spoken` / `Clean` / `Formal`)** — برنامه به‌طور خودکار دستهٔ پنجرهٔ فعال را تشخیص می‌دهد (**Email**، **Messaging**، **Documents & Notes**، **Code & IDEs**، **Terminals**، **Everything else**) و سبک دلخواه شما را اعمال می‌کند.
+- **ویرایشگر اختیاری هوش مصنوعی با Custom API یا سرور محلی** — به‌صورت پیش‌فرض **کاملاً خاموش** است. در صورت تمایل می‌توانید هر **Base URL** سازگار با OpenAI به همراه **API Key** و نام **Model** دلخواه خودتان را وصل کنید (گیت‌وی/پراکسی شخصی، OpenAI، OpenRouter، DeepSeek، Groq یا سرور محلی Ollama / LM Studio)، همراه با پیش‌تنظیم‌های سریع و دکمهٔ زندهٔ **Test Connection**. کلید API هرگز در `config.json` ذخیره نمی‌شود.
+- **تاریخچهٔ قابل جست‌وجو و آمار هفتگی محلی** — مشاهدهٔ دیکته‌های اخیر، جست‌وجو و فیلتر بر اساس نوع برنامه، کپی تک‌کلیکه، و نمودار ۷روزهٔ تعداد کلمات و سرعت (`words/min`) کاملاً محلی. ذخیرهٔ ماندگار روی دیسک (`history.json`) کاملاً اختیاری (opt-in) است.
+- **رابط کاربری مدرن و بومی در هر دو سیستم‌عامل** — پنجرهٔ مدرن با نوار کناری بومی AppKit در مک (پشتیبانی از تم روشن/تیره/سیستم، پیش‌نمایش فارسی راست‌به‌چپ CoreText، پیل شناور ضبط و صداهای ملایم) و رابط تیرهٔ بومی با رندر شفاف در ویندوز.
 
 ---
 
-### macOS (Apple Silicon / ARM64, macOS 13+)
+## دانلود و نصب
 
-1. Download `Walkie-vX.Y.Z-macos-arm64.dmg` (or `.zip`), open it, and drag **Walkie.app** into **Applications**.
-2. **Important — First Launch (Ad-Hoc Signed Open-Source Build):**
-   Walkie is free and open-source, so its GitHub Release builds are ad-hoc signed rather than notarized with a paid Apple Developer ID. On first launch, macOS Gatekeeper may show *"Walkie cannot be opened because the developer cannot be verified"* or *"Walkie is damaged and can't be opened"*.
+آخرین نسخهٔ آماده را از صفحهٔ [**GitHub Releases**](https://github.com/Recoba86/Walkie/releases/latest) دانلود کنید.
 
-   To allow it once:
-   - **Option A (Terminal — fastest & works on macOS Sequoia/Sonoma):**
-     Open **Terminal** and run:
+### ویندوز (Windows x64)
+
+1. فایل `Walkie-vX.Y.Z-windows-x64.zip` را دانلود و در هر پوشه‌ای استخراج کنید (پوشهٔ `models/` را کنار `Walkie.exe` نگه دارید).
+2. روی `Walkie.exe` دوبار کلیک کنید.
+3. در اولین اجرا کلید میانبر خود را تأیید یا ثبت کنید (پیش‌فرض: **`Ctrl+Alt+D`**).
+4. در هر برنامه‌ای کلید را نگه دارید، صحبت کنید و رها کنید تا متن تایپ شود — یا برای حالت **Hands-Free** دو بار سریع کلید را بزنید (`Esc` ضبط را لغو می‌کند).
+
+---
+
+### مک (macOS — اپل سیلیکون / ARM64، macOS 13 و بالاتر)
+
+1. فایل `Walkie-vX.Y.Z-macos-arm64.dmg` (یا `.zip`) را دانلود و باز کنید و **Walkie.app** را به پوشهٔ **Applications** بکشید.
+2. **نکتهٔ مهم برای اولین اجرا (بیلد متن‌باز بدون گواهی پولی Apple Developer ID):**
+   چون Walkie رایگان و متن‌باز است و با امضای ad-hoc منتشر می‌شود، در اولین اجرا ممکن است macOS Gatekeeper پیام *"Walkie cannot be opened because the developer cannot be verified"* یا *"Walkie is damaged and can't be opened"* نشان دهد.
+
+   برای اجازه دادن یک‌باره به برنامه یکی از دو روش زیر را انجام دهید:
+   - **روش اول (ترمینال — سریع‌ترین روش، مناسب macOS Sequoia و Sonoma):**
+     برنامهٔ **Terminal** را باز کرده و این دستور را اجرا کنید:
      ```bash
      xattr -cr /Applications/Walkie.app
      ```
-     Then open **Walkie** normally from Applications or Spotlight.
-   - **Option B (GUI):**
-     Right-click (or `Control`-click) `Walkie.app` in **Applications** → click **Open** → click **Open** in the dialog. (If blocked on macOS Sequoia, go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Walkie.)
+     سپس **Walkie** را به‌صورت عادی از پوشهٔ Applications یا Spotlight باز کنید.
+   - **روش دوم (از طریق منو):**
+     در پوشهٔ **Applications** روی `Walkie.app` راست‌کلیک (یا `Control`-کلیک) کنید → گزینهٔ **Open** را بزنید → در پنجرهٔ بازشده دوباره **Open** را بزنید. (در macOS Sequoia اگر همچنان مسدود شد، به **System Settings → Privacy & Security** بروید، کمی پایین بیایید و کنار نام Walkie روی **Open Anyway** کلیک کنید.)
 
-3. **Grant Required macOS Permissions:**
-   On first launch, Walkie opens its **Shortcut & Permissions** setup window:
-   - **Microphone:** Click **Grant / Settings** to allow Walkie to record your voice locally.
-   - **Accessibility:** Open **System Settings → Privacy & Security → Accessibility** and toggle **Walkie** ON (required to listen for your global push-to-talk shortcut and type into other apps). Walkie detects Accessibility automatically — **no restart required**.
-   - *(Tip: If you upgrade `Walkie.app` to a new version and the shortcut stops responding, remove Walkie from the Accessibility list with `-` and add `/Applications/Walkie.app` again.)*
+3. **دادن مجوزهای لازم در مک:**
+   در اولین اجرا، پنجرهٔ **Shortcut & Permissions** باز می‌شود:
+   - **Microphone (میکروفون):** روی **Grant / Settings** بزنید تا Walkie بتواند صدای شما را به‌صورت محلی دریافت کند.
+   - **Accessibility (دسترسی‌پذیری):** به مسیر **System Settings → Privacy & Security → Accessibility** بروید و تیک **Walkie** را روشن کنید (برای گوش دادن به کلید میانبر در همهٔ برنامه‌ها و تایپ متن لازم است). Walkie فعال شدن مجوز را خودکار تشخیص می‌دهد و **نیازی به ری‌استارت نیست**.
+   - *(نکته: اگر بعداً `Walkie.app` را به نسخهٔ جدیدتر آپدیت کردید و میانبر کار نکرد، یک بار Walkie را با دکمهٔ `-` از فهرست Accessibility حذف و دوباره `/Applications/Walkie.app` را اضافه کنید.)*
 
-4. **Using the `Fn` (Globe 🌐) Key on macOS (Recommended Single-Key Shortcut):**
-   If you pick **`Fn` (Globe)** as your push-to-talk key, configure macOS once so pressing `Fn` does not open the Emoji picker or switch keyboards:
-   - Open **System Settings → Keyboard**
-   - Set **"Press 🌐 key to"** → **`Do Nothing`**
+4. **استفاده از کلید `Fn` (کلید کرهٔ زمین 🌐) در مک (پیشنهادی برای میانبر تک‌کلیدی):**
+   اگر **`Fn` (Globe)** را به‌عنوان میانبر انتخاب می‌کنید، یک بار این تنظیم را در مک انجام دهید تا با هر بار فشار دادن `Fn` پنجرهٔ Emoji باز نشود یا زبان عوض نشود:
+   - به **System Settings → Keyboard** بروید.
+   - گزینهٔ **"Press 🌐 key to"** را روی **`Do Nothing`** بگذارید.
 
-5. Hold your shortcut in any app, speak, and release to type at the cursor — or **tap twice quickly** for **Hands-Free** mode (`Esc` cancels).
+5. در هر برنامه‌ای کلید میانبر را نگه دارید، صحبت کنید و رها کنید — یا **دو بار سریع** بزنید تا حالت **Hands-Free** فعال شود (`Esc` ضبط را لغو می‌کند).
 
-> **Privacy & Security note:** Walkie automatically pauses typing (and never sends text to AI Polish) when macOS **Secure Event Input** is active (such as password fields) or when focus changes away from the active text field.
-
----
-
-## Optional Custom AI Polish (BYOK / Custom Base URL / Local Ollama)
-
-Walkie's offline `Clean` engine already fixes Persian half-spaces (`می‌تونیم`), punctuation, and technical terms (`GitHub`, `GPT`, `Opus`, `Skill`) with zero latency. If you also want an LLM to rewrite colloquial speech into polite formal Persian/English (`Formal` style) or enhance `Clean` style:
-
-1. Open Walkie → **AI Polish** tab (on macOS: sidebar **⚡ AI Polish**; on Windows: **AI Polish** tab → **Configure Custom API…**).
-2. Enable **AI Polish** (and optionally **Also enhance Clean style**).
-3. Pick a **Quick Preset** (`OpenAI`, `OpenRouter`, `DeepSeek`, `Groq`, `Ollama`, `LM Studio`) **or** enter any **custom OpenAI-compatible Base URL** (for example `https://your-gateway.example.com/v1` or `http://127.0.0.1:11434/v1` — `/chat/completions` is added automatically).
-4. Enter your **Model** name and paste your **API Key** (masked input; optional for local Ollama).
-5. Click **Test Connection** to verify latency and response live, then click **Save**.
-
-**Security guarantees:**
-- **Off by default** — nothing is ever sent over the network unless you explicitly enable AI Polish.
-- **No plaintext keys in `config.json`** — API keys are stored in **Windows Credential Manager** on Windows and an owner-only (`0600`) local secret file on macOS (or read from an optional environment variable fallback).
-- **Strict transport & timeout guards** — Remote custom APIs require `https://` (private/loopback IPs and redirects blocked; IP pinned on macOS), local servers are restricted to `127.0.0.1` / `localhost`, and every live dictation call is capped at **3.5 seconds** with silent fallback to offline `Clean` on any failure.
+> **نکتهٔ امنیتی:** هر زمان که **Secure Event Input** مک فعال باشد (مثل فیلدهای رمز عبور) یا فوکوس از کادر متن خارج شود، Walkie به‌طور خودکار از تایپ خودداری می‌کند و هیچ متنی به ویرایشگر هوش مصنوعی ارسال نمی‌شود.
 
 ---
 
-## Default Shortcuts & Storage
+## ویرایشگر اختیاری هوش مصنوعی (Custom API / Base URL / Ollama محلی)
 
-| Platform | Default Shortcut | Supported Triggers |
+موتور آفلاین `Clean` در Walkie بدون اینترنت و بدون تأخیر، نیم‌فاصله‌های فارسی (`می‌تونیم`)، نقطه‌گذاری و اصطلاحات انگلیسی (`GitHub`، `GPT`، `Opus`، `Skill`) را اصلاح می‌کند. اگر علاوه بر این می‌خواهید یک مدل زبانی متن محاوره‌ای را به فارسی/انگلیسی رسمی (`Formal`) تبدیل کند یا حالت `Clean` را هم بهبود دهد:
+
+1. در Walkie به بخش **AI Polish** بروید (در مک: تب **⚡ AI Polish** در نوار کناری؛ در ویندوز: تب **AI Polish** ← دکمهٔ **Configure Custom API…**).
+2. گزینهٔ **Enable AI Polish** را روشن کنید (و در صورت تمایل **Also enhance Clean style** را هم فعال کنید).
+3. یکی از **پیش‌تنظیم‌های سریع** (`OpenAI`، `OpenRouter`، `DeepSeek`، `Groq`، `Ollama`، `LM Studio`) را بزنید **یا** مستقیماً هر **Base URL** دلخواه سازگار با OpenAI را وارد کنید (مثلاً `https://your-gateway.example.com/v1` یا `http://127.0.0.1:11434/v1` — بخش `/chat/completions` خودکار اضافه می‌شود).
+4. نام **Model** و **API Key** خود را وارد کنید (در فیلد رمزنگاری‌شده؛ برای Ollama محلی اختیاری است).
+5. روی **Test Connection** بزنید تا زمان پاسخ و خروجی نمونه را زنده ببینید، سپس روی **Save** کلیک کنید.
+
+**تضمین‌های امنیتی:**
+- **پیش‌فرض خاموش** — تا وقتی خودتان آن را فعال نکنید هیچ درخواستی به شبکه ارسال نمی‌شود.
+- **بدون ذخیرهٔ کلید در `config.json`** — کلید API در ویندوز داخل **Windows Credential Manager** و در مک داخل یک فایل محلی با مجوز اختصاصی کاربر (`0600`) ذخیره می‌شود (یا به‌صورت اختیاری از متغیر محیطی خوانده می‌شود).
+- **محدودیت سخت‌گیرانهٔ شبکه و زمان** — سرورهای بیرونی فقط روی `https://` مجاز هستند (آی‌پی‌های خصوصی/داخلی و ریدایرکت مسدود است و در مک IP پین می‌شود)، سرورهای محلی فقط به `127.0.0.1` / `localhost` محدودند، و سقف انتظار هر دیکته **۳٫۵ ثانیه** است که در صورت هر خطایی بی‌صدا به خروجی آفلاین `Clean` برمی‌گردد.
+
+---
+
+## میانبرهای پیش‌فرض و محل ذخیرهٔ فایل‌ها
+
+| سیستم‌عامل | میانبر پیش‌فرض | کلیدهای پشتیبانی‌شده |
 |---|---|---|
-| **Windows** | `Ctrl+Alt+D` | Modifier + key, single right modifier (`RightCtrl`, `RightAlt`, `RightWin`), `Mouse3`–`Mouse5` |
-| **macOS** | `Ctrl+Opt+D` | Modifier + key, single key (`Fn` / Globe, `RightOpt`, `RightCmd`, `RightCtrl`), `Mouse3`–`Mouse5` |
+| **Windows** | `Ctrl+Alt+D` | کلید ترکیبی با Modifier، کلیدهای تکی راست (`RightCtrl`، `RightAlt`، `RightWin`)، `Mouse3`–`Mouse5` |
+| **macOS** | `Ctrl+Opt+D` | کلید ترکیبی با Modifier، کلیدهای تکی (`Fn` / Globe، `RightOpt`، `RightCmd`، `RightCtrl`)، `Mouse3`–`Mouse5` |
 
-Run `Walkie --help` for optional CLI overrides (`--chord`, `--mode realtime|release`, `--device`, `--beam`, `--threads`, `--dry-run`, `--background`).
+برای دیدن گزینه‌های خط فرمان (`--chord`، `--mode realtime|release`، `--device`، `--beam`، `--threads`، `--dry-run`، `--background`) دستور `Walkie --help` را اجرا کنید.
 
-Configuration and downloaded language packs are stored in:
-- **Windows:** `%APPDATA%\Walkie\`
-- **macOS:** `~/Library/Application Support/Walkie/`
+تنظیمات و بسته‌های زبانی دانلودشده در این مسیرها ذخیره می‌شوند:
+- **ویندوز:** `%APPDATA%\Walkie\`
+- **مک:** `~/Library/Application Support/Walkie/`
 
 ---
 
-## Building from Source
+## بیلد از سورس
 
-Requires **Rust 1.89+** (2024 edition).
+نیازمند **Rust 1.89+** (نسخهٔ 2024).
 
-### macOS (Apple Silicon)
+### مک (Apple Silicon)
 
 ```bash
-# 1. Fetch starter models (pinned commits + SHA-256 verified)
+# 1. دریافت مدل‌های پایه (تأییدشده با SHA-256)
 bash tools/fetch-models.sh
 
-# 2. Build release binary (targets macOS 13.0+)
+# 2. بیلد نسخهٔ release (هدف macOS 13.0+)
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
 
-# 3. Run unit tests
+# 3. اجرای تست‌های واحد
 cargo test --release --lib
 
-# 4. Build Walkie.app, .zip, and .dmg under dist/
+# 4. ساخت بسته‌های Walkie.app، .zip و .dmg در پوشهٔ dist/
 VERSION=v0.2.1 bash tools/bundle-macos.sh
 ```
 
-### Windows (x64)
+### ویندوز (x64)
 
 ```powershell
-# 1. Fetch starter models (pinned commits + SHA-256 verified)
+# 1. دریافت مدل‌های پایه (تأییدشده با SHA-256)
 pwsh -File tools/fetch_models.ps1
 
-# 2. Build release binary
+# 2. بیلد نسخهٔ release
 cargo build --release --bin Walkie
 
-# 3. Run unit tests
+# 3. اجرای تست‌های واحد
 cargo test --release --lib
 ```
 
 ---
 
-## Credits & License
+## منابع و مجوز
 
-- Speech recognition engine & models: [`tinyasr`](https://github.com/dkaraush/tinyasr)
-- Spoken language identification: [`tinylid`](https://github.com/dkaraush/tinylid)
-- Voice activity detection: Silero VAD
+- موتور و مدل‌های تشخیص گفتار: [`tinyasr`](https://github.com/dkaraush/tinyasr)
+- تشخیص زبان گفتاری: [`tinylid`](https://github.com/dkaraush/tinylid)
+- تشخیص فعالیت صوتی (VAD): Silero VAD
 
-Walkie is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for details.
+پروژهٔ Walkie تحت مجوز **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** منتشر شده است. برای جزئیات بیشتر فایل [LICENSE](LICENSE) را ببینید.
