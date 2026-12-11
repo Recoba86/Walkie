@@ -1,45 +1,59 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Windows settings window: microphone, shortcut, behavior, and optional
-// Custom AI Polish (custom OpenAI-compatible Base URL, Model, masked API Key
-// stored in Windows Credential Manager, quick presets, and Test Connection).
+// Walkie Signal — Modern Windows Settings Dialogs (Light & Dark).
+//
+// Split into two focused, clutter-free Walkie Signal dialogs matching `home.rs`:
+//   - `SettingsMode::ShortcutMic`: Microphone selector, tactile Record Shortcut
+//     button, and Quick preset dropdown (zero duplicate checkboxes).
+//   - `SettingsMode::AiPolish`: Optional Custom AI Polish presets, OpenAI-compat
+//     or local Ollama/LM Studio endpoint, Credential Manager key, and live Test.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET,
-    DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetDC, GetDeviceCaps, LOGPIXELSY, OUT_TT_PRECIS,
-    ReleaseDC,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+    EndPaint, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, GetDC, GetDeviceCaps,
+    HBRUSH, HDC, InvalidateRect, LOGPIXELSY, OUT_TT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::Graphics::GdiPlus::{
+    FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
+    GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
+    GdipDeletePen, GdipDrawPath, GdipFillPath, GdipSetSmoothingMode, GdiplusStartup,
+    GdiplusStartupInput, GdiplusStartupOutput, GpGraphics, GpPath, SmoothingModeAntiAlias,
+    UnitPixel,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING,
+    AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CallNextHookEx, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, IsDialogMessageW,
     KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_SETFONT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT,
+    WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::ai_polish::{self, AI_PRESETS, AiPolishConfig, AiProvider};
 use crate::app::{Cmd, Event, Settings};
-use crate::config::DeliveryMode;
+use crate::config::ThemeMode;
 use crate::platform::hotkey::{self, Chord};
 use crate::platform::icon;
 
-const CLASS_NAME: &str = "Walkie.Settings";
-const TITLE: &str = "Walkie Settings & Custom AI";
+const CLASS_NAME: &str = "Walkie.Settings.Signal";
 
 const WM_CHORD: u32 = 0x8000 + 6;
 const WM_AI_TEST: u32 = 0x8000 + 7;
@@ -49,12 +63,6 @@ const ES_PASSWORD: u32 = 0x0020;
 
 const ID_COMBO: usize = 101;
 const ID_CAPTURE: usize = 102;
-const ID_LIVE: usize = 103;
-const ID_START: usize = 104;
-const ID_HANDS_FREE: usize = 105;
-const ID_LATINIZE: usize = 106;
-const ID_SOUND: usize = 107;
-const ID_CLIPBOARD: usize = 108;
 const ID_SHORTCUT_PRESET: usize = 109;
 
 const CBN_SELCHANGE: u16 = 1;
@@ -90,9 +98,14 @@ const ID_OK: usize = 1;
 const ID_CANCEL: usize = 2;
 
 const BST_CHECKED: usize = 1;
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_FOCUS: u32 = 0x0010;
 
-const CLIENT_W: i32 = 548;
-const CLIENT_H: i32 = 670;
+const SHORTCUT_W: i32 = 480;
+const SHORTCUT_H: i32 = 344;
+
+const AI_W: i32 = 540;
+const AI_H: i32 = 496;
 
 const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
@@ -107,8 +120,215 @@ const VK_RCONTROL: u16 = 0xA3;
 const VK_LMENU: u16 = 0xA4;
 const VK_RMENU: u16 = 0xA5;
 
-const HINT_START: &str =
-    "Changes apply on the next dictation. API keys are saved in Windows Credential Manager (never config.json).";
+/// Which focused dialog sheet to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsMode {
+    ShortcutMic,
+    AiPolish,
+}
+
+/// Win32 `DRAWITEMSTRUCT` (matches Windows SDK ABI for `WM_DRAWITEM`).
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    hdc: HDC,
+    rc_item: RECT,
+    item_data: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Walkie Signal Palette (matches `home.rs` Light & Dark tokens)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Palette {
+    dark: bool,
+    canvas: u32,
+    surface: u32,
+    surface_inset: u32,
+    surface_press: u32,
+    hairline: u32,
+    text_primary: u32,
+    text_secondary: u32,
+    text_tertiary: u32,
+    accent_text: u32,
+    accent_fill: u32,
+    accent_press: u32,
+    accent_tint: u32,
+    on_accent: u32,
+}
+
+fn system_prefers_dark() -> bool {
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status == 0 { data == 0 } else { true }
+}
+
+fn resolve_dark(theme: ThemeMode) -> bool {
+    match theme {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => system_prefers_dark(),
+    }
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            dark: true,
+            canvas: 0x001B_130E,        // #0E131B
+            surface: 0x0027_1C15,       // #151C27
+            surface_inset: 0x0022_1710, // #101722
+            surface_press: 0x003B_291E, // #1E293B
+            hairline: 0x003A_2D23,      // subtle slate border
+            text_primary: 0x00FA_F7F4,  // #F4F7FA
+            text_secondary: 0x00C6_B4A5,// #A5B4C6
+            text_tertiary: 0x008B_7464, // #64748B
+            accent_text: 0x00BF_D42D,   // #2DD4BF
+            accent_fill: 0x00A6_B814,   // #14B8A6
+            accent_press: 0x0088_940D,  // #0D9488
+            accent_tint: 0x002E_2C13,   // subtle dark teal tint
+            on_accent: 0x00FF_FFFF,
+        }
+    } else {
+        Palette {
+            dark: false,
+            canvas: 0x00F7_F6F4,        // #F4F6F7
+            surface: 0x00FF_FFFF,       // #FFFFFF
+            surface_inset: 0x00F2_F1ED, // #EDF1F2
+            surface_press: 0x00E4_E2DC, // #DCE2E4
+            hairline: 0x00E4_DFDA,      // cool mist border
+            text_primary: 0x0021_1B0F,  // #0F1B21
+            text_secondary: 0x006C_6555,// #55656C
+            text_tertiary: 0x009D_978A, // #8A979D
+            accent_text: 0x0072_7C0B,   // #0B7C72
+            accent_fill: 0x0088_940E,   // #0E9488
+            accent_press: 0x0072_7C0B,  // #0B7C72
+            accent_tint: 0x00F0_F4E6,   // #E6F4F0 light teal tint
+            on_accent: 0x00FF_FFFF,
+        }
+    }
+}
+
+fn colorref_to_argb(color: u32) -> u32 {
+    let r = color & 0xff;
+    let g = (color >> 8) & 0xff;
+    let b = (color >> 16) & 0xff;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+fn ensure_gdiplus() -> bool {
+    static START: OnceLock<bool> = OnceLock::new();
+    *START.get_or_init(|| {
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: 0,
+            SuppressExternalCodecs: 0,
+        };
+        let mut token = 0usize;
+        let mut output: GdiplusStartupOutput = unsafe { std::mem::zeroed() };
+        unsafe { GdiplusStartup(&mut token, &input, &mut output) == 0 }
+    })
+}
+
+/// Apply Windows 11 immersive dark mode & matching titlebar caption color via `dwmapi.dll`.
+unsafe fn apply_dwm_frame(hwnd: HWND, p: Palette) {
+    type DwmSetAttr = unsafe extern "system" fn(
+        HWND,
+        u32,
+        *const core::ffi::c_void,
+        u32,
+    ) -> i32;
+    let dll = wide("dwmapi.dll");
+    let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
+    if hmod.is_null() {
+        return;
+    }
+    let Some(proc) = (unsafe { GetProcAddress(hmod, c"DwmSetWindowAttribute".as_ptr().cast()) }) else {
+        return;
+    };
+    let set_attr: DwmSetAttr = unsafe { std::mem::transmute(proc) };
+    let dark_val: u32 = if p.dark { 1 } else { 0 };
+    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 20H1+ & Windows 11)
+    unsafe {
+        let _ = set_attr(hwnd, 20, (&dark_val as *const u32).cast(), 4);
+        // 35 = DWMWA_CAPTION_COLOR, 36 = DWMWA_TEXT_COLOR (Windows 11)
+        let _ = set_attr(hwnd, 35, (&p.canvas as *const u32).cast(), 4);
+        let _ = set_attr(hwnd, 36, (&p.text_primary as *const u32).cast(), 4);
+    }
+}
+
+unsafe fn gdip_round_rect(
+    hdc: HDC,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    fill: Option<u32>,
+    stroke: Option<(u32, f32)>,
+) {
+    if !ensure_gdiplus() || w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = std::ptr::null_mut();
+    if unsafe { GdipCreateFromHDC(hdc, &mut g) } != 0 || g.is_null() {
+        return;
+    }
+    unsafe {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut path: *mut GpPath = std::ptr::null_mut();
+        if GdipCreatePath(FillModeAlternate, &mut path) == 0 && !path.is_null() {
+            let rad = r.min(w * 0.5).min(h * 0.5).max(0.5);
+            let d = rad * 2.0;
+            GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(path);
+
+            if let Some(col) = fill {
+                let mut brush = std::ptr::null_mut();
+                if GdipCreateSolidFill(colorref_to_argb(col), &mut brush) == 0 && !brush.is_null() {
+                    GdipFillPath(g, brush.cast(), path);
+                    GdipDeleteBrush(brush.cast());
+                }
+            }
+            if let Some((col, width)) = stroke {
+                let mut pen = std::ptr::null_mut();
+                if GdipCreatePen1(colorref_to_argb(col), width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+                    GdipDrawPath(g, pen, path);
+                    GdipDeletePen(pen);
+                }
+            }
+            GdipDeletePath(path);
+        }
+        GdipDeleteGraphics(g);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Capture State Machine (unchanged semantics — supports every key)
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Captured {
@@ -253,21 +473,23 @@ static AI_TEST: Mutex<AiTestSlot> = Mutex::new(AiTestSlot { hwnd: 0, message: No
 struct Model {
     hwnd: HWND,
     tx: Sender<Event>,
+    mode: SettingsMode,
+    palette: Palette,
+    base: Settings,
     dpi: i32,
     font: isize,
     bold_font: isize,
+    title_font: isize,
+    overline_font: isize,
+    canvas_brush: HBRUSH,
+    surface_brush: HBRUSH,
+    inset_brush: HBRUSH,
     chord: String,
     devices: Vec<String>,
     capturing: bool,
     combo: HWND,
     capture: HWND,
     shortcut_preset: HWND,
-    live: HWND,
-    start: HWND,
-    hands_free: HWND,
-    latinize: HWND,
-    sound: HWND,
-    clipboard: HWND,
     ai_enable: HWND,
     ai_clean: HWND,
     ai_provider: HWND,
@@ -321,6 +543,9 @@ fn screen_dpi() -> i32 {
 }
 
 unsafe fn read_edit_text(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
         return String::new();
@@ -337,11 +562,13 @@ pub fn open(
     tx: Sender<Event>,
     values: Settings,
     devices: Vec<String>,
+    theme: ThemeMode,
+    mode: SettingsMode,
 ) -> Result<SettingsWindow, String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
     let handle = thread::Builder::new()
         .name(String::from("walkie-settings"))
-        .spawn(move || run(tx, values, devices, ready_tx))
+        .spawn(move || run(tx, values, devices, theme, mode, ready_tx))
         .map_err(|e| format!("could not start the settings thread: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
@@ -358,10 +585,19 @@ fn run(
     tx: Sender<Event>,
     values: Settings,
     devices: Vec<String>,
+    theme: ThemeMode,
+    mode: SettingsMode,
     ready: Sender<Result<isize, String>>,
 ) {
-    hotkey::set_paused(true);
+    if mode == SettingsMode::ShortcutMic {
+        hotkey::set_paused(true);
+    }
     let dpi = screen_dpi();
+    let pal = palette(resolve_dark(theme));
+    let (client_w, client_h, win_title) = match mode {
+        SettingsMode::ShortcutMic => (SHORTCUT_W, SHORTCUT_H, "Walkie · Shortcut & Microphone"),
+        SettingsMode::AiPolish => (AI_W, AI_H, "Walkie · Custom AI Polish"),
+    };
 
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -374,20 +610,20 @@ fn run(
             hInstance: hinst,
             hIcon: icon::app_icon(),
             hCursor: std::ptr::null_mut(),
-            hbrBackground: (COLOR_BTNFACE + 1) as isize as *mut core::ffi::c_void,
+            hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class.as_ptr(),
         };
         RegisterClassW(&wc);
 
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut frame = RECT { left: 0, top: 0, right: px(CLIENT_W, dpi), bottom: px(CLIENT_H, dpi) };
+        let mut frame = RECT { left: 0, top: 0, right: px(client_w, dpi), bottom: px(client_h, dpi) };
         AdjustWindowRectEx(&mut frame, style, 0, 0);
         let width = frame.right - frame.left;
         let height = frame.bottom - frame.top;
         let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-        let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 3).max(20);
-        let title = wide(TITLE);
+        let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 3).max(24);
+        let title = wide(win_title);
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -408,59 +644,56 @@ fn run(
             return;
         }
         icon::set_window_icon(hwnd);
+        apply_dwm_frame(hwnd, pal);
 
-        let face = wide("Segoe UI");
-        let font = CreateFontW(
-            -px(13, dpi),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_TT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            face.as_ptr(),
-        );
-        let bold_font = CreateFontW(
-            -px(14, dpi),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_TT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            face.as_ptr(),
-        );
+        let make_font = |size: i32, weight: u32| {
+            let face = wide("Segoe UI");
+            CreateFontW(
+                -px(size, dpi),
+                0,
+                0,
+                0,
+                weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_TT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                face.as_ptr(),
+            ) as isize
+        };
+        let font = make_font(13, FW_NORMAL);
+        let bold_font = make_font(13, FW_SEMIBOLD);
+        let title_font = make_font(18, FW_BOLD);
+        let overline_font = make_font(10, FW_BOLD);
+
+        let canvas_brush = CreateSolidBrush(pal.canvas);
+        let surface_brush = CreateSolidBrush(pal.surface);
+        let inset_brush = CreateSolidBrush(pal.surface_inset);
 
         let mut model = Box::new(Model {
             hwnd,
             tx,
+            mode,
+            palette: pal,
+            base: values.clone(),
             dpi,
-            font: font as isize,
-            bold_font: bold_font as isize,
+            font,
+            bold_font,
+            title_font,
+            overline_font,
+            canvas_brush,
+            surface_brush,
+            inset_brush,
             chord: values.chord.clone(),
             devices,
             capturing: false,
             combo: std::ptr::null_mut(),
             capture: std::ptr::null_mut(),
             shortcut_preset: std::ptr::null_mut(),
-            live: std::ptr::null_mut(),
-            start: std::ptr::null_mut(),
-            hands_free: std::ptr::null_mut(),
-            latinize: std::ptr::null_mut(),
-            sound: std::ptr::null_mut(),
-            clipboard: std::ptr::null_mut(),
             ai_enable: std::ptr::null_mut(),
             ai_clean: std::ptr::null_mut(),
             ai_provider: std::ptr::null_mut(),
@@ -474,13 +707,19 @@ fn run(
             ok: std::ptr::null_mut(),
             cancel: std::ptr::null_mut(),
         });
-        fill(&mut model, &values);
+
+        match mode {
+            SettingsMode::ShortcutMic => fill_shortcut_mic(&mut model, &values),
+            SettingsMode::AiPolish => fill_ai_polish(&mut model, &values),
+        }
+
         if let Ok(mut slot) = AI_TEST.lock() {
             slot.hwnd = hwnd as isize;
             slot.message = None;
         }
         let raw = Box::into_raw(model);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        InvalidateRect(hwnd, std::ptr::null(), 1);
 
         let _ = ready.send(Ok(hwnd as isize));
 
@@ -500,346 +739,118 @@ fn run(
     hotkey::set_paused(false);
 }
 
-unsafe fn fill(m: &mut Model, values: &Settings) {
+unsafe fn add_ctl(
+    m: &Model,
+    ex: u32,
+    class: &str,
+    text: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+    bold: bool,
+) -> HWND {
     let dpi = m.dpi;
-    let left = px(16, dpi);
-    let width = px(CLIENT_W - 32, dpi);
-    let col_w = px((CLIENT_W - 44) / 2, dpi);
-    let col2_x = px(16 + (CLIENT_W - 44) / 2 + 12, dpi);
+    let ctl = unsafe {
+        add_ex(
+            m.hwnd,
+            ex,
+            class,
+            text,
+            style,
+            px(x, dpi),
+            px(y, dpi),
+            px(w, dpi),
+            px(h, dpi),
+            id,
+        )
+    };
+    let f = if bold && m.bold_font != 0 { m.bold_font } else { m.font };
+    if f != 0 {
+        unsafe { SendMessageW(ctl, WM_SETFONT, f as usize, 1) };
+    }
+    ctl
+}
 
-    let add_ctl = |ex: u32, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize, bold: bool| unsafe {
-        let ctl = add_ex(m.hwnd, ex, class, text, style, x, y, w, h, id);
-        let f = if bold && m.bold_font != 0 { m.bold_font } else { m.font };
-        if f != 0 {
-            SendMessageW(ctl, WM_SETFONT, f as usize, 1);
-        }
-        ctl
+unsafe fn fill_shortcut_mic(m: &mut Model, values: &Settings) {
+    // Card 1 (x=16..464, y=50..124): Microphone
+    m.combo = unsafe {
+        add_ctl(
+            m,
+            0,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+            32,
+            82,
+            416,
+            220,
+            ID_COMBO,
+            false,
+        )
     };
 
-    // Section 1: Input & Behavior
-    add_ctl(0, "STATIC", "Input, Shortcut && Behavior", 0, left, px(12, dpi), width, px(20, dpi), 0, true);
-    add_ctl(0, "STATIC", "Microphone", 0, left, px(36, dpi), px(220, dpi), px(18, dpi), 0, false);
-    m.combo = add_ctl(
-        0,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
-        left,
-        px(55, dpi),
-        width,
-        px(200, dpi),
-        ID_COMBO,
-        false,
-    );
-    add_ctl(
-        0,
-        "STATIC",
-        "Shortcut (hold to talk; tap twice for Hands-Free)",
-        0,
-        left,
-        px(88, dpi),
-        width,
-        px(18, dpi),
-        0,
-        false,
-    );
-    m.capture = add_ctl(0, "BUTTON", "", WS_TABSTOP, left, px(108, dpi), width, px(28, dpi), ID_CAPTURE, false);
-
-    add_ctl(0, "STATIC", "Quick preset:", 0, left, px(146, dpi), px(92, dpi), px(18, dpi), 0, false);
-    m.shortcut_preset = add_ctl(
-        0,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
-        px(16 + 96, dpi),
-        px(142, dpi),
-        px(CLIENT_W - 32 - 96, dpi),
-        px(220, dpi),
-        ID_SHORTCUT_PRESET,
-        false,
-    );
-
-    // 2-column checkbox grid
-    m.hands_free = add_ctl(
-        0,
-        "BUTTON",
-        "Double-tap Hands-Free (Esc cancels)",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        left,
-        px(180, dpi),
-        col_w,
-        px(22, dpi),
-        ID_HANDS_FREE,
-        false,
-    );
-    m.latinize = add_ctl(
-        0,
-        "BUTTON",
-        "English tech terms -> Latin",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        col2_x,
-        px(180, dpi),
-        col_w,
-        px(22, dpi),
-        ID_LATINIZE,
-        false,
-    );
-    m.sound = add_ctl(
-        0,
-        "BUTTON",
-        "Subtle sound cues",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        left,
-        px(206, dpi),
-        col_w,
-        px(22, dpi),
-        ID_SOUND,
-        false,
-    );
-    m.clipboard = add_ctl(
-        0,
-        "BUTTON",
-        "Paste via clipboard (plain-text safe)",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        col2_x,
-        px(206, dpi),
-        col_w,
-        px(22, dpi),
-        ID_CLIPBOARD,
-        false,
-    );
-    m.live = add_ctl(
-        0,
-        "BUTTON",
-        "Live preview while speaking",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        left,
-        px(232, dpi),
-        col_w,
-        px(22, dpi),
-        ID_LIVE,
-        false,
-    );
-    m.start = add_ctl(
-        0,
-        "BUTTON",
-        "Start with Windows",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        col2_x,
-        px(232, dpi),
-        col_w,
-        px(22, dpi),
-        ID_START,
-        false,
-    );
-
-    // Section 2: Optional Custom AI Polish
-    add_ctl(
-        0,
-        "STATIC",
-        "Optional Custom AI Polish (Any OpenAI-Compatible Base URL + API Key)",
-        0,
-        left,
-        px(270, dpi),
-        width,
-        px(20, dpi),
-        0,
-        true,
-    );
-    m.ai_enable = add_ctl(
-        0,
-        "BUTTON",
-        "Enable AI Polish (3.5 s cap, silent offline fallback)",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        left,
-        px(294, dpi),
-        width,
-        px(22, dpi),
-        ID_AI_ENABLE,
-        false,
-    );
-    m.ai_clean = add_ctl(
-        0,
-        "BUTTON",
-        "Also enhance Clean style (otherwise only Formal calls AI)",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        left,
-        px(318, dpi),
-        width,
-        px(22, dpi),
-        ID_AI_CLEAN,
-        false,
-    );
-
-    // Quick preset buttons row
-    let preset_gap = 6;
-    let total_w_dip = CLIENT_W - 32;
-    let p_count = AI_PRESETS.len() as i32;
-    let p_w = (total_w_dip - (p_count - 1) * preset_gap) / p_count;
-    for (i, preset) in AI_PRESETS.iter().enumerate() {
-        let x = px(16 + i as i32 * (p_w + preset_gap), dpi);
-        let short_lbl = match preset.label {
-            "Ollama (Local)" => "Ollama",
-            "LM Studio (Local)" => "LM Studio",
-            other => other,
-        };
+    // Card 2 (x=16..464, y=136..278): Push-to-Talk Shortcut
+    m.capture = unsafe {
         add_ctl(
+            m,
             0,
             "BUTTON",
-            short_lbl,
-            WS_TABSTOP,
-            x,
-            px(346, dpi),
-            px(p_w, dpi),
-            px(24, dpi),
-            ID_AI_PRESET_BASE + i,
-            false,
-        );
+            &label_for(&m.chord),
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            32,
+            170,
+            416,
+            38,
+            ID_CAPTURE,
+            true,
+        )
+    };
+    unsafe {
+        add_ctl(m, 0, "STATIC", "Quick preset:", 0, 32, 222, 86, 18, 0, false);
     }
+    m.shortcut_preset = unsafe {
+        add_ctl(
+            m,
+            0,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+            122,
+            218,
+            326,
+            240,
+            ID_SHORTCUT_PRESET,
+            false,
+        )
+    };
 
-    let lbl_w = px(92, dpi);
-    let fld_x = px(16 + 96, dpi);
-    let fld_w = px(CLIENT_W - 32 - 96, dpi);
+    // Footer (y=292..326)
+    m.hint = unsafe {
+        add_ctl(
+            m,
+            0,
+            "STATIC",
+            "Changes apply on the next dictation.",
+            0,
+            18,
+            299,
+            256,
+            20,
+            0,
+            false,
+        )
+    };
+    m.cancel = unsafe {
+        add_ctl(m, 0, "BUTTON", "Cancel", BS_OWNERDRAW as u32 | WS_TABSTOP, 282, 292, 86, 32, ID_CANCEL, true)
+    };
+    m.ok = unsafe {
+        add_ctl(m, 0, "BUTTON", "Save", BS_OWNERDRAW as u32 | WS_TABSTOP, 378, 292, 86, 32, ID_OK, true)
+    };
 
-    add_ctl(0, "STATIC", "Connection:", 0, left, px(382, dpi), lbl_w, px(18, dpi), 0, false);
-    m.ai_provider = add_ctl(
-        0,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
-        fld_x,
-        px(378, dpi),
-        fld_w,
-        px(120, dpi),
-        ID_AI_PROVIDER,
-        false,
-    );
-    add_ctl(0, "STATIC", "Base URL:", 0, left, px(412, dpi), lbl_w, px(18, dpi), 0, false);
-    m.ai_endpoint = add_ctl(
-        WS_EX_CLIENTEDGE,
-        "EDIT",
-        "",
-        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-        fld_x,
-        px(408, dpi),
-        fld_w,
-        px(24, dpi),
-        ID_AI_ENDPOINT,
-        false,
-    );
-    add_ctl(0, "STATIC", "Model:", 0, left, px(442, dpi), lbl_w, px(18, dpi), 0, false);
-    m.ai_model = add_ctl(
-        WS_EX_CLIENTEDGE,
-        "EDIT",
-        "",
-        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-        fld_x,
-        px(438, dpi),
-        fld_w,
-        px(24, dpi),
-        ID_AI_MODEL,
-        false,
-    );
-
-    let has_key = crate::secret::has_ai_api_key();
-    let key_label = if has_key { "API Key (saved):" } else { "API Key:" };
-    add_ctl(0, "STATIC", key_label, 0, left, px(472, dpi), lbl_w, px(18, dpi), 0, false);
-    m.ai_key = add_ctl(
-        WS_EX_CLIENTEDGE,
-        "EDIT",
-        "",
-        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
-        fld_x,
-        px(468, dpi),
-        px(CLIENT_W - 32 - 96 - 110, dpi),
-        px(24, dpi),
-        ID_AI_KEY,
-        false,
-    );
-    m.ai_clear_key = add_ctl(
-        0,
-        "BUTTON",
-        "Clear saved",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        px(CLIENT_W - 16 - 102, dpi),
-        px(469, dpi),
-        px(102, dpi),
-        px(22, dpi),
-        ID_AI_CLEAR_KEY,
-        false,
-    );
-
-    add_ctl(0, "STATIC", "Env fallback:", 0, left, px(502, dpi), lbl_w, px(18, dpi), 0, false);
-    m.ai_env = add_ctl(
-        WS_EX_CLIENTEDGE,
-        "EDIT",
-        "",
-        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-        fld_x,
-        px(498, dpi),
-        fld_w,
-        px(24, dpi),
-        ID_AI_ENV,
-        false,
-    );
-
-    add_ctl(
-        0,
-        "BUTTON",
-        "Test Connection",
-        WS_TABSTOP,
-        left,
-        px(532, dpi),
-        px(124, dpi),
-        px(26, dpi),
-        ID_AI_TEST,
-        false,
-    );
-    m.ai_status = add_ctl(
-        0,
-        "STATIC",
-        if has_key {
-            "API key is saved in Windows Credential Manager (leave blank to keep)."
-        } else {
-            "Enter any OpenAI-compatible Base URL, model, and API key, then Test."
-        },
-        0,
-        px(16 + 132, dpi),
-        px(534, dpi),
-        px(CLIENT_W - 32 - 132, dpi),
-        px(34, dpi),
-        0,
-        false,
-    );
-
-    // Footer hint + OK / Cancel
-    m.hint = add_ctl(0, "STATIC", HINT_START, 0, left, px(578, dpi), width, px(36, dpi), 0, false);
-    m.ok = add_ctl(
-        0,
-        "BUTTON",
-        "Save",
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
-        px(CLIENT_W - 16 - 88, dpi),
-        px(626, dpi),
-        px(88, dpi),
-        px(28, dpi),
-        ID_OK,
-        false,
-    );
-    m.cancel = add_ctl(
-        0,
-        "BUTTON",
-        "Cancel",
-        WS_TABSTOP,
-        px(CLIENT_W - 16 - 88 - 8 - 88, dpi),
-        px(626, dpi),
-        px(88, dpi),
-        px(28, dpi),
-        ID_CANCEL,
-        false,
-    );
-
-    // Populate Microphone combo
+    // Populate Microphone dropdown
     let none = wide("System default");
     unsafe { SendMessageW(m.combo, CB_ADDSTRING, 0, none.as_ptr() as isize) };
     for name in &m.devices {
@@ -860,7 +871,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         .map_or(0, |i| i as usize + 1);
     unsafe { SendMessageW(m.combo, CB_SETCURSEL, picked, 0) };
 
-    // Populate Shortcut quick presets combo
+    // Populate Quick presets dropdown
     let placeholder = wide("Choose a preset shortcut...");
     unsafe { SendMessageW(m.shortcut_preset, CB_ADDSTRING, 0, placeholder.as_ptr() as isize) };
     for &(label, _) in SHORTCUT_PRESETS {
@@ -872,31 +883,233 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         .position(|(_, cfg)| cfg.eq_ignore_ascii_case(m.chord.trim()))
         .map_or(0, |i| i + 1);
     unsafe { SendMessageW(m.shortcut_preset, CB_SETCURSEL, preset_sel, 0) };
+}
 
-    // Populate AI provider combo
+unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
+    let ai = values.ai_polish.clone().unwrap_or_default();
+    let has_key = crate::secret::has_ai_api_key();
+    let mark = |on: bool| if on { BST_CHECKED } else { 0 };
+
+    // Card 1 (x=16..524, y=50..186): Toggles + 6 Preset Chips
+    m.ai_enable = unsafe {
+        add_ctl(
+            m,
+            0,
+            "BUTTON",
+            "Enable AI Polish (3.5 s cap, silent offline fallback)",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            32,
+            82,
+            476,
+            20,
+            ID_AI_ENABLE,
+            false,
+        )
+    };
+    m.ai_clean = unsafe {
+        add_ctl(
+            m,
+            0,
+            "BUTTON",
+            "Also enhance Clean style (otherwise only Formal calls AI)",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            32,
+            106,
+            476,
+            20,
+            ID_AI_CLEAN,
+            false,
+        )
+    };
+
+    let n_presets = AI_PRESETS.len() as i32;
+    let gap = 6;
+    let chip_w = (476 - gap * (n_presets - 1)) / n_presets;
+    for (idx, preset) in AI_PRESETS.iter().enumerate() {
+        let x = 32 + (idx as i32) * (chip_w + gap);
+        unsafe {
+            add_ctl(
+                m,
+                0,
+                "BUTTON",
+                preset.label,
+                BS_OWNERDRAW as u32 | WS_TABSTOP,
+                x,
+                138,
+                chip_w,
+                30,
+                ID_AI_PRESET_BASE + idx,
+                true,
+            );
+        }
+    }
+
+    // Card 2 (x=16..524, y=198..432): Endpoint & Credentials
+    unsafe { add_ctl(m, 0, "STATIC", "Connection:", 0, 32, 234, 86, 18, 0, false) };
+    m.ai_provider = unsafe {
+        add_ctl(
+            m,
+            0,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+            122,
+            230,
+            386,
+            140,
+            ID_AI_PROVIDER,
+            false,
+        )
+    };
+
+    unsafe { add_ctl(m, 0, "STATIC", "Base URL:", 0, 32, 268, 86, 18, 0, false) };
+    m.ai_endpoint = unsafe {
+        add_ctl(
+            m,
+            0,
+            "EDIT",
+            "",
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+            122,
+            264,
+            386,
+            24,
+            ID_AI_ENDPOINT,
+            false,
+        )
+    };
+
+    unsafe { add_ctl(m, 0, "STATIC", "Model:", 0, 32, 300, 86, 18, 0, false) };
+    m.ai_model = unsafe {
+        add_ctl(
+            m,
+            0,
+            "EDIT",
+            "",
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+            122,
+            296,
+            386,
+            24,
+            ID_AI_MODEL,
+            false,
+        )
+    };
+
+    let key_label = if has_key { "API Key (saved):" } else { "API Key:" };
+    unsafe { add_ctl(m, 0, "STATIC", key_label, 0, 32, 332, 86, 18, 0, false) };
+    m.ai_key = unsafe {
+        add_ctl(
+            m,
+            0,
+            "EDIT",
+            "",
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD,
+            122,
+            328,
+            280,
+            24,
+            ID_AI_KEY,
+            false,
+        )
+    };
+    m.ai_clear_key = unsafe {
+        add_ctl(
+            m,
+            0,
+            "BUTTON",
+            "Clear saved",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            410,
+            330,
+            98,
+            20,
+            ID_AI_CLEAR_KEY,
+            false,
+        )
+    };
+
+    unsafe { add_ctl(m, 0, "STATIC", "Env fallback:", 0, 32, 364, 86, 18, 0, false) };
+    m.ai_env = unsafe {
+        add_ctl(
+            m,
+            0,
+            "EDIT",
+            "",
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+            122,
+            360,
+            386,
+            24,
+            ID_AI_ENV,
+            false,
+        )
+    };
+
+    unsafe {
+        add_ctl(
+            m,
+            0,
+            "BUTTON",
+            "Test Connection",
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            32,
+            394,
+            126,
+            28,
+            ID_AI_TEST,
+            true,
+        );
+    }
+    m.ai_status = unsafe {
+        add_ctl(
+            m,
+            0,
+            "STATIC",
+            if has_key {
+                "API key is saved in Windows Credential Manager (leave blank to keep)."
+            } else {
+                "Enter any OpenAI-compatible Base URL, model, and API key, then Test."
+            },
+            0,
+            168,
+            392,
+            340,
+            32,
+            0,
+            false,
+        )
+    };
+
+    // Footer (y=446..480)
+    m.hint = unsafe {
+        add_ctl(
+            m,
+            0,
+            "STATIC",
+            "API keys are saved in Windows Credential Manager (never config.json).",
+            0,
+            18,
+            446,
+            314,
+            32,
+            0,
+            false,
+        )
+    };
+    m.cancel = unsafe {
+        add_ctl(m, 0, "BUTTON", "Cancel", BS_OWNERDRAW as u32 | WS_TABSTOP, 342, 448, 86, 32, ID_CANCEL, true)
+    };
+    m.ok = unsafe {
+        add_ctl(m, 0, "BUTTON", "Save", BS_OWNERDRAW as u32 | WS_TABSTOP, 438, 448, 86, 32, ID_OK, true)
+    };
+
+    // Populate AI fields
     let p_remote = wide(AiProvider::OpenAiCompat.label());
     let p_local = wide(AiProvider::Ollama.label());
     unsafe {
         SendMessageW(m.ai_provider, CB_ADDSTRING, 0, p_remote.as_ptr() as isize);
         SendMessageW(m.ai_provider, CB_ADDSTRING, 0, p_local.as_ptr() as isize);
-    }
-
-    let ai = values.ai_polish.clone().unwrap_or_default();
-    let mark = |on: bool| if on { BST_CHECKED } else { 0 };
-    unsafe {
-        SendMessageW(m.hands_free, BM_SETCHECK, mark(values.hands_free_double_tap), 0);
-        SendMessageW(m.latinize, BM_SETCHECK, mark(values.latinize_english_terms), 0);
-        SendMessageW(m.sound, BM_SETCHECK, mark(values.sound_cues), 0);
-        SendMessageW(
-            m.clipboard,
-            BM_SETCHECK,
-            mark(values.delivery_mode == DeliveryMode::ClipboardPaste),
-            0,
-        );
-        SendMessageW(m.live, BM_SETCHECK, mark(values.live), 0);
-        SendMessageW(m.start, BM_SETCHECK, mark(values.autostart), 0);
-        SetWindowTextW(m.capture, wide(&label_for(&m.chord)).as_ptr());
-
         SendMessageW(m.ai_enable, BM_SETCHECK, mark(ai.enabled), 0);
         SendMessageW(m.ai_clean, BM_SETCHECK, mark(ai.enhance_clean), 0);
         SendMessageW(
@@ -939,8 +1152,8 @@ unsafe fn add_ex(
             w,
             h,
             parent,
-            id as isize as *mut core::ffi::c_void,
-            GetModuleHandleW(std::ptr::null()),
+            id as *mut core::ffi::c_void,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
     }
@@ -949,6 +1162,191 @@ unsafe fn add_ex(
 fn label_for(chord: &str) -> String {
     let shown = Chord::parse(chord).map(|c| c.describe()).unwrap_or_else(|_| chord.to_owned());
     format!("{shown}   (click to change)")
+}
+
+fn chord_display(chord: &str) -> String {
+    Chord::parse(chord).map(|c| c.describe()).unwrap_or_else(|_| chord.to_owned())
+}
+
+unsafe fn paint_dialog(hwnd: HWND, m: &Model) {
+    let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    if hdc.is_null() {
+        return;
+    }
+    let dpi = m.dpi;
+    let p = m.palette;
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    unsafe { FillRect(hdc, &rc, m.canvas_brush) };
+
+    let draw_text = |text: &str, x: i32, y: i32, w: i32, h: i32, font: isize, color: u32| unsafe {
+        let mut r = RECT {
+            left: px(x, dpi),
+            top: px(y, dpi),
+            right: px(x + w, dpi),
+            bottom: px(y + h, dpi),
+        };
+        let old = SelectObject(hdc, font as *mut core::ffi::c_void);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, color);
+        let mut wtxt = wide(text);
+        DrawTextW(hdc, wtxt.as_mut_ptr(), -1, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, old);
+    };
+
+    let draw_card = |x: i32, y: i32, w: i32, h: i32| unsafe {
+        gdip_round_rect(
+            hdc,
+            px(x, dpi) as f32 + 0.5,
+            px(y, dpi) as f32 + 0.5,
+            px(w, dpi) as f32 - 1.0,
+            px(h, dpi) as f32 - 1.0,
+            px(12, dpi) as f32,
+            Some(p.surface),
+            Some((p.hairline, 1.0)),
+        );
+    };
+
+    match m.mode {
+        SettingsMode::ShortcutMic => {
+            draw_text("Shortcut & Microphone", 18, 14, 380, 26, m.title_font, p.text_primary);
+            draw_card(16, 50, 448, 74);
+            draw_text("MICROPHONE", 32, 60, 200, 16, m.overline_font, p.accent_text);
+
+            draw_card(16, 136, 448, 142);
+            draw_text("PUSH-TO-TALK SHORTCUT", 32, 146, 260, 16, m.overline_font, p.accent_text);
+            draw_text(
+                "Hold to talk · Double-tap for Hands-Free · Esc cancels.",
+                32,
+                252,
+                416,
+                18,
+                m.font,
+                p.text_tertiary,
+            );
+        }
+        SettingsMode::AiPolish => {
+            draw_text("Custom AI Polish", 18, 14, 380, 26, m.title_font, p.text_primary);
+            draw_card(16, 50, 508, 136);
+            draw_text("AI POLISH & QUICK PRESETS", 32, 60, 280, 16, m.overline_font, p.accent_text);
+
+            draw_card(16, 198, 508, 234);
+            draw_text("ENDPOINT & CREDENTIALS", 32, 208, 280, 16, m.overline_font, p.accent_text);
+        }
+    }
+
+    unsafe { EndPaint(hwnd, &ps) };
+}
+
+unsafe fn draw_owner_button(m: &Model, dis: &DrawItemStruct) {
+    let id = dis.ctl_id as usize;
+    let p = m.palette;
+    let dpi = m.dpi;
+    let rc = dis.rc_item;
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    let pressed = (dis.item_state & ODS_SELECTED) != 0;
+    let focused = (dis.item_state & ODS_FOCUS) != 0;
+
+    // Fill outer corners seamlessly with the underlying surface or canvas color.
+    let on_canvas = id == ID_OK || id == ID_CANCEL;
+    unsafe { FillRect(dis.hdc, &rc, if on_canvas { m.canvas_brush } else { m.surface_brush }) };
+
+    if id == ID_CAPTURE {
+        let (fill, border, border_w) = if m.capturing {
+            (p.accent_tint, p.accent_fill, 1.8)
+        } else if pressed {
+            (p.surface_press, p.accent_fill, 1.4)
+        } else {
+            (p.surface_inset, if focused { p.accent_fill } else { p.hairline }, 1.2)
+        };
+        unsafe {
+            gdip_round_rect(
+                dis.hdc,
+                rc.left as f32 + 0.5,
+                rc.top as f32 + 0.5,
+                w - 1.0,
+                h - 1.0,
+                px(9, dpi) as f32,
+                Some(fill),
+                Some((border, border_w)),
+            );
+            SetBkMode(dis.hdc, TRANSPARENT as i32);
+        }
+        if m.capturing {
+            let mut txt = wide("Press any key or mouse button…  (Esc cancels)");
+            let mut tr = rc;
+            let old = unsafe { SelectObject(dis.hdc, m.bold_font as *mut core::ffi::c_void) };
+            unsafe {
+                SetTextColor(dis.hdc, p.accent_text);
+                DrawTextW(dis.hdc, txt.as_mut_ptr(), -1, &mut tr, 0x01 | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dis.hdc, old);
+            }
+        } else {
+            // Left: crisp current shortcut keycap label; Right: teal "Click to record key" prompt.
+            let key_label = chord_display(&m.chord);
+            let mut left_rc = RECT {
+                left: rc.left + px(14, dpi),
+                top: rc.top,
+                right: rc.left + (rc.right - rc.left) / 2 + px(30, dpi),
+                bottom: rc.bottom,
+            };
+            let mut right_rc = RECT {
+                left: rc.left + (rc.right - rc.left) / 2,
+                top: rc.top,
+                right: rc.right - px(14, dpi),
+                bottom: rc.bottom,
+            };
+            let old = unsafe { SelectObject(dis.hdc, m.bold_font as *mut core::ffi::c_void) };
+            unsafe {
+                SetTextColor(dis.hdc, p.text_primary);
+                let mut wk = wide(&key_label);
+                DrawTextW(dis.hdc, wk.as_mut_ptr(), -1, &mut left_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                SetTextColor(dis.hdc, p.accent_text);
+                let mut wp = wide("Click to record key");
+                // 0x02 = DT_RIGHT
+                DrawTextW(dis.hdc, wp.as_mut_ptr(), -1, &mut right_rc, 0x02 | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dis.hdc, old);
+            }
+        }
+        return;
+    }
+
+    let is_primary = id == ID_OK;
+    let (fill, border, text_col) = if is_primary {
+        (if pressed { p.accent_press } else { p.accent_fill }, None, p.on_accent)
+    } else {
+        (
+            if pressed { p.surface_press } else { p.surface_inset },
+            Some((if focused { p.accent_fill } else { p.hairline }, 1.0)),
+            p.text_primary,
+        )
+    };
+    unsafe {
+        gdip_round_rect(
+            dis.hdc,
+            rc.left as f32 + 0.5,
+            rc.top as f32 + 0.5,
+            w - 1.0,
+            h - 1.0,
+            px(8, dpi) as f32,
+            Some(fill),
+            border,
+        );
+    }
+
+    let label = unsafe { read_edit_text(dis.hwnd_item) };
+    let mut tr = rc;
+    let old = unsafe { SelectObject(dis.hdc, m.bold_font as *mut core::ffi::c_void) };
+    unsafe {
+        SetBkMode(dis.hdc, TRANSPARENT as i32);
+        SetTextColor(dis.hdc, text_col);
+        let mut wl = wide(&label);
+        // 0x01 = DT_CENTER
+        DrawTextW(dis.hdc, wl.as_mut_ptr(), -1, &mut tr, 0x01 | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dis.hdc, old);
+    }
 }
 
 unsafe fn read_ai_from_dialog(m: &Model) -> (AiPolishConfig, String, bool) {
@@ -971,6 +1369,55 @@ unsafe fn read_ai_from_dialog(m: &Model) -> (AiPolishConfig, String, bool) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Model;
     match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            if !raw.is_null() {
+                unsafe { paint_dialog(hwnd, &*raw) };
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_DRAWITEM => {
+            if !raw.is_null() && lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DrawItemStruct) };
+                unsafe { draw_owner_button(&*raw, dis) };
+                return 1;
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            if !raw.is_null() {
+                let m = unsafe { &*raw };
+                let hdc = wparam as HDC;
+                let ctl = lparam as HWND;
+                let on_canvas = ctl == m.hint;
+                let is_checkbox = ctl == m.ai_enable || ctl == m.ai_clean || ctl == m.ai_clear_key;
+                let text_col = if is_checkbox { m.palette.text_primary } else { m.palette.text_secondary };
+                let (bg_col, brush) = if on_canvas {
+                    (m.palette.canvas, m.canvas_brush)
+                } else {
+                    (m.palette.surface, m.surface_brush)
+                };
+                unsafe {
+                    SetTextColor(hdc, text_col);
+                    SetBkColor(hdc, bg_col);
+                }
+                return brush as isize;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            if !raw.is_null() {
+                let m = unsafe { &*raw };
+                let hdc = wparam as HDC;
+                unsafe {
+                    SetTextColor(hdc, m.palette.text_primary);
+                    SetBkColor(hdc, m.palette.surface_inset);
+                }
+                return m.inset_brush as isize;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_COMMAND => {
             if raw.is_null() {
                 return 0;
@@ -990,9 +1437,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     m.chord = cfg.to_owned();
                     unsafe {
                         SetWindowTextW(m.capture, wide(&label_for(&m.chord)).as_ptr());
+                        InvalidateRect(m.capture, std::ptr::null(), 1);
                         SetWindowTextW(
                             m.hint,
-                            wide(&format!("Selected preset: {label} — click Save to apply.")).as_ptr(),
+                            wide(&format!("Selected: {label} — click Save.")).as_ptr(),
                         );
                     }
                 }
@@ -1072,11 +1520,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if !raw.is_null() {
                 let m = unsafe { Box::from_raw(raw) };
-                if m.font != 0 {
-                    unsafe { DeleteObject(m.font as *mut core::ffi::c_void) };
+                for f in [m.font, m.bold_font, m.title_font, m.overline_font] {
+                    if f != 0 {
+                        unsafe { DeleteObject(f as *mut core::ffi::c_void) };
+                    }
                 }
-                if m.bold_font != 0 {
-                    unsafe { DeleteObject(m.bold_font as *mut core::ffi::c_void) };
+                for b in [m.canvas_brush, m.surface_brush, m.inset_brush] {
+                    if !b.is_null() {
+                        unsafe { DeleteObject(b as *mut core::ffi::c_void) };
+                    }
                 }
             }
             unsafe { PostQuitMessage(0) };
@@ -1111,60 +1563,23 @@ unsafe fn run_ai_test(hwnd: HWND, raw: *mut Model) {
 }
 
 unsafe fn submit(hwnd: HWND, raw: *mut Model) {
-    let (
-        combo,
-        live_ctl,
-        start_ctl,
-        hf_ctl,
-        lat_ctl,
-        snd_ctl,
-        clip_ctl,
-        devices,
-        chord,
-        tx,
-        ai_cfg,
-        ai_key,
-        clear_key,
-    ) = {
+    let (next, tx) = {
         let m = unsafe { &*raw };
-        let (ai_cfg, ai_key, clear_key) = unsafe { read_ai_from_dialog(m) };
-        (
-            m.combo,
-            m.live,
-            m.start,
-            m.hands_free,
-            m.latinize,
-            m.sound,
-            m.clipboard,
-            m.devices.clone(),
-            m.chord.clone(),
-            m.tx.clone(),
-            ai_cfg,
-            ai_key,
-            clear_key,
-        )
-    };
-    let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
-    let device = if sel <= 0 { None } else { devices.get(sel as usize - 1).cloned() };
-    let checked =
-        |ctl: HWND| unsafe { SendMessageW(ctl, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
-    let api_key_update = if ai_key.trim().is_empty() { None } else { Some(ai_key) };
-    let next = Settings {
-        device,
-        chord,
-        live: checked(live_ctl),
-        autostart: checked(start_ctl),
-        hands_free_double_tap: checked(hf_ctl),
-        delivery_mode: if checked(clip_ctl) {
-            DeliveryMode::ClipboardPaste
-        } else {
-            DeliveryMode::DirectType
-        },
-        sound_cues: checked(snd_ctl),
-        latinize_english_terms: checked(lat_ctl),
-        ai_polish: Some(ai_cfg),
-        ai_api_key_update: api_key_update,
-        clear_ai_api_key: clear_key,
+        let mut next = m.base.clone();
+        match m.mode {
+            SettingsMode::ShortcutMic => {
+                let sel = unsafe { SendMessageW(m.combo, CB_GETCURSEL, 0, 0) };
+                next.device = if sel <= 0 { None } else { m.devices.get(sel as usize - 1).cloned() };
+                next.chord = m.chord.clone();
+            }
+            SettingsMode::AiPolish => {
+                let (ai_cfg, ai_key, clear_key) = unsafe { read_ai_from_dialog(m) };
+                next.ai_polish = Some(ai_cfg);
+                next.ai_api_key_update = if ai_key.trim().is_empty() { None } else { Some(ai_key) };
+                next.clear_ai_api_key = clear_key;
+            }
+        }
+        (next, m.tx.clone())
     };
     let _ = tx.send(Event::Cmd(Cmd::ApplySettings(Box::new(next))));
     unsafe { DestroyWindow(hwnd) };
@@ -1214,8 +1629,9 @@ unsafe fn begin_capture(raw: *mut Model) {
     }
     unsafe { (*raw).capturing = true };
     unsafe {
-        SetWindowTextW(capture_ctl, wide("Press the chord or a mouse button — Esc cancels").as_ptr())
-    };
+        SetWindowTextW(capture_ctl, wide("Press any key or mouse button — Esc cancels").as_ptr());
+        InvalidateRect(capture_ctl, std::ptr::null(), 1);
+    }
 }
 
 unsafe fn finish_capture(raw: *mut Model) {
@@ -1250,7 +1666,7 @@ unsafe fn finish_capture(raw: *mut Model) {
                     m.chord = text;
                     Some("New shortcut ready. Click Save to keep it.")
                 } else {
-                    Some("That key is not supported. Use a letter, a number or an F-key.")
+                    Some("That key is not supported.")
                 }
             }
             Some(Captured::Cancelled) => Some("Shortcut unchanged."),
@@ -1267,12 +1683,15 @@ unsafe fn finish_capture(raw: *mut Model) {
     }
     unsafe {
         SetWindowTextW(capture_ctl, wide(&button_label).as_ptr());
+        InvalidateRect(capture_ctl, std::ptr::null(), 1);
         SendMessageW(preset_ctl, CB_SETCURSEL, preset_sel, 0);
     }
 }
 
 fn set_hint_hwnd(hint: HWND, text: &str) {
-    unsafe { SetWindowTextW(hint, wide(text).as_ptr()) };
+    if !hint.is_null() {
+        unsafe { SetWindowTextW(hint, wide(text).as_ptr()) };
+    }
 }
 
 unsafe fn stop_capture() {
@@ -1359,6 +1778,7 @@ unsafe extern "system" fn capture_mouse_hook(code: i32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DeliveryMode;
 
     #[test]
     #[ignore = "opens a real window; run with --ignored"]
@@ -1378,7 +1798,8 @@ mod tests {
             clear_ai_api_key: false,
         };
         let devices = vec![String::from("Microphone (Test)"), String::from("Line in")];
-        let window = open(tx, values, devices).expect("the window is created");
+        let window = open(tx, values, devices, ThemeMode::System, SettingsMode::ShortcutMic)
+            .expect("the window is created");
         assert!(window.is_open());
         window.close();
     }

@@ -55,6 +55,7 @@ pub enum Cmd {
     ToggleAutostart,
     ToggleLive,
     OpenSettings,
+    OpenAiSettings,
     OpenHome,
     OpenLanguages,
     OpenHistory,

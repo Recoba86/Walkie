@@ -923,6 +923,7 @@ fn run_core_loop(
                 Cmd::OpenHistory => home::open_tab(app.tx.clone(), 1),
                 Cmd::OpenLanguages => home::open_tab(app.tx.clone(), 4),
                 Cmd::OpenSettings => open_settings_window(&app, false),
+                Cmd::OpenAiSettings => home::open_tab(app.tx.clone(), 3),
                 Cmd::RecheckPermissions => {
                     if hook.is_none() {
                         hook = try_start_hook(app.chord, app.cfg.hands_free_double_tap, &hook_tx);

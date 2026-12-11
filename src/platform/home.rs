@@ -1227,7 +1227,8 @@ fn act(m: &mut Model, zone: Zone) -> bool {
         Zone::Tab(page) => m.page = page,
         Zone::OpenHistoryTab => m.page = Page::History,
         Zone::OpenAiTab => m.page = Page::Ai,
-        Zone::OpenSettingsDlg | Zone::AiConfigure => send(Cmd::OpenSettings),
+        Zone::OpenSettingsDlg => send(Cmd::OpenSettings),
+        Zone::AiConfigure => send(Cmd::OpenAiSettings),
         Zone::CopyLast => send(Cmd::CopyLast),
         Zone::Live => send(Cmd::ToggleLive),
         Zone::HandsFree => {

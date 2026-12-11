@@ -709,7 +709,12 @@ fn run() -> Result<(), String> {
                 Cmd::OpenHome => home.show(),
                 Cmd::OpenHistory => home::open_history(),
                 Cmd::OpenLanguages => home::open_languages(),
-                Cmd::OpenSettings => {
+                Cmd::OpenSettings | Cmd::OpenAiSettings => {
+                    let mode = if matches!(cmd, Cmd::OpenAiSettings) {
+                        settings::SettingsMode::AiPolish
+                    } else {
+                        settings::SettingsMode::ShortcutMic
+                    };
                     if app.window.as_ref().is_some_and(SettingsWindow::is_open) {
                         if let Some(window) = app.window.take() {
                             window.close();
@@ -729,7 +734,7 @@ fn run() -> Result<(), String> {
                         clear_ai_api_key: false,
                     };
                     let devices = capture::devices().unwrap_or_default();
-                    match settings::open(app.tx.clone(), values, devices) {
+                    match settings::open(app.tx.clone(), values, devices, app.cfg.theme, mode) {
                         Ok(window) => app.window = Some(window),
                         Err(e) => tell(&format!("The settings window could not open: {e}"), true),
                     }
