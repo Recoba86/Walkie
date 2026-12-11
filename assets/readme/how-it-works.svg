@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="136" viewBox="0 0 960 136" fill="none">
+  <defs>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="136" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#151C27"/>
+      <stop offset="100%" stop-color="#111722"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Step 1 -->
+  <g transform="translate(0, 4)">
+    <rect x="0.5" y="0.5" width="292" height="127" rx="16" fill="url(#cardBg)" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <!-- Tactile Keycap -->
+    <rect x="22" y="24" width="54" height="34" rx="8" fill="#0C1118"/>
+    <rect x="22" y="21" width="54" height="34" rx="8" fill="#1E293B" stroke="#2DD4BF" stroke-opacity="0.55"/>
+    <text x="49" y="42" text-anchor="middle" fill="#2DD4BF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">Fn</text>
+    <text x="90" y="36" fill="#2DD4BF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">STEP 01</text>
+    <text x="90" y="55" fill="#F4F7FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700">Hold or Double-Tap</text>
+    <text x="22" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5">Press any key or mouse button.</text>
+    <text x="22" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Double-tap locks Hands-Free · Esc cancels.</text>
+  </g>
+
+  <!-- Arrow 1 -->
+  <path d="M304 68 H322 M316 62 L322 68 L316 74" stroke="#2DD4BF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+
+  <!-- Step 2 -->
+  <g transform="translate(334, 4)">
+    <rect x="0.5" y="0.5" width="292" height="127" rx="16" fill="url(#cardBg)" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <!-- Signal Icon -->
+    <rect x="22" y="21" width="42" height="36" rx="10" fill="#14B8A6" fill-opacity="0.14"/>
+    <rect x="31" y="34" width="3" height="10" rx="1.5" fill="#94A3B8"/>
+    <rect x="37" y="29" width="3" height="20" rx="1.5" fill="#2DD4BF"/>
+    <rect x="43" y="26" width="3" height="26" rx="1.5" fill="#2DD4BF"/>
+    <rect x="49" y="31" width="3" height="16" rx="1.5" fill="#2DD4BF"/>
+    <rect x="55" y="35" width="3" height="8" rx="1.5" fill="#94A3B8"/>
+    <text x="78" y="36" fill="#2DD4BF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">STEP 02</text>
+    <text x="78" y="55" fill="#F4F7FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700">Local CPU + Smart Text</text>
+    <text x="22" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5">Auto language detection &amp; offline ASR.</text>
+    <text x="22" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Fixes ZWNJ, tech terms (GitHub, Opus) &amp; style.</text>
+  </g>
+
+  <!-- Arrow 2 -->
+  <path d="M638 68 H656 M650 62 L656 68 L650 74" stroke="#2DD4BF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+
+  <!-- Step 3 -->
+  <g transform="translate(668, 4)">
+    <rect x="0.5" y="0.5" width="292" height="127" rx="16" fill="url(#cardBg)" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <!-- Cursor Icon -->
+    <rect x="22" y="21" width="42" height="36" rx="10" fill="#22C55E" fill-opacity="0.14"/>
+    <path d="M38 29 H48 M43 29 V49 M38 49 H48" stroke="#22C55E" stroke-width="2.2" stroke-linecap="round"/>
+    <text x="78" y="36" fill="#22C55E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">STEP 03</text>
+    <text x="78" y="55" fill="#F4F7FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700">Instant Typing at Caret</text>
+    <text x="22" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5">Types directly into any app or editor.</text>
+    <text x="22" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Telegram, VS Code, T3 Code, Mail, Browser…</text>
+  </g>
+</svg>

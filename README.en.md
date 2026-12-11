@@ -1,145 +1,113 @@
-> **Language:** [فارسی](README.md) | **English**
+<div align="center">
 
-# Walkie
+[فارسی](README.md) · **English**
 
-**Hold-to-talk offline speech dictation for Windows and macOS (Apple Silicon).**
+<br />
 
-Hold a shortcut in any application, speak naturally in Persian, English, or any installed language pack, and release — Walkie types the text right at your cursor. Everything runs **100% locally on your CPU** with zero mandatory cloud APIs or telemetry.
+<img src="assets/readme/hero.svg" alt="Walkie — Hold-to-talk offline speech dictation for macOS & Windows" width="100%" />
 
----
+<br />
+
+**[Download Latest Release](https://github.com/Recoba86/Walkie/releases/latest)** · **[How It Works](#how-it-works)** · **[Features](#features)** · **[Install](#install)** · **[Build](#building-from-source)**
+
+</div>
+
+<br />
+
+**Walkie** is a lightweight, native **100% offline push-to-talk dictation app** for **macOS (Apple Silicon)** and **Windows (x64)**. Hold a key in any application, speak naturally in Persian, English, or any installed pack, and release — Walkie types directly at your cursor on local CPU with zero cloud requirements.
+
+<p align="center">
+  <img src="assets/readme/studio-preview.png" alt="Walkie Signal Studio UI Preview" width="100%" />
+</p>
+
+## How It Works
+
+<p align="center">
+  <img src="assets/readme/how-it-works.svg" alt="How Walkie works in 3 steps" width="100%" />
+</p>
 
 ## Features
 
-- **100% Offline & Private Core** — Powered by [`tinyasr`](https://github.com/dkaraush/tinyasr), [`tinylid`](https://github.com/dkaraush/tinylid), and Silero VAD running directly in Rust. Audio never leaves your device.
-- **Persian & English Out of the Box** — Ships with the `en-fa` model, Silero VAD, and spoken language detector bundled.
-- **11 One-Click Downloadable Language Packs** — Add Russian/Ukrainian, Chinese, Spanish/Portuguese, French/German, Arabic, Indonesian/Malay, Hindi/Marathi/Urdu, Turkish/Azerbaijani, Khmer, Hebrew, or Dutch/Italian directly inside the app (every download is pinned to a commit and verified via SHA-256).
-- **Automatic Spoken Language Detection or Language Lock** — Detects spoken language automatically via `tinylid`, or lock directly to Persian (`fa`), English (`en`), or any installed pack to skip re-decoding.
-- **Hold-to-Talk + Double-Tap Hands-Free** — Hold your shortcut (including **`Fn` / Globe** on macOS, `RightOpt`, `RightCmd`, chords, or `Mouse4`/`Mouse5`) for quick replies, or **tap twice quickly** to latch Hands-Free recording for long dictations. Press **`Esc`** anytime to cancel and discard.
-- **Smart Persian/English Tech Text (`Vocabulary Packs` & `Snippets`)** — One-click toggleable vocabulary packs (**AI & LLMs**, **Software, Git & DevOps**, **Brands, Apps & Formats**, **Everyday Tech Loanwords**) automatically convert English proper nouns & technical terms to Latin script (`GitHub`, `GPT`, `Opus`, `Skill`, `repo`, …) while preserving Persian plurals (`Skill‌ها`, `bug‌ها`) and fixing Persian half-spaces (`می‌تونیم`, `نمی‌دونم`) — 100% offline with zero latency. Add personal custom vocabulary rules and voice snippets too.
-- **Per-App Writing Styles (`As spoken` / `Clean` / `Formal`)** — Automatically detects the active app category (**Email**, **Messaging**, **Documents & Notes**, **Code & IDEs**, **Terminals**, **Everything else**) and applies your chosen style.
-- **Optional Custom AI Polish (Any OpenAI-Compatible API or Local Server)** — Strictly **off by default**. Connect **any custom OpenAI-compatible Base URL + API Key + Model** (your own gateway/proxy, OpenAI, OpenRouter, DeepSeek, Groq, or local Ollama / LM Studio) with one-click quick presets and a built-in **Test Connection** button. API keys are stored securely outside `config.json` (Windows Credential Manager on Windows, owner-only `0600` local secret file on macOS) and never logged.
-- **Searchable Local History & Weekly Stats** — View recent dictations, search & filter by app category, copy any dictation with one click, and track weekly word count, words/min, and a 7-day bar chart locally. Persistent disk storage (`history.json`) is strictly opt-in.
-- **Modern Native Desktop UI on Both Platforms** — Native AppKit sidebar window on macOS (System/Light/Dark appearance, CoreText RTL/LTR Persian/English preview, floating HUD pill, subtle sound cues) and custom per-pixel antialiased dark UI on Windows x64.
+<p align="center">
+  <img src="assets/readme/features.svg" alt="Walkie key features" width="100%" />
+</p>
 
----
+## Install
 
-## Download & Install
-
-Grab the latest pre-built binaries from the [**GitHub Releases**](https://github.com/Recoba86/Walkie/releases/latest) page.
+Grab the latest binaries from [**GitHub Releases**](https://github.com/Recoba86/Walkie/releases/latest).
 
 ### Windows (x64)
 
-1. Download `Walkie-vX.Y.Z-windows-x64.zip` and extract it anywhere (keep the `models/` folder next to `Walkie.exe`).
-2. Double-click `Walkie.exe`.
-3. On first launch, confirm or capture your shortcut (default: **`Ctrl+Alt+D`**).
-4. Hold your shortcut in any app, speak, and release to type at the cursor — or tap twice quickly for **Hands-Free** mode (`Esc` cancels).
+1. Extract `Walkie-vX.Y.Z-windows-x64.zip` anywhere (keep `models/` next to `Walkie.exe`).
+2. Run `Walkie.exe` and pick or capture your shortcut (default: `Ctrl+Alt+D`, or any single key like `RightCtrl` / `PgDn`).
+3. Hold your key to speak and release to type — or double-tap for **Hands-Free** (`Esc` cancels).
 
----
+### macOS (13+ · Apple Silicon)
 
-### macOS (Apple Silicon / ARM64, macOS 13+)
+1. Open `Walkie-vX.Y.Z-macos-arm64.dmg` and drag `Walkie.app` into **Applications**.
+2. Grant **Microphone** and **Accessibility** access on first launch (no restart required).
+3. Hold your shortcut to dictate (recommended single-key trigger: **`Fn` / Globe**).
 
-1. Download `Walkie-vX.Y.Z-macos-arm64.dmg` (or `.zip`), open it, and drag **Walkie.app** into **Applications**.
-2. **Important — First Launch (Ad-Hoc Signed Open-Source Build):**
-   Walkie is free and open-source, so its GitHub Release builds are ad-hoc signed rather than notarized with a paid Apple Developer ID. On first launch, macOS Gatekeeper may show *"Walkie cannot be opened because the developer cannot be verified"* or *"Walkie is damaged and can't be opened"*.
+<details>
+<summary><strong>macOS First-Launch Notes (Gatekeeper &amp; Fn Key Setup)</strong></summary>
 
-   To allow it once:
-   - **Option A (Terminal — fastest & works on macOS Sequoia/Sonoma):**
-     Open **Terminal** and run:
-     ```bash
-     xattr -cr /Applications/Walkie.app
-     ```
-     Then open **Walkie** normally from Applications or Spotlight.
-   - **Option B (GUI):**
-     Right-click (or `Control`-click) `Walkie.app` in **Applications** → click **Open** → click **Open** in the dialog. (If blocked on macOS Sequoia, go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Walkie.)
+- **Ad-hoc signed open-source build:** If Gatekeeper shows *"cannot be opened"* or *"damaged"*, run once in Terminal:
+  ```bash
+  xattr -cr /Applications/Walkie.app
+  ```
+- **Clean `Fn` (🌐) key trigger:** In **System Settings → Keyboard**, set **"Press 🌐 key to"** → **`Do Nothing`**.
+- **After upgrading `Walkie.app`:** If the global shortcut stops responding, remove Walkie (`-`) from **Accessibility** and add `/Applications/Walkie.app` again.
 
-3. **Grant Required macOS Permissions:**
-   On first launch, Walkie opens its **Shortcut & Permissions** setup window:
-   - **Microphone:** Click **Grant / Settings** to allow Walkie to record your voice locally.
-   - **Accessibility:** Open **System Settings → Privacy & Security → Accessibility** and toggle **Walkie** ON (required to listen for your global push-to-talk shortcut and type into other apps). Walkie detects Accessibility automatically — **no restart required**.
-   - *(Tip: If you upgrade `Walkie.app` to a new version and the shortcut stops responding, remove Walkie from the Accessibility list with `-` and add `/Applications/Walkie.app` again.)*
+</details>
 
-4. **Using the `Fn` (Globe 🌐) Key on macOS (Recommended Single-Key Shortcut):**
-   If you pick **`Fn` (Globe)** as your push-to-talk key, configure macOS once so pressing `Fn` does not open the Emoji picker or switch keyboards:
-   - Open **System Settings → Keyboard**
-   - Set **"Press 🌐 key to"** → **`Do Nothing`**
+<details>
+<summary><strong>Optional AI Polish (Custom API / Local Ollama)</strong></summary>
 
-5. Hold your shortcut in any app, speak, and release to type at the cursor — or **tap twice quickly** for **Hands-Free** mode (`Esc` cancels).
+Strictly **off by default**. Walkie's offline `Clean` engine already fixes Persian half-spaces (ZWNJ) and technical terms (`GitHub`, `Opus`, `PR`, …) locally with zero latency.
 
-> **Privacy & Security note:** Walkie automatically pauses typing (and never sends text to AI Polish) when macOS **Secure Event Input** is active (such as password fields) or when focus changes away from the active text field.
+If you want LLM rewriting for `Formal` style, open **AI Polish** and connect any OpenAI-compatible **Base URL** (OpenAI, OpenRouter, DeepSeek, Groq, or local **Ollama / LM Studio**) with live **Test Connection**. API keys are never stored in `config.json`, and every request has a 3.5s timeout with silent fallback to offline `Clean`.
 
----
+</details>
 
-## Optional Custom AI Polish (BYOK / Custom Base URL / Local Ollama)
+<details>
+<summary><strong>Shortcuts, CLI &amp; Storage Paths</strong></summary>
 
-Walkie's offline `Clean` engine already fixes Persian half-spaces (`می‌تونیم`), punctuation, and technical terms (`GitHub`, `GPT`, `Opus`, `Skill`) with zero latency. If you also want an LLM to rewrite colloquial speech into polite formal Persian/English (`Formal` style) or enhance `Clean` style:
+- **Supported triggers (macOS &amp; Windows):** Any single keyboard key (`Fn`, `RightCtrl`, `RightOpt`, `PgUp`/`PgDn`, `F1–F24`, …), modifier chords, and side mouse buttons (`Mouse3`–`Mouse5`). Press `Esc` anytime to cancel.
+- **CLI flags:** Run `Walkie --help` for optional overrides (`--chord`, `--mode`, `--device`, `--dry-run`, `--background`).
+- **Config &amp; downloaded packs:**
+  - Windows: `%APPDATA%\Walkie\`
+  - macOS: `~/Library/Application Support/Walkie/`
 
-1. Open Walkie → **AI Polish** tab (on macOS: sidebar **⚡ AI Polish**; on Windows: **AI Polish** tab → **Configure Custom API…**).
-2. Enable **AI Polish** (and optionally **Also enhance Clean style**).
-3. Pick a **Quick Preset** (`OpenAI`, `OpenRouter`, `DeepSeek`, `Groq`, `Ollama`, `LM Studio`) **or** enter any **custom OpenAI-compatible Base URL** (for example `https://your-gateway.example.com/v1` or `http://127.0.0.1:11434/v1` — `/chat/completions` is added automatically).
-4. Enter your **Model** name and paste your **API Key** (masked input; optional for local Ollama).
-5. Click **Test Connection** to verify latency and response live, then click **Save**.
-
-**Security guarantees:**
-- **Off by default** — nothing is ever sent over the network unless you explicitly enable AI Polish.
-- **No plaintext keys in `config.json`** — API keys are stored in **Windows Credential Manager** on Windows and an owner-only (`0600`) local secret file on macOS (or read from an optional environment variable fallback).
-- **Strict transport & timeout guards** — Remote custom APIs require `https://` (private/loopback IPs and redirects blocked; IP pinned on macOS), local servers are restricted to `127.0.0.1` / `localhost`, and every live dictation call is capped at **3.5 seconds** with silent fallback to offline `Clean` on any failure.
-
----
-
-## Default Shortcuts & Storage
-
-| Platform | Default Shortcut | Supported Triggers |
-|---|---|---|
-| **Windows** | `Ctrl+Alt+D` | Modifier + key, single right modifier (`RightCtrl`, `RightAlt`, `RightWin`), `Mouse3`–`Mouse5` |
-| **macOS** | `Ctrl+Opt+D` | Modifier + key, single key (`Fn` / Globe, `RightOpt`, `RightCmd`, `RightCtrl`), `Mouse3`–`Mouse5` |
-
-Run `Walkie --help` for optional CLI overrides (`--chord`, `--mode realtime|release`, `--device`, `--beam`, `--threads`, `--dry-run`, `--background`).
-
-Configuration and downloaded language packs are stored in:
-- **Windows:** `%APPDATA%\Walkie\`
-- **macOS:** `~/Library/Application Support/Walkie/`
-
----
+</details>
 
 ## Building from Source
 
-Requires **Rust 1.89+** (2024 edition).
+<details>
+<summary><strong>Requires Rust 1.89+ (2024 edition) — Show macOS &amp; Windows commands</strong></summary>
 
-### macOS (Apple Silicon)
-
+**macOS (Apple Silicon):**
 ```bash
-# 1. Fetch starter models (pinned commits + SHA-256 verified)
 bash tools/fetch-models.sh
-
-# 2. Build release binary (targets macOS 13.0+)
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
-
-# 3. Run unit tests
 cargo test --release --lib
-
-# 4. Build Walkie.app, .zip, and .dmg under dist/
-VERSION=v0.2.1 bash tools/bundle-macos.sh
+VERSION=v0.2.3 bash tools/bundle-macos.sh
 ```
 
-### Windows (x64)
-
+**Windows (x64):**
 ```powershell
-# 1. Fetch starter models (pinned commits + SHA-256 verified)
 pwsh -File tools/fetch_models.ps1
-
-# 2. Build release binary
 cargo build --release --bin Walkie
-
-# 3. Run unit tests
 cargo test --release --lib
 ```
+
+</details>
 
 ---
 
-## Credits & License
+## Acknowledgments & License
 
-- Speech recognition engine & models: [`tinyasr`](https://github.com/dkaraush/tinyasr)
-- Spoken language identification: [`tinylid`](https://github.com/dkaraush/tinylid)
-- Voice activity detection: Silero VAD
+- Special thanks to **[@Extellligence](https://github.com/Extellligence)** for the initial idea and early help with the core.
+- Speech &amp; language engines: [`tinyasr`](https://github.com/dkaraush/tinyasr) · [`tinylid`](https://github.com/dkaraush/tinylid) · Silero VAD
+- Persian UI typography: [`Vazirmatn`](https://github.com/rastikerdar/vazirmatn) (`SIL OFL 1.1`)
 
-Walkie is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for details.
+Licensed under **GPL-3.0-or-later** — see [LICENSE](LICENSE).

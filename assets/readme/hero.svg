@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="224" viewBox="0 0 960 224" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="960" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E131B"/>
+      <stop offset="55%" stop-color="#131B26"/>
+      <stop offset="100%" stop-color="#0E171D"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(480 42) rotate(90) scale(170 420)">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tealBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card Shell -->
+  <rect x="1" y="1" width="958" height="222" rx="20" fill="url(#bg)" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1.2"/>
+  <rect x="1" y="1" width="958" height="222" rx="20" fill="url(#glow)"/>
+
+  <!-- Subtle Acoustic Waveform Backdrop (left & right) -->
+  <g opacity="0.10" fill="#2DD4BF">
+    <rect x="52" y="102" width="3" height="20" rx="1.5"/>
+    <rect x="64" y="88" width="3" height="48" rx="1.5"/>
+    <rect x="76" y="72" width="3" height="80" rx="1.5"/>
+    <rect x="88" y="92" width="3" height="40" rx="1.5"/>
+    <rect x="100" y="99" width="3" height="26" rx="1.5"/>
+    <rect x="857" y="99" width="3" height="26" rx="1.5"/>
+    <rect x="869" y="92" width="3" height="40" rx="1.5"/>
+    <rect x="881" y="72" width="3" height="80" rx="1.5"/>
+    <rect x="893" y="88" width="3" height="48" rx="1.5"/>
+    <rect x="905" y="102" width="3" height="20" rx="1.5"/>
+  </g>
+
+  <!-- Brand Lockup -->
+  <g transform="translate(362, 42)">
+    <rect width="54" height="54" rx="14" fill="#182230" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
+    <rect x="13" y="21" width="4" height="12" rx="2" fill="#F4F7FA" fill-opacity="0.90"/>
+    <rect x="19.5" y="15" width="4" height="24" rx="2" fill="#F4F7FA" fill-opacity="0.95"/>
+    <rect x="26" y="10" width="4" height="34" rx="2" fill="url(#tealBar)"/>
+    <rect x="32.5" y="16" width="4" height="22" rx="2" fill="#F4F7FA" fill-opacity="0.95"/>
+    <rect x="39" y="21" width="4" height="12" rx="2" fill="#F4F7FA" fill-opacity="0.90"/>
+
+    <text x="70" y="38" fill="#F4F7FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="38" font-weight="700" letter-spacing="-0.8">Walkie</text>
+  </g>
+
+  <!-- Minimal Subtitle -->
+  <text x="480" y="128" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="400">Hold-to-talk offline speech dictation for macOS &amp; Windows</text>
+
+  <!-- Clean Minimal Feature Pills -->
+  <g transform="translate(154, 154)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">
+    <!-- Pill 1 -->
+    <rect x="0" y="0" width="118" height="30" rx="15" fill="#14B8A6" fill-opacity="0.14" stroke="#2DD4BF" stroke-opacity="0.30"/>
+    <circle cx="18" cy="15" r="3.5" fill="#22C55E"/>
+    <text x="29" y="19" fill="#E2F8F5">100% Offline</text>
+
+    <!-- Pill 2 -->
+    <rect x="130" y="0" width="144" height="30" rx="15" fill="#1E293B" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="202" y="19" text-anchor="middle" fill="#CBD5E1">macOS &amp; Windows</text>
+
+    <!-- Pill 3 -->
+    <rect x="286" y="0" width="138" height="30" rx="15" fill="#1E293B" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="355" y="19" text-anchor="middle" fill="#CBD5E1">Persian + 11 Packs</text>
+
+    <!-- Pill 4 -->
+    <rect x="436" y="0" width="114" height="30" rx="15" fill="#1E293B" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="493" y="19" text-anchor="middle" fill="#CBD5E1">Rust Native</text>
+
+    <!-- Pill 5 -->
+    <rect x="562" y="0" width="90" height="30" rx="15" fill="#1E293B" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="607" y="19" text-anchor="middle" fill="#94A3B8">GPL-3.0</text>
+  </g>
+</svg>
