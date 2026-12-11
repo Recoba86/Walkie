@@ -384,7 +384,10 @@ pub fn record(
                 break;
             }
 
-            if let Some(max_pre) = cutoff_samples {
+            // Use `stop_cutoff` uniformly (whether `HoldGap`/`Stop` arrived at
+            // the top of the loop or after `consumer.read`) so unread pre-release
+            // samples still reach ASR while post-release samples go to `gap_buf`.
+            if let Some(max_pre) = cutoff_samples.or(stop_cutoff) {
                 let take_pre = max_pre.saturating_sub(history.len()).min(got);
                 if take_pre > 0 {
                     pending.extend_from_slice(&scratch[..take_pre]);

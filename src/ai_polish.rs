@@ -455,13 +455,17 @@ fn post_json(
         return Err(String::from("WinHttpOpen failed for AI polish"));
     }
     let deadline = std::time::Instant::now() + remaining;
-    let total_ms = remaining.as_millis().clamp(100, 3500) as i32;
-    // Partition the remaining budget across all 4 WinHTTP stages so their sum
-    // stays within the single wall-clock deadline.
-    let resolve_ms = (total_ms / 4).max(25);
-    let connect_ms = (total_ms / 4).max(25);
-    let send_ms = (total_ms / 4).max(25);
-    let recv_ms = (total_ms - resolve_ms - connect_ms - send_ms).max(25);
+    let total_ms = remaining.as_millis().min(3500) as i32;
+    if total_ms < 40 {
+        return Err(String::from("AI polish budget exhausted before WinHTTP send"));
+    }
+    // Partition the remaining budget across all 4 WinHTTP stages so their SUM
+    // is strictly <= `total_ms` (never exceeding the single wall-clock deadline).
+    let q = total_ms / 4;
+    let resolve_ms = q.max(1);
+    let connect_ms = q.max(1);
+    let send_ms = q.max(1);
+    let recv_ms = (total_ms - resolve_ms - connect_ms - send_ms).max(1);
     unsafe {
         WinHttpSetTimeouts(session.0, resolve_ms, connect_ms, send_ms, recv_ms);
     }
@@ -549,8 +553,15 @@ fn post_json(
     }
     let mut out = Vec::new();
     loop {
-        if std::time::Instant::now() >= deadline {
+        let Some(rem_read) = deadline.checked_duration_since(std::time::Instant::now()) else {
             return Err(String::from("AI response exceeded wall-clock deadline"));
+        };
+        let rem_read_ms = rem_read.as_millis().min(3500) as i32;
+        if rem_read_ms < 1 {
+            return Err(String::from("AI response exceeded wall-clock deadline"));
+        }
+        unsafe {
+            WinHttpSetTimeouts(req.0, rem_read_ms, rem_read_ms, rem_read_ms, rem_read_ms);
         }
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {

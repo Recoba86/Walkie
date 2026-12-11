@@ -574,13 +574,12 @@ impl TapInner {
     }
 }
 
-fn action_to_ptt(action: GestureAction) -> Ptt {
-    let now = Instant::now();
+fn action_to_ptt(action: GestureAction, at: Instant) -> Ptt {
     match action {
         GestureAction::Start => Ptt::Down,
-        GestureAction::PendingGap => Ptt::PendingGap(now),
+        GestureAction::PendingGap => Ptt::PendingGap(at),
         GestureAction::LockHandsFree => Ptt::HandsFree,
-        GestureAction::Finish => Ptt::Up(now),
+        GestureAction::Finish => Ptt::Up(at),
         GestureAction::Cancel => Ptt::Cancel,
     }
 }
@@ -657,7 +656,7 @@ pub fn set_paused(paused: bool) {
             None
         };
         if let Some(act) = cancel {
-            let _ = state.tx.send(action_to_ptt(act));
+            let _ = state.tx.send(action_to_ptt(act, Instant::now()));
         }
     } else {
         if let Ok(mut inner) = state.inner.lock() {
@@ -930,7 +929,7 @@ unsafe extern "C-unwind" fn watchdog_callback(_timer: *mut CFRunLoopTimer, info:
         act
     };
     if let Some(act) = tick_action {
-        let _ = shared.tx.send(action_to_ptt(act));
+        let _ = shared.tx.send(action_to_ptt(act, now));
         return;
     }
 
@@ -950,12 +949,13 @@ unsafe extern "C-unwind" fn watchdog_callback(_timer: *mut CFRunLoopTimer, info:
             None
         };
         if let Some(a) = act {
-            let _ = shared.tx.send(action_to_ptt(a));
+            let _ = shared.tx.send(action_to_ptt(a, now));
         }
     }
 }
 
 fn cancel_active_hold(shared: &SharedState) {
+    let now = Instant::now();
     let act = if let Ok(mut inner) = shared.inner.lock() {
         inner.keys = [false; 256];
         inner.mouse = [false; 8];
@@ -967,7 +967,7 @@ fn cancel_active_hold(shared: &SharedState) {
         None
     };
     if let Some(a) = act {
-        let _ = shared.tx.send(action_to_ptt(a));
+        let _ = shared.tx.send(action_to_ptt(a, now));
     }
 }
 
@@ -1039,7 +1039,7 @@ unsafe extern "C-unwind" fn tap_callback(
             if act.is_some() {
                 inner.active_chord = None;
             }
-            (act.map(action_to_ptt), suppress)
+            (act.map(|a| action_to_ptt(a, now)), suppress)
         } else {
             if is_mouse(code) {
                 inner.mouse[(code - MOUSE_BASE) as usize] = pressed;
@@ -1082,7 +1082,7 @@ unsafe extern "C-unwind" fn tap_callback(
                                     } else if matches!(act, GestureAction::Finish) {
                                         inner.active_chord = None;
                                     }
-                                    ptt = Some(action_to_ptt(act));
+                                    ptt = Some(action_to_ptt(act, now));
                                 }
                                 if !is_modifier(code) && code == configured.code {
                                     if is_mouse(code) {
@@ -1110,7 +1110,7 @@ unsafe extern "C-unwind" fn tap_callback(
                         if matches!(act, GestureAction::Finish) {
                             inner.active_chord = None;
                         }
-                        ptt = Some(action_to_ptt(act));
+                        ptt = Some(action_to_ptt(act, now));
                     }
                     if is_mouse(code) && inner.swallowed_mouse == Some(code) {
                         inner.swallowed_mouse = None;

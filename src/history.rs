@@ -297,66 +297,69 @@ impl HistoryStore {
     }
 
     fn save(&mut self) -> Result<(), String> {
-        // Enforce MAX_BYTES on the actual serialized JSON payload before writing.
-        let mut json =
-            serde_json::to_string(&self.entries).map_err(|e| format!("encode history: {e}"))?;
-        while self.entries.len() > 1 && json.len() > MAX_BYTES {
-            self.entries.remove(0);
-            json = serde_json::to_string(&self.entries)
-                .map_err(|e| format!("encode history: {e}"))?;
-        }
-        // Even a single huge entry must never exceed MAX_BYTES on disk.
-        if json.len() > MAX_BYTES && !self.entries.is_empty() {
-            if let Some(entry) = self.entries.last_mut() {
-                entry.raw_text = None;
-            }
-            json = serde_json::to_string(&self.entries)
-                .map_err(|e| format!("encode history: {e}"))?;
-            while json.len() > MAX_BYTES {
-                let over = json.len() - MAX_BYTES;
-                let can_shrink = if let Some(entry) = self.entries.last_mut() {
-                    if entry.final_text.is_empty() {
-                        false
-                    } else {
-                        let target_len = entry.final_text.len().saturating_sub(over.max(64));
-                        let mut cut = target_len;
-                        while cut > 0 && !entry.final_text.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        entry.final_text.truncate(cut);
-                        true
-                    }
-                } else {
-                    false
-                };
-                if !can_shrink {
-                    break;
-                }
-                json = serde_json::to_string(&self.entries)
-                    .map_err(|e| format!("encode history: {e}"))?;
-            }
-            // If metadata alone still exceeds MAX_BYTES, trim metadata fields and
-            // as a last resort drop the entry so disk payload NEVER exceeds MAX_BYTES.
-            if json.len() > MAX_BYTES {
-                if let Some(entry) = self.entries.last_mut() {
-                    entry.note.clear();
-                    entry.app_name.truncate(entry.app_name.floor_char_boundary(64.min(entry.app_name.len())));
-                    entry.lang.truncate(entry.lang.floor_char_boundary(32.min(entry.lang.len())));
-                }
-                json = serde_json::to_string(&self.entries)
-                    .map_err(|e| format!("encode history: {e}"))?;
-                if json.len() > MAX_BYTES {
-                    self.entries.clear();
-                    json = String::from("[]");
-                }
-            }
-        }
+        let json = encode_bounded(&mut self.entries)?;
         save_json(&self.path, &json)?;
         for e in &mut self.entries {
             e.persisted = true;
         }
         Ok(())
     }
+}
+
+fn encode_bounded(entries: &mut Vec<HistoryEntry>) -> Result<String, String> {
+    // Enforce MAX_BYTES on the actual serialized JSON payload before writing.
+    let mut json =
+        serde_json::to_string(entries).map_err(|e| format!("encode history: {e}"))?;
+    while entries.len() > 1 && json.len() > MAX_BYTES {
+        entries.remove(0);
+        json = serde_json::to_string(entries).map_err(|e| format!("encode history: {e}"))?;
+    }
+    // Even a single huge entry must never exceed MAX_BYTES on disk.
+    if json.len() > MAX_BYTES && !entries.is_empty() {
+        if let Some(entry) = entries.last_mut() {
+            entry.raw_text = None;
+        }
+        json = serde_json::to_string(entries).map_err(|e| format!("encode history: {e}"))?;
+        while json.len() > MAX_BYTES {
+            let over = json.len() - MAX_BYTES;
+            let can_shrink = if let Some(entry) = entries.last_mut() {
+                if entry.final_text.is_empty() {
+                    false
+                } else {
+                    let target_len = entry.final_text.len().saturating_sub(over.max(64));
+                    let mut cut = target_len;
+                    while cut > 0 && !entry.final_text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    entry.final_text.truncate(cut);
+                    true
+                }
+            } else {
+                false
+            };
+            if !can_shrink {
+                break;
+            }
+            json = serde_json::to_string(entries).map_err(|e| format!("encode history: {e}"))?;
+        }
+        // If metadata alone still exceeds MAX_BYTES, trim metadata fields and
+        // as a last resort drop the entry so disk payload NEVER exceeds MAX_BYTES.
+        if json.len() > MAX_BYTES {
+            if let Some(entry) = entries.last_mut() {
+                entry.note.clear();
+                entry
+                    .app_name
+                    .truncate(entry.app_name.floor_char_boundary(64.min(entry.app_name.len())));
+                entry.lang.truncate(entry.lang.floor_char_boundary(32.min(entry.lang.len())));
+            }
+            json = serde_json::to_string(entries).map_err(|e| format!("encode history: {e}"))?;
+            if json.len() > MAX_BYTES {
+                entries.clear();
+                json = String::from("[]");
+            }
+        }
+    }
+    Ok(json)
 }
 
 fn approx_bytes(entries: &[HistoryEntry]) -> usize {
@@ -382,7 +385,7 @@ fn remove_id_from_disk(path: &Path, id: u64) -> Result<(), String> {
     let before = disk.len();
     disk.retain(|e| e.id != id);
     if disk.len() != before {
-        let json = serde_json::to_string(&disk).map_err(|e| format!("encode history: {e}"))?;
+        let json = encode_bounded(&mut disk)?;
         save_json(path, &json)?;
     }
     Ok(())

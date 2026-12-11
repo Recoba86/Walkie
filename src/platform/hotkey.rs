@@ -417,13 +417,12 @@ impl Default for HookLocal {
     }
 }
 
-fn action_to_ptt(act: GestureAction) -> Ptt {
-    let now = Instant::now();
+fn action_to_ptt(act: GestureAction, at: Instant) -> Ptt {
     match act {
         GestureAction::Start => Ptt::Down,
-        GestureAction::PendingGap => Ptt::PendingGap(now),
+        GestureAction::PendingGap => Ptt::PendingGap(at),
         GestureAction::LockHandsFree => Ptt::HandsFree,
-        GestureAction::Finish => Ptt::Up(now),
+        GestureAction::Finish => Ptt::Up(at),
         GestureAction::Cancel => Ptt::Cancel,
     }
 }
@@ -562,12 +561,13 @@ fn pump(chord: Chord, hands_free: bool, tx: Sender<Ptt>, ready: Sender<Result<u3
             let ptt = LOCAL.with(|cell| {
                 let mut local = cell.borrow_mut();
                 sync_local(&mut local, state);
-                let act = local.gesture.on_tick(Instant::now());
+                let now = Instant::now();
+                let act = local.gesture.on_tick(now);
                 if matches!(act, Some(GestureAction::Finish)) {
                     local.active_chord = None;
                     state.armed.store(false, Ordering::Release);
                 }
-                act.map(action_to_ptt)
+                act.map(|a| action_to_ptt(a, now))
             });
             if let Some(ev) = ptt {
                 let _ = state.tx.send(ev);
@@ -673,7 +673,7 @@ fn apply_transition(
                     local.active_chord = None;
                     armed.store(false, Ordering::Release);
                 }
-                return Some(action_to_ptt(act));
+                return Some(action_to_ptt(act, now));
             }
         }
     } else {
@@ -686,7 +686,7 @@ fn apply_transition(
                 local.active_chord = None;
                 armed.store(false, Ordering::Release);
             }
-            return Some(action_to_ptt(act));
+            return Some(action_to_ptt(act, now));
         }
     }
     None
@@ -761,7 +761,8 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     local.active_chord = None;
                     state.armed.store(false, Ordering::Release);
                 }
-                (act.map(action_to_ptt), sup)
+                let now = Instant::now();
+                (act.map(|a| action_to_ptt(a, now)), sup)
             } else {
                 let ptt = apply_transition(
                     &mut local,
