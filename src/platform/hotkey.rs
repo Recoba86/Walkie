@@ -418,11 +418,12 @@ impl Default for HookLocal {
 }
 
 fn action_to_ptt(act: GestureAction) -> Ptt {
+    let now = Instant::now();
     match act {
         GestureAction::Start => Ptt::Down,
-        GestureAction::PendingGap => Ptt::PendingGap,
+        GestureAction::PendingGap => Ptt::PendingGap(now),
         GestureAction::LockHandsFree => Ptt::HandsFree,
-        GestureAction::Finish => Ptt::Up,
+        GestureAction::Finish => Ptt::Up(now),
         GestureAction::Cancel => Ptt::Cancel,
     }
 }
@@ -1007,10 +1008,10 @@ mod tests {
             None
         );
         // Releasing Ctrl ends the hold, and releasing Mouse5 is still swallowed because Down was.
-        assert_eq!(
+        assert!(matches!(
             apply_transition(&mut local, chord, &armed, VK_LCONTROL, false, |_| false),
-            Some(Ptt::Up)
-        );
+            Some(Ptt::Up(_))
+        ));
         let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, false, |_| false);
         assert_eq!(ptt, None);
         assert!(mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, false, ptt));

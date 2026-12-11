@@ -4,6 +4,8 @@
 // window and download/update threads all feed it; the core loop is the only
 // reader, so the state machine lives in exactly one place.
 
+use std::time::Instant;
+
 use crate::ai_polish::AiPolishConfig;
 use crate::config::{DeliveryMode, ThemeMode};
 use crate::history::{HistoryEntry, WeeklyStats};
@@ -14,12 +16,14 @@ use crate::polish::{AppCategory, SnippetRule, StyleMap, VocabRule, WritingStyle}
 pub enum Ptt {
     /// Shortcut pressed: start a new recording session.
     Down,
-    /// Short tap released: buffer gap audio for 350 ms pending possible double-tap.
-    PendingGap,
+    /// Short tap released at the exact hook-edge timestamp: buffer gap audio
+    /// for 350 ms pending possible double-tap.
+    PendingGap(Instant),
     /// Second tap arrived within 350 ms: flush gap audio and latch Hands-Free mode.
     HandsFree,
-    /// Finish recording normally and decode (`PendingGap` expiry discards gap audio).
-    Up,
+    /// Finish recording normally at the exact hook-edge timestamp and decode
+    /// (`PendingGap` expiry discards gap audio).
+    Up(Instant),
     /// Interrupted hold or `Esc`: immediately stop capture and discard without decoding.
     Cancel,
 }

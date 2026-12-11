@@ -298,17 +298,22 @@ fn try_write_transient_if_plain(text: &str) -> Result<Option<isize>, String> {
         let transient = NSString::from_str("org.nspasteboard.TransientType");
         let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
         let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeString }, &transient, &concealed]);
-        unsafe { pb.declareTypes_owner(&types, None) };
+        // `declareTypes_owner` returns the exact `changeCount` assigned to OUR
+        // pasteboard ownership; compare against it after writing so a concurrent
+        // copy by another app can never be mistaken for our own count.
+        let my_count = unsafe { pb.declareTypes_owner(&types, None) };
         let ns = NSString::from_str(&owned);
         let ok = pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
         let empty = NSString::from_str("");
         let _ = pb.setString_forType(&empty, &transient);
         let _ = pb.setString_forType(&empty, &concealed);
-        if ok {
-            Ok(Some(pb.changeCount()))
-        } else {
-            Err(String::from("could not write pasteboard"))
+        if !ok {
+            return Err(String::from("could not write pasteboard"));
         }
+        if pb.changeCount() != my_count {
+            return Ok(None);
+        }
+        Ok(Some(my_count))
     };
     if MainThreadMarker::new().is_some() {
         op()

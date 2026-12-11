@@ -335,6 +335,21 @@ impl HistoryStore {
                 json = serde_json::to_string(&self.entries)
                     .map_err(|e| format!("encode history: {e}"))?;
             }
+            // If metadata alone still exceeds MAX_BYTES, trim metadata fields and
+            // as a last resort drop the entry so disk payload NEVER exceeds MAX_BYTES.
+            if json.len() > MAX_BYTES {
+                if let Some(entry) = self.entries.last_mut() {
+                    entry.note.clear();
+                    entry.app_name.truncate(entry.app_name.floor_char_boundary(64.min(entry.app_name.len())));
+                    entry.lang.truncate(entry.lang.floor_char_boundary(32.min(entry.lang.len())));
+                }
+                json = serde_json::to_string(&self.entries)
+                    .map_err(|e| format!("encode history: {e}"))?;
+                if json.len() > MAX_BYTES {
+                    self.entries.clear();
+                    json = String::from("[]");
+                }
+            }
         }
         save_json(&self.path, &json)?;
         for e in &mut self.entries {
@@ -357,12 +372,13 @@ fn approx_bytes(entries: &[HistoryEntry]) -> usize {
 }
 
 fn remove_id_from_disk(path: &Path, id: u64) -> Result<(), String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Ok(());
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
-    let Ok(mut disk) = serde_json::from_str::<Vec<HistoryEntry>>(&text) else {
-        return Ok(());
-    };
+    let mut disk: Vec<HistoryEntry> = serde_json::from_str(&text)
+        .map_err(|e| format!("could not parse {}: {e}", path.display()))?;
     let before = disk.len();
     disk.retain(|e| e.id != id);
     if disk.len() != before {

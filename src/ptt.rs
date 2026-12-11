@@ -35,15 +35,17 @@ use crate::langs::{self, Detector, Pools};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Signal {
     Continue,
-    /// Short tap released: buffer incoming audio into `gap_buf` (do not push to
-    /// ASR yet) pending a possible second tap within 350 ms.
-    HoldGap,
+    /// Short tap released at the exact hook-edge `Instant`: buffer incoming
+    /// audio past that boundary into `gap_buf` (do not push to ASR yet) pending
+    /// a possible second tap within 350 ms.
+    HoldGap(Instant),
     /// Second tap latched Hands-Free: flush `gap_buf` into the active ASR
     /// session and keep recording with a finite Hands-Free cap.
     ResumeFromGap,
-    /// End recording normally and decode. If stopped while in `HoldGap`,
-    /// discards `gap_buf` so ASR finishes at the exact original key-up boundary.
-    Stop,
+    /// End recording normally at the exact hook-edge `Instant` and decode. If
+    /// stopped while in `HoldGap`, discards `gap_buf` so ASR finishes at the
+    /// exact original key-up boundary.
+    Stop(Instant),
     /// Cancel recording immediately: close capture and discard without decoding,
     /// polishing, delivering, or saving to history.
     Cancel,
@@ -249,6 +251,7 @@ pub fn record(
     let started = Instant::now();
     let mut end = End::Released;
     let mut released_at = started;
+    let mut stop_cutoff: Option<usize> = None;
     let mut finished = false;
     let mut cancelled = false;
     let mut in_gap = false;
@@ -273,18 +276,22 @@ pub fn record(
 
     while !finished {
         // Poll state transitions BEFORE draining/pushing newly arrived audio so
-        // `HoldGap`, `Stop`, and `Cancel` are honored at the exact key-up edge.
+        // `HoldGap`, `Stop`, and `Cancel` are honored at the exact hook-edge timestamp.
         match poll() {
             Signal::Continue => {}
-            Signal::HoldGap => {
+            Signal::HoldGap(at) => {
                 if !in_gap {
                     in_gap = true;
-                    released_at = Instant::now();
+                    released_at = at;
+                    let max_pre = (at.saturating_duration_since(started).as_secs_f64() * SR as f64)
+                        .round() as usize;
+                    stop_cutoff = Some(max_pre);
                 }
             }
             Signal::ResumeFromGap => {
                 in_gap = false;
                 hands_free = true;
+                stop_cutoff = None;
                 if !gap_buf.is_empty() {
                     pending.extend_from_slice(&gap_buf);
                     history.extend_from_slice(&gap_buf);
@@ -299,9 +306,12 @@ pub fn record(
                     }
                 }
             }
-            Signal::Stop => {
+            Signal::Stop(at) => {
                 if !in_gap {
-                    released_at = Instant::now();
+                    released_at = at;
+                    let max_pre = (at.saturating_duration_since(started).as_secs_f64() * SR as f64)
+                        .round() as usize;
+                    stop_cutoff = Some(max_pre);
                 }
                 finished = true;
             }
@@ -330,36 +340,35 @@ pub fn record(
             let mut cutoff_samples: Option<usize> = None;
             match poll() {
                 Signal::Continue => {}
-                Signal::HoldGap => {
+                Signal::HoldGap(at) => {
                     if !in_gap {
                         in_gap = true;
-                        released_at = Instant::now();
-                        let max_pre = (released_at
-                            .saturating_duration_since(started)
-                            .as_secs_f64()
+                        released_at = at;
+                        let max_pre = (at.saturating_duration_since(started).as_secs_f64()
                             * SR as f64)
                             .round() as usize;
                         cutoff_samples = Some(max_pre);
+                        stop_cutoff = Some(max_pre);
                     }
                 }
                 Signal::ResumeFromGap => {
                     in_gap = false;
                     hands_free = true;
+                    stop_cutoff = None;
                     if !gap_buf.is_empty() {
                         pending.extend_from_slice(&gap_buf);
                         history.extend_from_slice(&gap_buf);
                         gap_buf.clear();
                     }
                 }
-                Signal::Stop => {
+                Signal::Stop(at) => {
                     if !in_gap {
-                        released_at = Instant::now();
-                        let max_pre = (released_at
-                            .saturating_duration_since(started)
-                            .as_secs_f64()
+                        released_at = at;
+                        let max_pre = (at.saturating_duration_since(started).as_secs_f64()
                             * SR as f64)
                             .round() as usize;
                         cutoff_samples = Some(max_pre);
+                        stop_cutoff = Some(max_pre);
                     }
                     finished = true;
                 }
@@ -458,14 +467,26 @@ pub fn record(
 
     // If stopped on PendingGap expiry, discard `gap_buf` and skip draining post-release
     // audio so nothing spoken after the original key-up enters the transcript.
+    // On normal `Stop`, cap drained samples to `stop_cutoff` so audio arriving
+    // after the exact hook key-up edge cannot enter ASR either.
     if !in_gap {
         loop {
             let got = consumer.read(&mut scratch);
             if got == 0 {
                 break;
             }
-            pending.extend_from_slice(&scratch[..got]);
-            history.extend_from_slice(&scratch[..got]);
+            let take = match stop_cutoff {
+                Some(max_pre) => max_pre.saturating_sub(history.len()).min(got),
+                None => got,
+            };
+            if take == 0 {
+                break;
+            }
+            pending.extend_from_slice(&scratch[..take]);
+            history.extend_from_slice(&scratch[..take]);
+            if take < got {
+                break;
+            }
         }
     } else {
         gap_buf.clear();

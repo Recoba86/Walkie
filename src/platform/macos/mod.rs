@@ -603,7 +603,7 @@ fn run_core_loop(
         };
 
         match event {
-            Event::Ptt(Ptt::Up | Ptt::Cancel | Ptt::PendingGap | Ptt::HandsFree) => continue,
+            Event::Ptt(Ptt::Up(_) | Ptt::Cancel | Ptt::PendingGap(_) | Ptt::HandsFree) => continue,
             Event::Ptt(Ptt::Down) => {
                 if permissions::microphone_status() != permissions::MicStatus::Authorized {
                     publish(
@@ -655,13 +655,13 @@ fn run_core_loop(
                     detector.as_ref(),
                     || loop {
                         match rx.try_recv() {
-                            Ok(Event::Ptt(Ptt::PendingGap)) => return ptt::Signal::HoldGap,
+                            Ok(Event::Ptt(Ptt::PendingGap(at))) => return ptt::Signal::HoldGap(at),
                             Ok(Event::Ptt(Ptt::HandsFree)) => {
                                 panels::set_hands_free(true);
                                 sound::play(Cue::HandsFree, sound_enabled);
                                 return ptt::Signal::ResumeFromGap;
                             }
-                            Ok(Event::Ptt(Ptt::Up)) => return ptt::Signal::Stop,
+                            Ok(Event::Ptt(Ptt::Up(at))) => return ptt::Signal::Stop(at),
                             Ok(Event::Ptt(Ptt::Cancel)) => return ptt::Signal::Cancel,
                             Ok(Event::Ptt(Ptt::Down)) => {}
                             Ok(Event::Cmd(Cmd::Quit)) => {

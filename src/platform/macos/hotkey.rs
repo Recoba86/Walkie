@@ -575,11 +575,12 @@ impl TapInner {
 }
 
 fn action_to_ptt(action: GestureAction) -> Ptt {
+    let now = Instant::now();
     match action {
         GestureAction::Start => Ptt::Down,
-        GestureAction::PendingGap => Ptt::PendingGap,
+        GestureAction::PendingGap => Ptt::PendingGap(now),
         GestureAction::LockHandsFree => Ptt::HandsFree,
-        GestureAction::Finish => Ptt::Up,
+        GestureAction::Finish => Ptt::Up(now),
         GestureAction::Cancel => Ptt::Cancel,
     }
 }

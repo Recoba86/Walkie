@@ -454,10 +454,16 @@ fn post_json(
     if session.0.is_null() {
         return Err(String::from("WinHttpOpen failed for AI polish"));
     }
-    let rem_ms = remaining.as_millis().clamp(100, 3500) as i32;
-    let stage = (rem_ms / 2).max(100);
+    let deadline = std::time::Instant::now() + remaining;
+    let total_ms = remaining.as_millis().clamp(100, 3500) as i32;
+    // Partition the remaining budget across all 4 WinHTTP stages so their sum
+    // stays within the single wall-clock deadline.
+    let resolve_ms = (total_ms / 4).max(25);
+    let connect_ms = (total_ms / 4).max(25);
+    let send_ms = (total_ms / 4).max(25);
+    let recv_ms = (total_ms - resolve_ms - connect_ms - send_ms).max(25);
     unsafe {
-        WinHttpSetTimeouts(session.0, stage, stage, stage, rem_ms);
+        WinHttpSetTimeouts(session.0, resolve_ms, connect_ms, send_ms, recv_ms);
     }
     // For loopback Ollama HTTP, connect directly to the validated loopback IP
     // literal so no second DNS resolution can occur; for HTTPS remote APIs, pass
@@ -543,6 +549,9 @@ fn post_json(
     }
     let mut out = Vec::new();
     loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(String::from("AI response exceeded wall-clock deadline"));
+        }
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {
             break;
@@ -566,7 +575,12 @@ fn post_json(
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn post_json(_ep: &ValidatedEndpoint, _bearer: Option<&str>, _body: &str) -> Result<Vec<u8>, String> {
+fn post_json(
+    _ep: &ValidatedEndpoint,
+    _bearer: Option<&str>,
+    _body: &str,
+    _remaining: Duration,
+) -> Result<Vec<u8>, String> {
     Err(String::from("AI polish HTTP transport is only available on macOS and Windows"))
 }
 
