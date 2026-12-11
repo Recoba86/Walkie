@@ -11,6 +11,28 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Returns true when the first strong directional character in `text` is RTL
+/// (Persian/Arabic/Hebrew scripts). Used by both macOS and Windows UIs so
+/// Persian dictation rows right-align naturally while English rows left-align.
+pub fn is_rtl(text: &str) -> bool {
+    for ch in text.chars() {
+        let u = ch as u32;
+        if (0x0590..=0x08FF).contains(&u)
+            || (0xFB50..=0xFDFF).contains(&u)
+            || (0xFE70..=0xFEFF).contains(&u)
+        {
+            return true;
+        }
+        if ch.is_ascii_alphabetic()
+            || (0x00C0..=0x024F).contains(&u)
+            || (0x0400..=0x04FF).contains(&u)
+        {
+            return false;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AppCategory {

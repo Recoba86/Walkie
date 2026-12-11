@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Walkie window (Windows): the app's face.
+// Walkie Signal (Windows): native per-pixel antialiased GDI+ Studio window.
 //
-// Drawn with per-pixel antialiased GDI+ rounded surfaces in Walkie's warm dark
-// palette (warm near-black, warm white, Walkie orange accent), DPI-scaled cleanly.
+// Drawn with deep slate surfaces separated by elevation, Studio Teal accents,
+// semantic Emerald Green Ready state, and RTL-aware Persian/English typography.
 // Five pages live in one window: Home, History, Smart, AI Polish, and Languages.
 
 use std::ffi::OsStr;
@@ -57,20 +57,22 @@ const SHADOW: i32 = 22;
 const W: i32 = CARD_W + SHADOW * 2;
 const H: i32 = CARD_H + SHADOW * 2;
 
-// Walkie Studio palette: deep slate surfaces, crisp white type, Studio Teal
-// brand accent, semantic Emerald Green for Ready/OK, Amber for warnings
-// (COLORREF is 0x00BBGGRR).
-const BG: u32 = 0x001B_130E;
-const CARD: u32 = 0x0027_1C15;
-const CARD_HERO: u32 = 0x0024_1811;
-const CARD_HI: u32 = 0x003B_291E;
-const LINE: u32 = 0x0048_362A;
-const TEXT: u32 = 0x00FA_F7F4;
-const MUTED: u32 = 0x00B8_A394;
-const ACCENT: u32 = 0x00A6_B814;
-const ON_ACCENT: u32 = 0x0018_1A06;
-const GOOD: u32 = 0x005E_C522;
-const WARN: u32 = 0x000B_9EF5;
+// Walkie Signal dark palette: deep slate surfaces separated by elevation,
+// crisp white type, AA Studio Teal accent, semantic Emerald Green for Ready/OK,
+// Amber for warnings, Rose for errors (COLORREF is 0x00BBGGRR).
+const BG: u32 = 0x001B_130E;            // #0E131B
+const CARD: u32 = 0x0027_1C15;          // #151C27
+const SURFACE_INSET: u32 = 0x0022_1710; // #101722
+const CARD_HI: u32 = 0x003B_291E;       // #1E293B
+const LINE: u32 = 0x0036_2920;          // subtle slate hairline
+const TEXT: u32 = 0x00FA_F7F4;          // #F4F7FA
+const MUTED: u32 = 0x00B8_A394;         // #94A3B8
+const ACCENT: u32 = 0x00A6_B814;        // #14B8A6 (teal fill)
+const ACCENT_TEXT: u32 = 0x00BF_D42D;   // #2DD4BF (bright AA teal text)
+const ON_ACCENT: u32 = 0x0014_1606;
+const GOOD: u32 = 0x005E_C522;          // #22C55E
+const WARN: u32 = 0x000B_9EF5;          // #F59E0B
+const DANGER: u32 = 0x0071_71F8;        // #F87171
 
 /// What the window shows. Written by the main loop, read by the painter: one
 /// struct, one lock, and no way for the two to disagree about a value.
@@ -1037,10 +1039,10 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
     if let Some(logo) = &m.logo {
         c.image(logo, &rect(dpi, 24, 18, 24 + 36, 18 + 36));
     }
-    c.text("Walkie", &rect(dpi, 70, 12, 320, 40), f.title.as_ref(), TEXT, Align::Left);
+    c.text("Walkie", &rect(dpi, 70, 12, 260, 40), f.title.as_ref(), TEXT, Align::Left);
     c.text(
-        concat!("v", env!("CARGO_PKG_VERSION"), " · Hold-to-talk offline dictation"),
-        &rect(dpi, 70, 38, 360, 58),
+        concat!("v", env!("CARGO_PKG_VERSION"), " · Offline"),
+        &rect(dpi, 70, 38, 260, 58),
         f.small.as_ref(),
         MUTED,
         Align::Left,
@@ -1049,11 +1051,11 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
     // Compact semantic live status badge in header (Emerald Green when Ready, Teal when Listening, Amber on warning)
     let listening = view.status.starts_with("Listening");
     let warning = view.status.contains("Could not") || view.status.contains("disconnected");
-    let badge_col = if warning { WARN } else if listening { ACCENT } else { GOOD };
-    let badge_rc = rect(dpi, 404, 18, CARD_W - 66, 46);
-    c.round(&badge_rc, px(14, dpi) as f32, Some(CARD), Some((badge_col, hair(dpi))));
+    let badge_col = if warning { WARN } else if listening { ACCENT_TEXT } else { GOOD };
+    let badge_rc = rect(dpi, 396, 18, CARD_W - 66, 46);
+    c.round(&badge_rc, px(14, dpi) as f32, Some(CARD), None);
     c.circle(
-        px(SHADOW + 420, dpi),
+        px(SHADOW + 412, dpi),
         px(SHADOW + 32, dpi),
         px(4, dpi).max(3),
         badge_col,
@@ -1065,7 +1067,7 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
     };
     c.text(
         &format!("{} · {}", view.status, lang_tag),
-        &rect(dpi, 430, 18, CARD_W - 74, 46),
+        &rect(dpi, 424, 18, CARD_W - 76, 46),
         f.small_bold.as_ref(),
         badge_col,
         Align::Left,
@@ -1079,20 +1081,12 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
     }
     c.text("×", &close, f.heading.as_ref(), if close_on { TEXT } else { MUTED }, Align::Center);
 
-    // 5 modern pill tabs with bottom orange active indicator
+    // 5 clean pill tabs (elevated pill surface for selected tab, no stacked underlines)
     for page in Page::ALL {
         let rc = tab_rect(dpi, page);
         let selected = m.page == page;
         if selected {
-            c.round(&rc, px(10, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-            let bar = rect(
-                dpi,
-                24 + page.index() as i32 * 120 + 26,
-                104,
-                24 + page.index() as i32 * 120 + 86,
-                107,
-            );
-            c.round(&bar, px(2, dpi) as f32, Some(ACCENT), None);
+            c.round(&rc, px(10, dpi) as f32, Some(CARD_HI), None);
         } else if hover == Some(Zone::Tab(page)) {
             c.round(&rc, px(10, dpi) as f32, Some(CARD), None);
         }
@@ -1100,7 +1094,7 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
             page.title(),
             &rc,
             if selected { f.small_bold.as_ref() } else { f.small.as_ref() },
-            if selected { TEXT } else { MUTED },
+            if selected { ACCENT_TEXT } else { MUTED },
             Align::Center,
         );
     }
@@ -1119,15 +1113,14 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
     let f = &m.fonts;
     let hover = m.hover;
 
-    // Walkie Studio Console card with physical keycap shortcut display on the right
+    // Walkie Signal Console card with tactile keycap well on the right
     let hero = rect(dpi, 24, 120, CARD_W - 24, 216);
-    c.round(&hero, px(15, dpi) as f32, Some(CARD_HERO), Some((LINE, hair(dpi))));
-    c.round(&rect(dpi, 36, 122, CARD_W - 36, 125), px(2, dpi) as f32, Some(ACCENT), None);
+    c.round(&hero, px(14, dpi) as f32, Some(CARD), None);
     c.text(
         "PUSH-TO-TALK CONSOLE · DOUBLE-TAP HANDS-FREE · ESC CANCELS",
         &rect(dpi, 44, 132, 430, 150),
         f.tiny.as_ref(),
-        ACCENT,
+        ACCENT_TEXT,
         Align::Left,
     );
     c.text(
@@ -1147,14 +1140,14 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
 
     // Physical keycap badge showing current shortcut
     let key_well = rect(dpi, 444, 138, 602, 198);
-    c.round(&key_well, px(12, dpi) as f32, Some(BG), Some((LINE, hair(dpi))));
-    let key_cap = rect(dpi, 448, 141, 598, 192);
-    c.round(&key_cap, px(9, dpi) as f32, Some(CARD_HI), Some((ACCENT, hair(dpi))));
+    c.round(&key_well, px(12, dpi) as f32, Some(SURFACE_INSET), None);
+    let key_cap = rect(dpi, 450, 143, 596, 191);
+    c.round(&key_cap, px(9, dpi) as f32, Some(CARD_HI), Some((LINE, hair(dpi))));
     c.text(&view.chord, &key_cap, f.heading.as_ref(), TEXT, Align::Center);
 
-    // 3 quick toggles in one card
+    // 3 quick toggles in one elevated card
     let rows = rect(dpi, 24, 228, CARD_W - 24, 396);
-    c.round(&rows, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&rows, px(14, dpi) as f32, Some(CARD), None);
     c.round(&rect(dpi, 44, 284, CARD_W - 44, 285), 1.0, Some(LINE), None);
     c.round(&rect(dpi, 44, 340, CARD_W - 44, 341), 1.0, Some(LINE), None);
 
@@ -1172,8 +1165,8 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
 
     // Weekly stats + 7-day bar chart + last phrase card
     let stats = rect(dpi, 24, 408, CARD_W - 24, 568);
-    c.round(&stats, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.text("THIS WEEK (LOCAL)", &rect(dpi, 44, 418, 340, 434), f.tiny.as_ref(), ACCENT, Align::Left);
+    c.round(&stats, px(14, dpi) as f32, Some(CARD), None);
+    c.text("THIS WEEK (LOCAL)", &rect(dpi, 44, 418, 340, 434), f.tiny.as_ref(), ACCENT_TEXT, Align::Left);
     c.text(
         &format!(
             "{}  ·  {}  ·  {} wpm",
@@ -1198,7 +1191,7 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
                 Align::Left,
             );
             let snippet: String = entry.final_text.chars().take(46).collect();
-            c.text(&snippet, &rect(dpi, 44, 502, 384, 526), f.small.as_ref(), MUTED, Align::Left);
+            c.text_bidi(&snippet, &rect(dpi, 44, 502, 384, 526), f.small.as_ref(), MUTED);
         }
         None => {
             c.text("No dictations yet", &rect(dpi, 44, 480, 384, 502), f.small_bold.as_ref(), TEXT, Align::Left);
@@ -1276,7 +1269,7 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
     );
 
     let summary = rect(dpi, 24, 152, CARD_W - 24, 210);
-    c.round(&summary, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&summary, px(14, dpi) as f32, Some(CARD), None);
     c.text(
         &format!(
             "Week: {} · {} wpm",
@@ -1318,7 +1311,7 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
 
     if view.history.is_empty() {
         let empty = rect(dpi, 24, 224, CARD_W - 24, 310);
-        c.round(&empty, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+        c.round(&empty, px(14, dpi) as f32, Some(CARD), None);
         c.text(
             "No dictations yet",
             &rect(dpi, 44, 244, CARD_W - 44, 268),
@@ -1344,12 +1337,12 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
             continue;
         }
         let box_ = rect(dpi, 24, top, CARD_W - 24, top + row_height(Page::Log));
-        c.round(&box_, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+        c.round(&box_, px(12, dpi) as f32, Some(CARD), None);
         c.circle(
             px(SHADOW + 38, dpi),
             px(SHADOW + top + 16, dpi),
             px(3, dpi).max(2),
-            if entry.ok { GOOD } else { ACCENT },
+            if entry.ok { GOOD } else { WARN },
         );
         let meta = format!(
             "{} · {} · {} · {}{}",
@@ -1361,12 +1354,11 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
         );
         c.text(&meta, &rect(dpi, 48, top + 6, CARD_W - 116, top + 26), f.tiny.as_ref(), MUTED, Align::Left);
         let snippet: String = entry.final_text.chars().take(66).collect();
-        c.text(
+        c.text_bidi(
             &snippet,
             &rect(dpi, 40, top + 26, CARD_W - 116, top + 50),
             f.body.as_ref(),
             TEXT,
-            Align::Left,
         );
         button(
             c,
@@ -1387,7 +1379,7 @@ fn draw_smart(m: &Model, c: &Canvas, view: &View) {
     let hover = m.hover;
 
     let top_card = rect(dpi, 24, 122, CARD_W - 24, 182);
-    c.round(&top_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&top_card, px(14, dpi) as f32, Some(CARD), None);
     c.text(
         "Convert English terms & names to Latin",
         &rect(dpi, 42, 130, 500, 154),
@@ -1413,7 +1405,7 @@ fn draw_smart(m: &Model, c: &Canvas, view: &View) {
     for (i, pack) in VOCAB_PACKS.iter().enumerate() {
         let y = 196 + i as i32 * 56;
         let row = rect(dpi, 24, y, CARD_W - 24, y + 50);
-        c.round(&row, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+        c.round(&row, px(12, dpi) as f32, Some(CARD), None);
         c.text(
             &format!("{} ({} terms)", pack.name, pack.entries.len()),
             &rect(dpi, 42, y + 7, 510, y + 27),
@@ -1433,7 +1425,7 @@ fn draw_smart(m: &Model, c: &Canvas, view: &View) {
     }
 
     let st_card = rect(dpi, 24, 432, CARD_W - 24, 490);
-    c.round(&st_card, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&st_card, px(12, dpi) as f32, Some(CARD), None);
     c.text("Writing style", &rect(dpi, 42, 440, 420, 462), f.body_bold.as_ref(), TEXT, Align::Left);
     c.text(
         "As spoken / Clean (offline ZWNJ + packs) / Formal (AI when enabled)",
@@ -1453,7 +1445,7 @@ fn draw_smart(m: &Model, c: &Canvas, view: &View) {
     );
 
     let lm_card = rect(dpi, 24, 502, CARD_W - 24, 560);
-    c.round(&lm_card, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&lm_card, px(12, dpi) as f32, Some(CARD), None);
     c.text("Language mode", &rect(dpi, 42, 510, 420, 532), f.body_bold.as_ref(), TEXT, Align::Left);
     c.text(
         "Auto-detect via tinylid or lock to Persian / English",
@@ -1486,7 +1478,7 @@ fn draw_ai(m: &Model, c: &Canvas, view: &View) {
 
     // Top Enable card
     let top_card = rect(dpi, 24, 122, CARD_W - 24, 192);
-    c.round(&top_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&top_card, px(14, dpi) as f32, Some(CARD), None);
     c.circle(
         px(SHADOW + 42, dpi),
         px(SHADOW + 146, dpi),
@@ -1515,7 +1507,7 @@ fn draw_ai(m: &Model, c: &Canvas, view: &View) {
 
     // Scope card
     let scope_card = rect(dpi, 24, 204, CARD_W - 24, 264);
-    c.round(&scope_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&scope_card, px(14, dpi) as f32, Some(CARD), None);
     c.text(
         "Also enhance Clean style",
         &rect(dpi, 42, 212, 500, 234),
@@ -1540,12 +1532,12 @@ fn draw_ai(m: &Model, c: &Canvas, view: &View) {
 
     // Current Custom API configuration card
     let cfg_card = rect(dpi, 24, 276, CARD_W - 24, 434);
-    c.round(&cfg_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&cfg_card, px(14, dpi) as f32, Some(CARD), None);
     c.text(
         "CUSTOM API ENDPOINT & CREDENTIALS",
         &rect(dpi, 42, 286, 560, 304),
         f.tiny.as_ref(),
-        ACCENT,
+        ACCENT_TEXT,
         Align::Left,
     );
     let mode_txt = match ai.provider {
@@ -1602,7 +1594,7 @@ fn draw_ai(m: &Model, c: &Canvas, view: &View) {
     let status_col = if status_txt.starts_with("OK:") {
         GOOD
     } else if status_txt.starts_with("Error:") {
-        WARN
+        DANGER
     } else {
         MUTED
     };
@@ -1610,8 +1602,8 @@ fn draw_ai(m: &Model, c: &Canvas, view: &View) {
 
     // Privacy card
     let priv_card = rect(dpi, 24, 548, CARD_W - 24, 646);
-    c.round(&priv_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.text("PRIVACY & SECURITY", &rect(dpi, 42, 558, 300, 576), f.tiny.as_ref(), ACCENT, Align::Left);
+    c.round(&priv_card, px(14, dpi) as f32, Some(CARD), None);
+    c.text("PRIVACY & SECURITY", &rect(dpi, 42, 558, 300, 576), f.tiny.as_ref(), ACCENT_TEXT, Align::Left);
     c.text(
         "Your API key is encrypted in Windows Credential Manager — never stored in config.json.",
         &rect(dpi, 42, 580, CARD_W - 40, 600),
@@ -1657,7 +1649,7 @@ fn draw_languages(m: &Model, c: &Canvas, view: &View) {
             &row,
             px(14, dpi) as f32,
             Some(if on { CARD_HI } else { CARD }),
-            Some((LINE, hair(dpi))),
+            None,
         );
         c.text(
             pack.name,
@@ -1768,8 +1760,8 @@ fn button(
             c.text(label, rc, font, ON_ACCENT, Align::Center);
         }
         Kind::Quiet => {
-            let fill = if hover { CARD_HI } else { CARD };
-            c.round(rc, radius, Some(fill), Some((LINE, hair(dpi))));
+            let fill = if hover { CARD_HI } else { SURFACE_INSET };
+            c.round(rc, radius, Some(fill), None);
             c.text(label, rc, font, TEXT, Align::Center);
         }
         Kind::Ghost => {

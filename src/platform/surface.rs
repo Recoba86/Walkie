@@ -50,6 +50,9 @@ const BLACK: u32 = 0x0000_0000;
 /// GDI+'s "bold" font style. Regular is 0.
 const FONT_BOLD: i32 = 1;
 
+/// GDI+ `StringFormatFlagsDirectionRightToLeft` (0x0001).
+const STRING_FORMAT_RTL: i32 = 0x0000_0001;
+
 /// Start GDI+ once. `false` means it is not available, and every window falls
 /// back to plain GDI rather than showing nothing.
 fn started() -> bool {
@@ -254,6 +257,25 @@ impl Canvas {
     /// One run of text, vertically centred in `rc`. A missing font draws nothing,
     /// so a caller never needs to check for one.
     pub fn text(&self, body: &str, rc: &RECT, font: Option<&Font>, color: u32, align: Align) {
+        self.text_with_flags(body, rc, font, color, align, false);
+    }
+
+    /// Automatic bidirectional text: detects Persian/Arabic RTL via first strong
+    /// character and switches GDI+ reading order to RTL (right-aligned) when needed.
+    pub fn text_bidi(&self, body: &str, rc: &RECT, font: Option<&Font>, color: u32) {
+        let rtl = crate::polish::is_rtl(body);
+        self.text_with_flags(body, rc, font, color, Align::Left, rtl);
+    }
+
+    fn text_with_flags(
+        &self,
+        body: &str,
+        rc: &RECT,
+        font: Option<&Font>,
+        color: u32,
+        align: Align,
+        rtl: bool,
+    ) {
         let Some(font) = font else {
             return;
         };
@@ -270,8 +292,13 @@ impl Canvas {
             unsafe { GdipDeleteStringFormat(format) };
             return;
         }
+        let flags = if rtl {
+            StringFormatFlagsNoWrap | STRING_FORMAT_RTL
+        } else {
+            StringFormatFlagsNoWrap
+        };
         unsafe {
-            GdipSetStringFormatFlags(format, StringFormatFlagsNoWrap);
+            GdipSetStringFormatFlags(format, flags);
             GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
             GdipSetStringFormatAlign(
                 format,

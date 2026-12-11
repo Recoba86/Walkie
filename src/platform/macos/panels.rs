@@ -30,10 +30,10 @@ use objc2_foundation::{
     NSAttributedString, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
-const PILL_W: f64 = 320.0;
+const PILL_W: f64 = 330.0;
 const PILL_H: f64 = 44.0;
 const PREVIEW_W: f64 = 580.0;
-const PREVIEW_H: f64 = 68.0;
+const PREVIEW_H: f64 = 72.0;
 const BOTTOM_GAP: f64 = 38.0;
 const CARD_GAP: f64 = 10.0;
 
@@ -83,15 +83,15 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
 
-            // Background rounded pill (#18181F @ 94%).
-            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.094, 0.094, 0.122, 0.94);
+            // Walkie Signal dark ink pill (#12181F @ 95%).
+            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.071, 0.094, 0.122, 0.95);
             bg.setFill();
             let radius = bounds.size.height * 0.5;
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
             path.fill();
 
-            // Subtle hairline border (#343444 @ 90%).
-            let border = NSColor::colorWithSRGBRed_green_blue_alpha(0.204, 0.204, 0.267, 0.90);
+            // Subtle 1px rim (#FFFFFF @ 10%).
+            let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.10);
             border.setStroke();
             let inset = NSRect::new(
                 NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
@@ -101,6 +101,13 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, radius - 0.5, radius - 0.5);
             border_path.setLineWidth(1.0);
             border_path.stroke();
+
+            // Subtle 1px top specular highlight (#FFFFFF @ 8%).
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(radius, bounds.size.height - 1.5),
+                NSSize::new((bounds.size.width - radius * 2.0).max(10.0), 1.0),
+            ));
 
             // Advance smoothed level and animation phase.
             let raw = f32::from_bits(LEVEL_BITS.load(Ordering::Relaxed)) as f64;
@@ -117,21 +124,21 @@ define_class!(
 
             let words = WORDS.load(Ordering::Relaxed);
             let bar_color = if words > 0 {
-                // Walkie Studio Teal (#14B8A6) once speech has started landing.
+                // Walkie Signal Teal (#14B8A6) once speech has started landing.
                 NSColor::colorWithSRGBRed_green_blue_alpha(0.078, 0.722, 0.651, 1.0)
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.95, 0.98, 0.92)
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.96, 0.98, 0.92)
             };
             bar_color.setFill();
 
-            // Five live audio level bars on the left side of the pill.
-            const WEIGHTS: [f64; 5] = [0.55, 0.85, 1.0, 0.82, 0.50];
+            // Six live audio level bars on the left side of the pill.
+            const WEIGHTS: [f64; 6] = [0.48, 0.80, 1.0, 0.90, 0.72, 0.45];
             let bar_w = 3.5;
-            let bar_gap = 3.5;
+            let bar_gap = 3.0;
             let start_x = 18.0;
             let mid_y = bounds.size.height * 0.5;
             for (i, w) in WEIGHTS.iter().enumerate() {
-                let wave = 0.5 + 0.5 * (phase + i as f64 * 0.95).sin();
+                let wave = 0.5 + 0.5 * (phase + i as f64 * 0.85).sin();
                 let amp = (0.18 + smooth * 0.82) * w * (0.65 + 0.35 * wave);
                 let h = (5.0 + amp * 17.0).clamp(5.0, 22.0);
                 let x = start_x + i as f64 * (bar_w + bar_gap);
@@ -140,35 +147,74 @@ define_class!(
                 bp.fill();
             }
 
-            // Status label on the right of the bars.
+            // Compact tinted language chip + status label.
             let hf = HANDS_FREE.load(Ordering::Relaxed);
             let badge = LANG_BADGE
                 .lock()
                 .ok()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            let prefix = if badge.is_empty() {
-                String::new()
-            } else {
-                format!("[{badge}] ")
-            };
+            let mut label_x = 64.0;
+            if !badge.is_empty() {
+                let chip_w = (16.0 + badge.chars().count() as f64 * 6.8).clamp(32.0, 56.0);
+                let chip_h = 20.0;
+                let chip_rc = NSRect::new(
+                    NSPoint::new(label_x, (bounds.size.height - chip_h) * 0.5),
+                    NSSize::new(chip_w, chip_h),
+                );
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.078, 0.722, 0.651, 0.22).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(chip_rc, 6.0, 6.0).fill();
+                draw_pill_chip(&badge, chip_rc);
+                label_x += chip_w + 9.0;
+            }
             let text = if hf {
                 if words == 0 {
-                    format!("{prefix}Hands-free · Esc cancels")
+                    String::from("Hands-free · Esc")
                 } else {
-                    format!("{prefix}Hands-free · {words}w · Esc cancels")
+                    format!("Hands-free · {words}w · Esc")
                 }
             } else if words == 0 {
-                format!("{prefix}Listening…")
+                String::from("Listening…")
             } else if words == 1 {
-                format!("{prefix}Listening… · 1 word")
+                String::from("Listening… · 1 word")
             } else {
-                format!("{prefix}Listening… · {words} words")
+                format!("Listening… · {words} words")
             };
-            draw_pill_label(&text, 64.0, bounds);
+            draw_pill_label(&text, label_x, bounds);
         }
     }
 );
+
+fn draw_pill_chip(text: &str, chip_rc: NSRect) {
+    let font = NSFont::systemFontOfSize_weight(10.5, 0.3);
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.176, 0.831, 0.749, 1.0); // #2DD4BF
+    let para = NSMutableParagraphStyle::new();
+    para.setAlignment(NSTextAlignment::Center);
+    let ns_text = NSString::from_str(text);
+    unsafe {
+        let keys = [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ];
+        let font_obj: &AnyObject = font.as_ref();
+        let color_obj: &AnyObject = color.as_ref();
+        let para_obj: &AnyObject = para.as_ref();
+        let vals = [font_obj, color_obj, para_obj];
+        let attrs = NSDictionary::from_slices(&keys, &vals);
+        let attr = NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &ns_text,
+            Some(&attrs),
+        );
+        let rect = NSRect::new(
+            NSPoint::new(chip_rc.origin.x, chip_rc.origin.y + 2.5),
+            NSSize::new(chip_rc.size.width, 15.0),
+        );
+        use objc2_app_kit::NSAttributedStringNSStringDrawing;
+        attr.drawInRect(rect);
+    }
+}
 
 fn draw_pill_label(text: &str, x: f64, bounds: NSRect) {
     let font = NSFont::systemFontOfSize_weight(13.5, 0.23); // medium weight
@@ -217,12 +263,12 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.078, 0.078, 0.102, 0.95);
+            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.063, 0.086, 0.114, 0.96);
             bg.setFill();
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 14.0, 14.0);
             path.fill();
 
-            let border = NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.22, 0.29, 0.90);
+            let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.09);
             border.setStroke();
             let inset = NSRect::new(
                 NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
@@ -412,14 +458,22 @@ pub fn show_preview(text: String) {
             let guard = cell.borrow();
             let Some(state) = guard.as_ref() else { return };
 
+            let rtl = crate::polish::is_rtl(&trimmed);
+            let align = if rtl { NSTextAlignment::Right } else { NSTextAlignment::Left };
             let para = NSMutableParagraphStyle::new();
-            para.setBaseWritingDirection(NSWritingDirection::Natural);
-            para.setAlignment(NSTextAlignment::Natural);
+            para.setBaseWritingDirection(if rtl {
+                NSWritingDirection::RightToLeft
+            } else {
+                NSWritingDirection::LeftToRight
+            });
+            para.setAlignment(align);
+            para.setLineSpacing(2.0);
             para.setLineBreakMode(NSLineBreakMode::ByTruncatingHead);
 
-            let font = NSFont::systemFontOfSize(15.5);
-            let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.96, 0.98, 1.0);
+            let font = NSFont::systemFontOfSize(16.0);
+            let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.97, 0.98, 1.0);
             let ns_text = NSString::from_str(&trimmed);
+            state.preview_label.setAlignment(align);
             unsafe {
                 let keys = [
                     NSFontAttributeName,
