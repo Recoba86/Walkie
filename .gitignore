@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Walkie — build artefacts, downloaded models, macOS bundles, and scratch files.
+
+/target
+/models
+/clips
+/.scratch
+/dist
+*.pdb
+*.dmg
+Walkie.app
+.DS_Store

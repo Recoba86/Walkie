@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Walkie — build and package macOS Apple Silicon (arm64) Walkie.app, .zip, and .dmg.
+#
+# Environment variables (optional, for Developer ID signing & notarization):
+#   VERSION                 Release tag or version string (default: v0.1.0)
+#   SKIP_BUILD              Set to 1 to reuse existing target/release/Walkie
+#   APPLE_SIGNING_IDENTITY  Developer ID Application identity (ad-hoc `-` if unset)
+#   APPLE_ID                Apple ID for xcrun notarytool
+#   APPLE_TEAM_ID           Apple Developer Team ID for xcrun notarytool
+#   APPLE_APP_PASSWORD      App-specific password for xcrun notarytool
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${VERSION:-v0.1.0}"
+SHORT_VERSION="${VERSION#v}"
+DIST="$ROOT/dist"
+APP="$DIST/Walkie.app"
+MODELS_DIR="$ROOT/models"
+ENTITLEMENTS="$ROOT/macos/entitlements.plist"
+
+export MACOSX_DEPLOYMENT_TARGET="13.0"
+
+echo "=== Walkie macOS ARM64 bundler ($VERSION) ==="
+
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+    echo "build  : cargo build --release --bin Walkie (MACOSX_DEPLOYMENT_TARGET=13.0)"
+    (cd "$ROOT" && cargo build --release --bin Walkie)
+fi
+
+BIN="$ROOT/target/release/Walkie"
+if [[ ! -x "$BIN" ]]; then
+    echo "ERROR: binary not found at $BIN" >&2
+    exit 1
+fi
+
+# Verify arm64 Mach-O and macOS 13.0 minimum deployment target.
+file "$BIN"
+if ! otool -l "$BIN" | grep -q "minos 13.0"; then
+    echo "WARN: expected minos 13.0 in Mach-O load commands:" >&2
+    otool -l "$BIN" | grep -A3 LC_BUILD_VERSION || true
+fi
+
+# Fetch starter models (verified SHA-256) if not already present.
+bash "$ROOT/tools/fetch-models.sh" "$MODELS_DIR"
+
+# Assemble clean Walkie.app bundle.
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/models"
+
+cp "$BIN" "$APP/Contents/MacOS/Walkie"
+chmod +x "$APP/Contents/MacOS/Walkie"
+
+# Copy Info.plist and stamp release version.
+cp "$ROOT/macos/Info.plist" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VERSION" "$APP/Contents/Info.plist"
+
+# Bundle starter models (en-fa.tzf, silero_vad.onnx, tinylid.bin).
+cp "$MODELS_DIR/en-fa.tzf"       "$APP/Contents/Resources/models/"
+cp "$MODELS_DIR/silero_vad.onnx" "$APP/Contents/Resources/models/"
+cp "$MODELS_DIR/tinylid.bin"     "$APP/Contents/Resources/models/"
+
+# Generate Walkie.icns from TrayIdle.png (center-cropped to square so it never stretches).
+TMP_ICON_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_ICON_DIR"' EXIT
+ICON_SQ="$TMP_ICON_DIR/square.png"
+ICONSET="$TMP_ICON_DIR/Walkie.iconset"
+mkdir -p "$ICONSET"
+sips -c 1024 1024 "$ROOT/TrayIdle.png" --out "$ICON_SQ" >/dev/null
+for sz in 16 32 128 256 512; do
+    sz2=$((sz * 2))
+    sips -z "$sz"  "$sz"  "$ICON_SQ" --out "$ICONSET/icon_${sz}x${sz}.png"     >/dev/null
+    sips -z "$sz2" "$sz2" "$ICON_SQ" --out "$ICONSET/icon_${sz}x${sz}@2x.png"  >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Walkie.icns"
+
+# Sign the app bundle.
+NOTARIZE=0
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    echo "sign   : Developer ID hardened runtime ($APPLE_SIGNING_IDENTITY)"
+    codesign --force --deep --options runtime --timestamp \
+        --entitlements "$ENTITLEMENTS" \
+        --sign "$APPLE_SIGNING_IDENTITY" \
+        "$APP"
+    if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+        NOTARIZE=1
+    fi
+else
+    echo "sign   : ad-hoc signature (set APPLE_SIGNING_IDENTITY for Developer ID)"
+    codesign --force --deep --sign - "$APP"
+fi
+
+codesign --verify --deep --strict --verbose=2 "$APP"
+
+# Notarize and staple the app BEFORE creating final release ZIP and DMG.
+if [[ "$NOTARIZE" == "1" ]]; then
+    NOTARY_TMP_ZIP="$TMP_ICON_DIR/Walkie-notary.zip"
+    echo "notary : submitting temporary ZIP for Walkie.app"
+    ditto -c -k --keepParent "$APP" "$NOTARY_TMP_ZIP"
+    xcrun notarytool submit "$NOTARY_TMP_ZIP" \
+        --apple-id "$APPLE_ID" \
+        --team-id "$APPLE_TEAM_ID" \
+        --password "$APPLE_APP_PASSWORD" \
+        --wait
+    echo "staple : stapling Walkie.app"
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
+fi
+
+# Create final release ZIP (from stapled app if notarized).
+RELEASE_ZIP="$DIST/Walkie-${VERSION}-macos-arm64.zip"
+rm -f "$RELEASE_ZIP"
+ditto -c -k --keepParent "$APP" "$RELEASE_ZIP"
+
+# Create drag-and-drop DMG with /Applications symlink.
+RELEASE_DMG="$DIST/Walkie-${VERSION}-macos-arm64.dmg"
+DMG_STAGE="$TMP_ICON_DIR/dmg-stage"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP" "$DMG_STAGE/Walkie.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+rm -f "$RELEASE_DMG"
+hdiutil create -volname "Walkie" \
+    -srcfolder "$DMG_STAGE" \
+    -ov -format UDZO \
+    "$RELEASE_DMG"
+
+if [[ "$NOTARIZE" == "1" ]]; then
+    echo "sign   : signing DMG"
+    codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$RELEASE_DMG"
+    echo "notary : submitting DMG"
+    xcrun notarytool submit "$RELEASE_DMG" \
+        --apple-id "$APPLE_ID" \
+        --team-id "$APPLE_TEAM_ID" \
+        --password "$APPLE_APP_PASSWORD" \
+        --wait
+    echo "staple : stapling DMG"
+    xcrun stapler staple "$RELEASE_DMG"
+    xcrun stapler validate "$RELEASE_DMG"
+fi
+
+echo "=== Done ==="
+ls -lh "$RELEASE_ZIP" "$RELEASE_DMG"

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 (build & test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build all targets (release)
+        run: cargo build --release --all-targets
+      - name: Run library tests
+        run: cargo test --release --lib
+
+  macos-arm64:
+    name: macOS ARM64 (build & test)
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build all targets (release)
+        run: cargo build --release --all-targets
+      - name: Run library tests
+        run: cargo test --release --lib
+      - name: Verify minimum macOS deployment target (13.0)
+        run: |
+          otool -l target/release/Walkie | grep -A3 LC_BUILD_VERSION
+          otool -l target/release/Walkie | grep -q "minos 13.0"
+      - name: Verify single objc2 version in dependency graph
+        run: |
+          ! cargo tree -d --target aarch64-apple-darwin | grep -E '^objc2'

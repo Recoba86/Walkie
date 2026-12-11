@@ -1,0 +1,1225 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// macOS global push-to-talk shortcut via an active `kCGSessionEventTap` on a
+// dedicated `CFRunLoop` thread, plus an independent 200 ms watchdog timer.
+//
+// Design invariants:
+// - Uses `kCGSessionEventTap` (works for ordinary login apps; never root-only HID tap).
+// - Tracks left/right modifiers individually by physical macOS keycode in `FlagsChanged`.
+// - Supports keyboard chords, modifier-only chords (e.g. `rightopt`, `rightcmd`),
+//   and mouse buttons (`mouse3`/`mouse4`/`mouse5` or modified `ctrl+mouse1`), while
+//   rejecting bare `mouse1`/`mouse2`.
+// - Ignores Walkie's own injected events via `inject::inject_marker()`.
+// - Suppresses only the matched non-modifier trigger Down/Repeat and its paired Up.
+// - Watchdog checks `CGEventTapIsEnabled`, `CGEventSourceKeyState`,
+//   `CGEventSourceButtonState`, and main-thread `IsSecureEventInputEnabled()`; on
+//   interruption emits `Ptt::Cancel`, clears held state, re-enables tap on timeout,
+//   and requires physical release before rearming.
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use objc2_core_foundation::{
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopTimer, kCFRunLoopCommonModes,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventMask, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
+};
+
+pub use crate::app::Ptt;
+use crate::platform::macos::inject;
+
+// Physical macOS virtual keycodes (Carbon HIToolbox `Events.h`).
+pub const KC_CMD_L: u16 = 55;
+pub const KC_CMD_R: u16 = 54;
+pub const KC_OPT_L: u16 = 58;
+pub const KC_OPT_R: u16 = 61;
+pub const KC_CTRL_L: u16 = 59;
+pub const KC_CTRL_R: u16 = 62;
+pub const KC_SHIFT_L: u16 = 56;
+pub const KC_SHIFT_R: u16 = 60;
+pub const KC_ESCAPE: u16 = 53;
+
+// Synthetic keycodes >= 0x100 for mouse buttons so one `Chord` handles keyboard + mouse.
+pub const MOUSE_BASE: u16 = 0x100;
+pub const MOUSE1: u16 = MOUSE_BASE; // Left (CGMouseButton::Left = 0)
+pub const MOUSE2: u16 = MOUSE_BASE + 1; // Right (1)
+pub const MOUSE3: u16 = MOUSE_BASE + 2; // Middle (2)
+pub const MOUSE4: u16 = MOUSE_BASE + 3; // Side Back (3)
+pub const MOUSE5: u16 = MOUSE_BASE + 4; // Side Forward (4)
+
+pub fn is_mouse(code: u16) -> bool {
+    (MOUSE1..=MOUSE5).contains(&code)
+}
+
+pub fn is_standalone_mouse(code: u16) -> bool {
+    matches!(code, MOUSE3 | MOUSE4 | MOUSE5)
+}
+
+pub fn is_modifier(code: u16) -> bool {
+    matches!(
+        code,
+        KC_CMD_L
+            | KC_CMD_R
+            | KC_OPT_L
+            | KC_OPT_R
+            | KC_CTRL_L
+            | KC_CTRL_R
+            | KC_SHIFT_L
+            | KC_SHIFT_R
+    )
+}
+
+fn is_right_modifier(code: u16) -> bool {
+    matches!(code, KC_CMD_R | KC_OPT_R | KC_CTRL_R | KC_SHIFT_R)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub opt: bool,
+    pub shift: bool,
+    pub cmd: bool,
+    /// macOS virtual keycode (`0..128`) or `MOUSE1..=MOUSE5`.
+    pub code: u16,
+    pub modifier_only: bool,
+}
+
+impl Chord {
+    pub fn parse(text: &str) -> Result<Chord, String> {
+        let mut chord =
+            Chord { ctrl: false, opt: false, shift: false, cmd: false, code: 0, modifier_only: false };
+        if text.trim().ends_with('+') {
+            return Err(format!("{text:?} ends with '+' and names no trigger key"));
+        }
+        let parts: Vec<&str> = text.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return Err(String::from("the shortcut is empty"));
+        }
+        let (mods, key) = parts.split_at(parts.len() - 1);
+        let mut any_mod = false;
+        for m in mods {
+            match m.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => {
+                    chord.ctrl = true;
+                    any_mod = true;
+                }
+                "opt" | "option" | "alt" | "menu" => {
+                    chord.opt = true;
+                    any_mod = true;
+                }
+                "shift" => {
+                    chord.shift = true;
+                    any_mod = true;
+                }
+                "cmd" | "command" | "win" | "super" | "meta" => {
+                    chord.cmd = true;
+                    any_mod = true;
+                }
+                other => return Err(format!("unknown modifier {other:?} in shortcut {text:?}")),
+            }
+        }
+
+        match key[0].to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => {
+                chord.code = KC_CTRL_R;
+                chord.modifier_only = true;
+            }
+            "opt" | "option" | "alt" => {
+                chord.code = KC_OPT_R;
+                chord.modifier_only = true;
+            }
+            "shift" => {
+                chord.code = KC_SHIFT_R;
+                chord.modifier_only = true;
+            }
+            "cmd" | "command" | "win" => {
+                chord.code = KC_CMD_R;
+                chord.modifier_only = true;
+            }
+            other => {
+                chord.code = parse_key(other)
+                    .ok_or_else(|| format!("unknown key {other:?} in shortcut {text:?}"))?;
+                if is_modifier(chord.code) {
+                    chord.modifier_only = true;
+                }
+            }
+        }
+
+        if !any_mod && !chord.modifier_only && !is_standalone_mouse(chord.code) {
+            if is_mouse(chord.code) {
+                return Err(format!(
+                    "{text:?} needs a modifier — bare left/right click would block normal clicking"
+                ));
+            }
+            return Err(format!(
+                "{text:?} needs a modifier (such as Ctrl+Opt+D), a single modifier key (such as RightOpt), or Mouse3/4/5"
+            ));
+        }
+        if chord.modifier_only && any_mod {
+            return Err(format!(
+                "{text:?} names a modifier both as a requirement and as the trigger key"
+            ));
+        }
+        Ok(chord)
+    }
+
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        if self.ctrl {
+            out.push_str("Ctrl+");
+        }
+        if self.opt {
+            out.push_str("Opt+");
+        }
+        if self.shift {
+            out.push_str("Shift+");
+        }
+        if self.cmd {
+            out.push_str("Cmd+");
+        }
+        out.push_str(&key_name(self.code));
+        out
+    }
+
+    pub fn config_string(&self) -> String {
+        self.describe().to_lowercase()
+    }
+
+    fn matches(&self, keys: &[bool; 256], mouse: &[bool; 8]) -> bool {
+        if self.ctrl && !(keys[KC_CTRL_L as usize] || keys[KC_CTRL_R as usize]) {
+            return false;
+        }
+        if self.opt && !(keys[KC_OPT_L as usize] || keys[KC_OPT_R as usize]) {
+            return false;
+        }
+        if self.shift && !(keys[KC_SHIFT_L as usize] || keys[KC_SHIFT_R as usize]) {
+            return false;
+        }
+        if self.cmd && !(keys[KC_CMD_L as usize] || keys[KC_CMD_R as usize]) {
+            return false;
+        }
+        if is_mouse(self.code) {
+            mouse[(self.code - MOUSE_BASE) as usize]
+        } else {
+            keys[(self.code & 0xff) as usize]
+        }
+    }
+
+    fn is_member(&self, code: u16) -> bool {
+        if code == self.code {
+            return true;
+        }
+        (self.ctrl && matches!(code, KC_CTRL_L | KC_CTRL_R))
+            || (self.opt && matches!(code, KC_OPT_L | KC_OPT_R))
+            || (self.shift && matches!(code, KC_SHIFT_L | KC_SHIFT_R))
+            || (self.cmd && matches!(code, KC_CMD_L | KC_CMD_R))
+    }
+
+    fn is_physically_held(&self) -> bool {
+        let key_down =
+            |kc: u16| CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc);
+        let btn_down = |code: u16| {
+            let btn = match code {
+                MOUSE1 => CGMouseButton::Left,
+                MOUSE2 => CGMouseButton::Right,
+                MOUSE3 => CGMouseButton::Center,
+                MOUSE4 => CGMouseButton(3),
+                MOUSE5 => CGMouseButton(4),
+                _ => return false,
+            };
+            CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, btn)
+        };
+        if self.ctrl && !(key_down(KC_CTRL_L) || key_down(KC_CTRL_R)) {
+            return false;
+        }
+        if self.opt && !(key_down(KC_OPT_L) || key_down(KC_OPT_R)) {
+            return false;
+        }
+        if self.shift && !(key_down(KC_SHIFT_L) || key_down(KC_SHIFT_R)) {
+            return false;
+        }
+        if self.cmd && !(key_down(KC_CMD_L) || key_down(KC_CMD_R)) {
+            return false;
+        }
+        if is_mouse(self.code) { btn_down(self.code) } else { key_down(self.code) }
+    }
+
+    fn any_member_physically_down(&self) -> bool {
+        let key_down =
+            |kc: u16| CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc);
+        let btn_down = |code: u16| {
+            let btn = match code {
+                MOUSE1 => CGMouseButton::Left,
+                MOUSE2 => CGMouseButton::Right,
+                MOUSE3 => CGMouseButton::Center,
+                MOUSE4 => CGMouseButton(3),
+                MOUSE5 => CGMouseButton(4),
+                _ => return false,
+            };
+            CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, btn)
+        };
+        if self.ctrl && (key_down(KC_CTRL_L) || key_down(KC_CTRL_R)) {
+            return true;
+        }
+        if self.opt && (key_down(KC_OPT_L) || key_down(KC_OPT_R)) {
+            return true;
+        }
+        if self.shift && (key_down(KC_SHIFT_L) || key_down(KC_SHIFT_R)) {
+            return true;
+        }
+        if self.cmd && (key_down(KC_CMD_L) || key_down(KC_CMD_R)) {
+            return true;
+        }
+        if is_mouse(self.code) { btn_down(self.code) } else { key_down(self.code) }
+    }
+
+    fn to_bits(self) -> u64 {
+        (self.code as u64)
+            | ((self.ctrl as u64) << 16)
+            | ((self.opt as u64) << 17)
+            | ((self.shift as u64) << 18)
+            | ((self.cmd as u64) << 19)
+            | ((self.modifier_only as u64) << 20)
+    }
+
+    fn from_bits(bits: u64) -> Chord {
+        Chord {
+            code: (bits & 0xFFFF) as u16,
+            ctrl: (bits & (1 << 16)) != 0,
+            opt: (bits & (1 << 17)) != 0,
+            shift: (bits & (1 << 18)) != 0,
+            cmd: (bits & (1 << 19)) != 0,
+            modifier_only: (bits & (1 << 20)) != 0,
+        }
+    }
+}
+
+fn parse_key(name: &str) -> Option<u16> {
+    let lower = name.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "a" => 0,
+        "s" => 1,
+        "d" => 2,
+        "f" => 3,
+        "h" => 4,
+        "g" => 5,
+        "z" => 6,
+        "x" => 7,
+        "c" => 8,
+        "v" => 9,
+        "b" => 11,
+        "q" => 12,
+        "w" => 13,
+        "e" => 14,
+        "r" => 15,
+        "y" => 16,
+        "t" => 17,
+        "1" => 18,
+        "2" => 19,
+        "3" => 20,
+        "4" => 21,
+        "6" => 22,
+        "5" => 23,
+        "=" | "equals" => 24,
+        "9" => 25,
+        "7" => 26,
+        "-" | "minus" => 27,
+        "8" => 28,
+        "0" => 29,
+        "]" | "rbracket" => 30,
+        "o" => 31,
+        "u" => 32,
+        "[" | "lbracket" => 33,
+        "i" => 34,
+        "p" => 35,
+        "enter" | "return" => 36,
+        "l" => 37,
+        "j" => 38,
+        "'" | "quote" => 39,
+        "k" => 40,
+        ";" | "semicolon" => 41,
+        "\\" | "backslash" => 42,
+        "," | "comma" => 43,
+        "/" | "slash" => 44,
+        "n" => 45,
+        "m" => 46,
+        "." | "period" => 47,
+        "tab" => 48,
+        "space" => 49,
+        "`" | "backtick" | "grave" => 50,
+        "backspace" | "delete" => 51,
+        "esc" | "escape" => KC_ESCAPE,
+        "rightcmd" | "rightwin" => KC_CMD_R,
+        "leftcmd" | "leftwin" => KC_CMD_L,
+        "leftshift" => KC_SHIFT_L,
+        "capslock" => 57,
+        "leftopt" | "leftalt" => KC_OPT_L,
+        "leftctrl" => KC_CTRL_L,
+        "rightshift" => KC_SHIFT_R,
+        "rightopt" | "rightalt" => KC_OPT_R,
+        "rightctrl" => KC_CTRL_R,
+        "f17" => 64,
+        "f18" => 79,
+        "f19" => 80,
+        "f20" => 90,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f3" => 99,
+        "f8" => 100,
+        "f9" => 101,
+        "f11" => 103,
+        "f13" => 105,
+        "f16" => 106,
+        "f14" => 107,
+        "f10" => 109,
+        "f12" => 111,
+        "f15" => 113,
+        "home" => 115,
+        "pageup" => 116,
+        "del" | "forwarddelete" => 117,
+        "f4" => 118,
+        "end" => 119,
+        "f2" => 120,
+        "pagedown" => 121,
+        "f1" => 122,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        "mouse1" | "mouseleft" | "m1" => MOUSE1,
+        "mouse2" | "mouseright" | "m2" => MOUSE2,
+        "mouse3" | "mousemiddle" | "m3" => MOUSE3,
+        "mouse4" | "xbutton1" | "m4" => MOUSE4,
+        "mouse5" | "xbutton2" | "m5" => MOUSE5,
+        _ => return None,
+    };
+    Some(code)
+}
+
+fn key_name(code: u16) -> String {
+    match code {
+        0 => "A",
+        1 => "S",
+        2 => "D",
+        3 => "F",
+        4 => "H",
+        5 => "G",
+        6 => "Z",
+        7 => "X",
+        8 => "C",
+        9 => "V",
+        11 => "B",
+        12 => "Q",
+        13 => "W",
+        14 => "E",
+        15 => "R",
+        16 => "Y",
+        17 => "T",
+        18 => "1",
+        19 => "2",
+        20 => "3",
+        21 => "4",
+        22 => "6",
+        23 => "5",
+        24 => "Equals",
+        25 => "9",
+        26 => "7",
+        27 => "Minus",
+        28 => "8",
+        29 => "0",
+        30 => "RBracket",
+        31 => "O",
+        32 => "U",
+        33 => "LBracket",
+        34 => "I",
+        35 => "P",
+        36 => "Enter",
+        37 => "L",
+        38 => "J",
+        39 => "Quote",
+        40 => "K",
+        41 => "Semicolon",
+        42 => "Backslash",
+        43 => "Comma",
+        44 => "Slash",
+        45 => "N",
+        46 => "M",
+        47 => "Period",
+        48 => "Tab",
+        49 => "Space",
+        50 => "Backtick",
+        51 => "Backspace",
+        KC_ESCAPE => "Esc",
+        KC_CMD_R => "RightCmd",
+        KC_CMD_L => "LeftCmd",
+        KC_SHIFT_L => "LeftShift",
+        57 => "CapsLock",
+        KC_OPT_L => "LeftOpt",
+        KC_CTRL_L => "LeftCtrl",
+        KC_SHIFT_R => "RightShift",
+        KC_OPT_R => "RightOpt",
+        KC_CTRL_R => "RightCtrl",
+        64 => "F17",
+        79 => "F18",
+        80 => "F19",
+        90 => "F20",
+        96 => "F5",
+        97 => "F6",
+        98 => "F7",
+        99 => "F3",
+        100 => "F8",
+        101 => "F9",
+        103 => "F11",
+        105 => "F13",
+        106 => "F16",
+        107 => "F14",
+        109 => "F10",
+        111 => "F12",
+        113 => "F15",
+        115 => "Home",
+        116 => "PageUp",
+        117 => "ForwardDelete",
+        118 => "F4",
+        119 => "End",
+        120 => "F2",
+        121 => "PageDown",
+        122 => "F1",
+        123 => "Left",
+        124 => "Right",
+        125 => "Down",
+        126 => "Up",
+        MOUSE1 => "Mouse1",
+        MOUSE2 => "Mouse2",
+        MOUSE3 => "Mouse3",
+        MOUSE4 => "Mouse4",
+        MOUSE5 => "Mouse5",
+        other => return format!("Key{other}"),
+    }
+    .to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Shortcut capture callback (used by Onboarding & Settings)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    Chord(Chord),
+    Cancelled,
+    NeedsModifier,
+}
+
+struct CaptureSlot {
+    on_done: Box<dyn FnOnce(CaptureOutcome) + Send>,
+    ctrl: bool,
+    opt: bool,
+    shift: bool,
+    cmd: bool,
+    lone_mod: u16,
+    busy: bool,
+    swallowed_keys: [bool; 256],
+    swallowed_mouse: [bool; 8],
+}
+
+// ---------------------------------------------------------------------------
+// Active CGEventTap + independent 200 ms watchdog
+// ---------------------------------------------------------------------------
+
+struct SharedState {
+    tx: Sender<Ptt>,
+    chord: AtomicU64,
+    paused: AtomicBool,
+    armed: AtomicBool,
+    tap_healthy: AtomicBool,
+    marker: i64,
+    inner: Mutex<TapInner>,
+    capture: Mutex<Option<CaptureSlot>>,
+}
+
+struct TapInner {
+    keys: [bool; 256],
+    mouse: [bool; 8],
+    active_chord: Option<Chord>,
+    need_release: Option<Chord>,
+    swallowed_key: Option<u16>,
+    swallowed_mouse: Option<u16>,
+}
+
+impl Default for TapInner {
+    fn default() -> TapInner {
+        TapInner {
+            keys: [false; 256],
+            mouse: [false; 8],
+            active_chord: None,
+            need_release: None,
+            swallowed_key: None,
+            swallowed_mouse: None,
+        }
+    }
+}
+
+struct TapContext {
+    shared: Arc<SharedState>,
+    tap_port: Mutex<Option<SendMachPort>>,
+}
+
+struct SendMachPort(CFRetained<CFMachPort>);
+unsafe impl Send for SendMachPort {}
+unsafe impl Sync for SendMachPort {}
+
+struct SendRunLoop(CFRetained<CFRunLoop>);
+unsafe impl Send for SendRunLoop {}
+unsafe impl Sync for SendRunLoop {}
+
+static ACTIVE_STATE: OnceLock<Mutex<Option<Arc<SharedState>>>> = OnceLock::new();
+
+fn active_slot() -> &'static Mutex<Option<Arc<SharedState>>> {
+    ACTIVE_STATE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_chord(chord: Chord) {
+    if let Ok(guard) = active_slot().lock()
+        && let Some(state) = guard.as_ref()
+    {
+        state.chord.store(chord.to_bits(), Ordering::Release);
+    }
+}
+
+pub fn set_paused(paused: bool) {
+    let state = active_slot().lock().ok().and_then(|g| g.clone());
+    let Some(state) = state else {
+        return;
+    };
+    if paused {
+        state.paused.store(true, Ordering::Release);
+        let was_armed = state.armed.swap(false, Ordering::AcqRel);
+        if let Ok(mut inner) = state.inner.lock() {
+            inner.keys = [false; 256];
+            inner.mouse = [false; 8];
+            inner.active_chord = None;
+            inner.swallowed_key = None;
+            inner.swallowed_mouse = None;
+        }
+        if was_armed {
+            let _ = state.tx.send(Ptt::Cancel);
+        }
+    } else {
+        if let Ok(mut inner) = state.inner.lock() {
+            inner.keys = [false; 256];
+            inner.mouse = [false; 8];
+            inner.active_chord = None;
+            inner.need_release = Some(Chord::from_bits(state.chord.load(Ordering::Acquire)));
+        }
+        state.armed.store(false, Ordering::Release);
+        state.paused.store(false, Ordering::Release);
+    }
+}
+
+pub fn is_tap_healthy() -> bool {
+    active_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.tap_healthy.load(Ordering::Acquire)))
+        .unwrap_or(false)
+}
+
+pub fn begin_capture(on_done: impl FnOnce(CaptureOutcome) + Send + 'static) -> bool {
+    let state = active_slot().lock().ok().and_then(|g| g.clone());
+    let Some(state) = state else {
+        return false;
+    };
+    if !state.tap_healthy.load(Ordering::Acquire) {
+        return false;
+    }
+    set_paused(true);
+    let key_down =
+        |kc: u16| CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc);
+    let slot = CaptureSlot {
+        on_done: Box::new(on_done),
+        ctrl: key_down(KC_CTRL_L) || key_down(KC_CTRL_R),
+        opt: key_down(KC_OPT_L) || key_down(KC_OPT_R),
+        shift: key_down(KC_SHIFT_L) || key_down(KC_SHIFT_R),
+        cmd: key_down(KC_CMD_L) || key_down(KC_CMD_R),
+        lone_mod: 0,
+        busy: false,
+        swallowed_keys: [false; 256],
+        swallowed_mouse: [false; 8],
+    };
+    if let Ok(mut cap) = state.capture.lock() {
+        *cap = Some(slot);
+        true
+    } else {
+        set_paused(false);
+        false
+    }
+}
+
+pub fn cancel_capture() {
+    let state = active_slot().lock().ok().and_then(|g| g.clone());
+    if let Some(state) = state {
+        if let Ok(mut cap) = state.capture.lock() {
+            *cap = None;
+        }
+        set_paused(false);
+    }
+}
+
+pub struct Hook {
+    run_loop: Option<SendRunLoop>,
+    handle: Option<JoinHandle<()>>,
+    shared: Arc<SharedState>,
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        if let Ok(mut g) = active_slot().lock()
+            && g.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.shared))
+        {
+            *g = None;
+        }
+        if let Some(rl) = self.run_loop.take() {
+            rl.0.stop();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn spawn(chord: Chord, tx: Sender<Ptt>) -> Result<Hook, String> {
+    let shared = Arc::new(SharedState {
+        tx,
+        chord: AtomicU64::new(chord.to_bits()),
+        paused: AtomicBool::new(false),
+        armed: AtomicBool::new(false),
+        tap_healthy: AtomicBool::new(false),
+        marker: inject::inject_marker(),
+        inner: Mutex::new(TapInner::default()),
+        capture: Mutex::new(None),
+    });
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<SendRunLoop, String>>();
+    let thread_shared = shared.clone();
+    let handle = thread::Builder::new()
+        .name(String::from("walkie-macos-tap"))
+        .spawn(move || run_tap_thread(thread_shared, ready_tx))
+        .map_err(|e| format!("could not start macOS shortcut thread: {e}"))?;
+
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(rl)) => {
+            if let Ok(mut g) = active_slot().lock() {
+                *g = Some(shared.clone());
+            }
+            Ok(Hook { run_loop: Some(rl), handle: Some(handle), shared })
+        }
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => Err(String::from("macOS shortcut event tap did not start within 5 s")),
+    }
+}
+
+fn event_mask() -> CGEventMask {
+    let bit = |t: CGEventType| -> CGEventMask { 1u64 << (t.0 as u64) };
+    bit(CGEventType::KeyDown)
+        | bit(CGEventType::KeyUp)
+        | bit(CGEventType::FlagsChanged)
+        | bit(CGEventType::LeftMouseDown)
+        | bit(CGEventType::LeftMouseUp)
+        | bit(CGEventType::RightMouseDown)
+        | bit(CGEventType::RightMouseUp)
+        | bit(CGEventType::OtherMouseDown)
+        | bit(CGEventType::OtherMouseUp)
+}
+
+fn run_tap_thread(shared: Arc<SharedState>, ready: Sender<Result<SendRunLoop, String>>) {
+    let ctx = Box::new(TapContext {
+        shared: shared.clone(),
+        tap_port: Mutex::new(None),
+    });
+    let ctx_ptr = Box::into_raw(ctx);
+
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            event_mask(),
+            Some(tap_callback),
+            ctx_ptr as *mut c_void,
+        )
+    };
+    let Some(port) = port else {
+        unsafe { drop(Box::from_raw(ctx_ptr)) };
+        let _ = ready.send(Err(String::from(
+            "could not install macOS global shortcut tap (grant Accessibility in System Settings)",
+        )));
+        return;
+    };
+
+    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
+        unsafe { drop(Box::from_raw(ctx_ptr)) };
+        let _ = ready.send(Err(String::from("could not create CFRunLoopSource for event tap")));
+        return;
+    };
+    let Some(run_loop) = CFRunLoop::current() else {
+        unsafe { drop(Box::from_raw(ctx_ptr)) };
+        let _ = ready.send(Err(String::from("could not acquire CFRunLoop")));
+        return;
+    };
+
+    if let Ok(mut guard) = unsafe { (*ctx_ptr).tap_port.lock() } {
+        *guard = Some(SendMachPort(port.clone()));
+    }
+    unsafe {
+        run_loop.add_source(Some(&source), kCFRunLoopCommonModes);
+        CGEvent::tap_enable(&port, true);
+    }
+
+    // Independent 200 ms watchdog timer for tap health, missed releases (including
+    // mouse buttons via CGEventSourceButtonState), and Secure Event Input.
+    let mut timer_ctx = objc2_core_foundation::CFRunLoopTimerContext {
+        version: 0,
+        info: ctx_ptr as *mut c_void,
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    let timer = unsafe {
+        CFRunLoopTimer::new(
+            None,
+            objc2_core_foundation::CFAbsoluteTimeGetCurrent() + 0.2,
+            0.2,
+            0,
+            0,
+            Some(watchdog_callback),
+            &mut timer_ctx,
+        )
+    };
+    if let Some(ref t) = timer {
+        unsafe { run_loop.add_timer(Some(t), kCFRunLoopCommonModes) };
+    }
+
+    shared.tap_healthy.store(true, Ordering::Release);
+    let _ = ready.send(Ok(SendRunLoop(run_loop.clone())));
+
+    CFRunLoop::run();
+
+    // Clean teardown: invalidate timer & tap before dropping `ctx_ptr`.
+    shared.tap_healthy.store(false, Ordering::Release);
+    if let Some(t) = timer {
+        t.invalidate();
+    }
+    CGEvent::tap_enable(&port, false);
+    CFMachPort::invalidate(&port);
+    if let Ok(mut guard) = unsafe { (*ctx_ptr).tap_port.lock() } {
+        *guard = None;
+    }
+    unsafe { drop(Box::from_raw(ctx_ptr)) };
+}
+
+unsafe extern "C-unwind" fn watchdog_callback(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
+    if info.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(info as *const TapContext) };
+    let shared = &ctx.shared;
+
+    let tap_enabled = ctx
+        .tap_port
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|p| CGEvent::tap_is_enabled(&p.0)))
+        .unwrap_or(false);
+    shared.tap_healthy.store(tap_enabled, Ordering::Release);
+
+    // Clear `need_release` only once all chord keys & mouse buttons are physically released.
+    if let Ok(mut inner) = shared.inner.lock() {
+        if let Some(wait_chord) = inner.need_release
+            && !wait_chord.any_member_physically_down()
+        {
+            inner.need_release = None;
+        }
+    }
+
+    if !shared.armed.load(Ordering::Acquire) {
+        return;
+    }
+
+    let active_chord = shared
+        .inner
+        .lock()
+        .ok()
+        .and_then(|i| i.active_chord)
+        .unwrap_or_else(|| Chord::from_bits(shared.chord.load(Ordering::Acquire)));
+
+    let secure = inject::is_secure_input_enabled();
+    let still_held = active_chord.is_physically_held();
+
+    if !tap_enabled || secure {
+        cancel_active_hold(shared, Some(active_chord));
+    } else if !still_held {
+        // Missed key-up or mouse-up event while armed: cleanly end the hold.
+        if shared.armed.swap(false, Ordering::AcqRel) {
+            if let Ok(mut inner) = shared.inner.lock() {
+                inner.keys = [false; 256];
+                inner.mouse = [false; 8];
+                inner.active_chord = None;
+                inner.swallowed_key = None;
+                inner.swallowed_mouse = None;
+            }
+            let _ = shared.tx.send(Ptt::Up);
+        }
+    }
+}
+
+fn cancel_active_hold(shared: &SharedState, require_release: Option<Chord>) {
+    let was_armed = shared.armed.swap(false, Ordering::AcqRel);
+    if let Ok(mut inner) = shared.inner.lock() {
+        inner.keys = [false; 256];
+        inner.mouse = [false; 8];
+        inner.active_chord = None;
+        inner.need_release = require_release;
+        inner.swallowed_key = None;
+        inner.swallowed_mouse = None;
+    }
+    if was_armed {
+        let _ = shared.tx.send(Ptt::Cancel);
+    }
+}
+
+unsafe extern "C-unwind" fn tap_callback(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    user_info: *mut c_void,
+) -> *mut CGEvent {
+    if user_info.is_null() {
+        return event.as_ptr();
+    }
+    let ctx = unsafe { &*(user_info as *const TapContext) };
+    let shared = &ctx.shared;
+
+    // Handle macOS tap disablement (timeout or permission/user disable).
+    if kind == CGEventType::TapDisabledByTimeout {
+        let active = shared.inner.lock().ok().and_then(|i| i.active_chord);
+        cancel_active_hold(shared, active);
+        if let Ok(guard) = ctx.tap_port.lock()
+            && let Some(port) = guard.as_ref()
+        {
+            CGEvent::tap_enable(&port.0, true);
+            shared.tap_healthy.store(CGEvent::tap_is_enabled(&port.0), Ordering::Release);
+        }
+        return event.as_ptr();
+    }
+    if kind == CGEventType::TapDisabledByUserInput {
+        shared.tap_healthy.store(false, Ordering::Release);
+        let active = shared.inner.lock().ok().and_then(|i| i.active_chord);
+        cancel_active_hold(shared, active);
+        return event.as_ptr();
+    }
+
+    let ev_ref = unsafe { event.as_ref() };
+
+    // Ignore our own synthetic Unicode events.
+    if CGEvent::integer_value_field(Some(ev_ref), CGEventField::EventSourceUserData) == shared.marker
+    {
+        return event.as_ptr();
+    }
+
+    let Some((code, pressed, is_repeat)) = decode_event(kind, ev_ref) else {
+        return event.as_ptr();
+    };
+
+    // Route to interactive shortcut capture if active.
+    if let Some(swallow) = handle_capture(shared, code, pressed) {
+        return if swallow { std::ptr::null_mut() } else { event.as_ptr() };
+    }
+
+    if shared.paused.load(Ordering::Acquire) {
+        return event.as_ptr();
+    }
+
+    let configured = Chord::from_bits(shared.chord.load(Ordering::Acquire));
+    let (ptt, swallow) = {
+        let Ok(mut inner) = shared.inner.lock() else {
+            return event.as_ptr();
+        };
+
+        // Update state arrays.
+        if is_mouse(code) {
+            inner.mouse[(code - MOUSE_BASE) as usize] = pressed;
+        } else {
+            inner.keys[(code & 0xff) as usize] = pressed;
+        }
+
+        // Wait for clean physical release after interruption before allowing rearm.
+        if let Some(wait_chord) = inner.need_release {
+            if !pressed && !wait_chord.any_member_physically_down() {
+                inner.need_release = None;
+            } else {
+                return event.as_ptr();
+            }
+        }
+
+        let mut ptt: Option<Ptt> = None;
+        let mut swallow = false;
+
+        if pressed {
+            let currently_armed = shared.armed.load(Ordering::Acquire);
+            if !currently_armed && configured.matches(&inner.keys, &inner.mouse) {
+                // Reconcile physical modifiers so stale keys cannot misfire.
+                if configured.is_physically_held() {
+                    inner.active_chord = Some(configured);
+                    shared.armed.store(true, Ordering::Release);
+                    ptt = Some(Ptt::Down);
+                    if !is_modifier(code) && code == configured.code {
+                        if is_mouse(code) {
+                            inner.swallowed_mouse = Some(code);
+                        } else {
+                            inner.swallowed_key = Some(code);
+                        }
+                        swallow = true;
+                    }
+                } else {
+                    // Clear stale state.
+                    inner.keys = [false; 256];
+                    inner.mouse = [false; 8];
+                }
+            } else if currently_armed && is_repeat && inner.swallowed_key == Some(code) {
+                swallow = true;
+            }
+        } else {
+            let active = inner.active_chord.unwrap_or(configured);
+            if shared.armed.load(Ordering::Acquire) && active.is_member(code) {
+                inner.active_chord = None;
+                shared.armed.store(false, Ordering::Release);
+                ptt = Some(Ptt::Up);
+            }
+            if is_mouse(code) && inner.swallowed_mouse == Some(code) {
+                inner.swallowed_mouse = None;
+                swallow = true;
+            } else if !is_mouse(code) && inner.swallowed_key == Some(code) {
+                inner.swallowed_key = None;
+                swallow = true;
+            }
+        }
+        (ptt, swallow)
+    };
+
+    if let Some(ev) = ptt {
+        let _ = shared.tx.send(ev);
+    }
+    if swallow { std::ptr::null_mut() } else { event.as_ptr() }
+}
+
+fn decode_event(kind: CGEventType, ev: &CGEvent) -> Option<(u16, bool, bool)> {
+    match kind {
+        CGEventType::KeyDown => {
+            let kc =
+                CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
+            let repeat =
+                CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventAutorepeat) != 0;
+            Some((kc, true, repeat))
+        }
+        CGEventType::KeyUp => {
+            let kc =
+                CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
+            Some((kc, false, false))
+        }
+        CGEventType::FlagsChanged => {
+            let kc =
+                CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
+            if !is_modifier(kc) {
+                return None;
+            }
+            let pressed =
+                CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc);
+            Some((kc, pressed, false))
+        }
+        CGEventType::LeftMouseDown => Some((MOUSE1, true, false)),
+        CGEventType::LeftMouseUp => Some((MOUSE1, false, false)),
+        CGEventType::RightMouseDown => Some((MOUSE2, true, false)),
+        CGEventType::RightMouseUp => Some((MOUSE2, false, false)),
+        CGEventType::OtherMouseDown => {
+            let btn = CGEvent::integer_value_field(Some(ev), CGEventField::MouseEventButtonNumber);
+            mouse_code_for_button(btn).map(|c| (c, true, false))
+        }
+        CGEventType::OtherMouseUp => {
+            let btn = CGEvent::integer_value_field(Some(ev), CGEventField::MouseEventButtonNumber);
+            mouse_code_for_button(btn).map(|c| (c, false, false))
+        }
+        _ => None,
+    }
+}
+
+fn mouse_code_for_button(btn: i64) -> Option<u16> {
+    match btn {
+        0 => Some(MOUSE1),
+        1 => Some(MOUSE2),
+        2 => Some(MOUSE3),
+        3 => Some(MOUSE4),
+        4 => Some(MOUSE5),
+        _ => None,
+    }
+}
+
+fn handle_capture(shared: &SharedState, code: u16, pressed: bool) -> Option<bool> {
+    let mut done_cb: Option<(Box<dyn FnOnce(CaptureOutcome) + Send>, CaptureOutcome)> = None;
+    let swallow = {
+        let mut guard = shared.capture.lock().ok()?;
+        let cap = guard.as_mut()?;
+
+        let mut finish_outcome: Option<CaptureOutcome> = None;
+        let swallow;
+
+        if is_mouse(code) {
+            let idx = (code - MOUSE_BASE) as usize;
+            if pressed {
+                let any_mod = cap.ctrl || cap.opt || cap.shift || cap.cmd;
+                if !any_mod && !is_standalone_mouse(code) {
+                    // Let bare left/right clicks pass through so Cancel/Close buttons work.
+                    swallow = false;
+                } else {
+                    cap.busy = true;
+                    cap.swallowed_mouse[idx] = true;
+                    finish_outcome = Some(CaptureOutcome::Chord(Chord {
+                        ctrl: cap.ctrl,
+                        opt: cap.opt,
+                        shift: cap.shift,
+                        cmd: cap.cmd,
+                        code,
+                        modifier_only: false,
+                    }));
+                    swallow = true;
+                }
+            } else {
+                swallow = cap.swallowed_mouse[idx];
+                cap.swallowed_mouse[idx] = false;
+            }
+        } else {
+            let idx = (code & 0xff) as usize;
+            if pressed {
+                if code == KC_ESCAPE {
+                    cap.swallowed_keys[idx] = true;
+                    finish_outcome = Some(CaptureOutcome::Cancelled);
+                    swallow = true;
+                } else if is_modifier(code) {
+                    match code {
+                        KC_CTRL_L | KC_CTRL_R => cap.ctrl = true,
+                        KC_OPT_L | KC_OPT_R => cap.opt = true,
+                        KC_SHIFT_L | KC_SHIFT_R => cap.shift = true,
+                        KC_CMD_L | KC_CMD_R => cap.cmd = true,
+                        _ => {}
+                    }
+                    if is_right_modifier(code) && !cap.busy {
+                        cap.lone_mod = code;
+                    } else {
+                        cap.busy = true;
+                    }
+                    swallow = false; // Pass modifier FlagsChanged through so OS stays synced.
+                } else {
+                    cap.busy = true;
+                    cap.swallowed_keys[idx] = true;
+                    let chord = Chord {
+                        ctrl: cap.ctrl,
+                        opt: cap.opt,
+                        shift: cap.shift,
+                        cmd: cap.cmd,
+                        code,
+                        modifier_only: false,
+                    };
+                    finish_outcome = Some(if chord.ctrl || chord.opt || chord.shift || chord.cmd {
+                        CaptureOutcome::Chord(chord)
+                    } else {
+                        CaptureOutcome::NeedsModifier
+                    });
+                    swallow = true;
+                }
+            } else {
+                if is_modifier(code) {
+                    match code {
+                        KC_CTRL_L | KC_CTRL_R => cap.ctrl = false,
+                        KC_OPT_L | KC_OPT_R => cap.opt = false,
+                        KC_SHIFT_L | KC_SHIFT_R => cap.shift = false,
+                        KC_CMD_L | KC_CMD_R => cap.cmd = false,
+                        _ => {}
+                    }
+                    if code == cap.lone_mod && !cap.busy {
+                        finish_outcome = Some(CaptureOutcome::Chord(Chord {
+                            ctrl: false,
+                            opt: false,
+                            shift: false,
+                            cmd: false,
+                            code,
+                            modifier_only: true,
+                        }));
+                    }
+                    swallow = false;
+                } else {
+                    swallow = cap.swallowed_keys[idx];
+                    cap.swallowed_keys[idx] = false;
+                }
+            }
+        }
+
+        if let Some(outcome) = finish_outcome {
+            if let Some(taken) = guard.take() {
+                done_cb = Some((taken.on_done, outcome));
+            }
+        }
+        swallow
+    };
+
+    if let Some((cb, outcome)) = done_cb {
+        set_paused(false);
+        cb(outcome);
+    }
+    Some(swallow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_and_common_macos_chords_parse_and_round_trip() {
+        let specs = [
+            "ctrl+opt+d",
+            "opt+space",
+            "cmd+shift+f9",
+            "rightopt",
+            "rightcmd",
+            "mouse3",
+            "mouse4",
+            "mouse5",
+            "ctrl+mouse1",
+            "opt+mouse2",
+            "ctrl+backtick",
+            "cmd+left",
+        ];
+        for s in specs {
+            let c = Chord::parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+            let again = Chord::parse(&c.config_string())
+                .unwrap_or_else(|e| panic!("round-trip {s} -> {}: {e}", c.config_string()));
+            assert_eq!(c, again);
+            assert_eq!(Chord::from_bits(c.to_bits()), c);
+        }
+    }
+
+    #[test]
+    fn bare_keys_and_primary_mouse_buttons_are_rejected() {
+        assert!(Chord::parse("d").is_err());
+        assert!(Chord::parse("mouse1").is_err());
+        assert!(Chord::parse("mouse2").is_err());
+        assert!(Chord::parse("ctrl+rightopt").is_err());
+    }
+}

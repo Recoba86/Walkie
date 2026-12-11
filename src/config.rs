@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The config file: one JSON object under the platform app-data folder
+// (`%APPDATA%\Walkie\config.json` on Windows,
+// `~/Library/Application Support/Walkie/config.json` on macOS).
+//
+// The language is no longer a setting. A person speaks the language they are
+// speaking, and the audio says which one it was; what the file remembers is the
+// model that wrote the last sentence, so the next hold starts there and a switch
+// is only needed when the language changes.
+//
+// A corrupt file is never fatal: it is moved aside to `config.bad.json`, defaults
+// are used, and the caller is told once.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// The model file the last sentence was written with (`en-fa.tzf`, `zh.tzf`).
+    /// `None` until something has been said, or when that file is gone.
+    pub start_pack: Option<String>,
+    pub chord: String,
+    /// Input device picked by part of its name; `None` is the system default.
+    pub device: Option<String>,
+    pub beam: usize,
+    pub blocks_ms: usize,
+    /// 0 means "decide from the core count".
+    pub threads: usize,
+    pub max_hold_s: f64,
+    /// `"realtime"`: draw the live preview while the chord is held.
+    /// `"release"`: nothing on screen until the text is typed.
+    pub mode: String,
+    /// Trailing space after the committed text (§8.5, default on for prose).
+    pub trailing_space: bool,
+    /// Mirror of the OS login-item value; the OS registry/service is the source of truth.
+    pub autostart: bool,
+    /// Set to `true` only after the user explicitly confirms or records their
+    /// shortcut during first-run setup; preserved across `--background` launches.
+    pub onboarding_done: bool,
+}
+
+pub fn default_chord() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "ctrl+opt+d"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl+alt+d"
+    }
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            start_pack: None,
+            chord: String::from(default_chord()),
+            device: None,
+            beam: 4,
+            blocks_ms: 20,
+            threads: 0,
+            max_hold_s: 180.0,
+            mode: String::from("realtime"),
+            trailing_space: true,
+            autostart: false,
+            onboarding_done: false,
+        }
+    }
+}
+
+impl Config {
+    /// Live preview on (the `realtime` mode) or off (the `release` mode).
+    pub fn is_realtime(&self) -> bool {
+        !self.mode.eq_ignore_ascii_case("release")
+    }
+
+    pub fn set_realtime(&mut self, on: bool) {
+        self.mode = String::from(if on { "realtime" } else { "release" });
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.is_realtime() {
+            "realtime (live preview while speaking)"
+        } else {
+            "release (nothing shown while speaking)"
+        }
+    }
+}
+
+/// Platform app-data directory:
+/// - Windows: `%APPDATA%\Walkie` (or beside the exe if APPDATA is unset)
+/// - macOS: `~/Library/Application Support/Walkie`
+/// - Other Unix: `$XDG_CONFIG_HOME/walkie` or `~/.local/share/walkie`
+pub fn data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Path::new(&appdata).join("Walkie");
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            return parent.to_path_buf();
+        }
+        PathBuf::from(".")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Path::new(&home)
+                .join("Library")
+                .join("Application Support")
+                .join("Walkie");
+        }
+        PathBuf::from("Walkie")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return Path::new(&xdg).join("walkie");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return Path::new(&home).join(".local").join("share").join("walkie");
+        }
+        PathBuf::from("walkie")
+    }
+}
+
+/// Path to `config.json`.
+pub fn path() -> PathBuf {
+    data_dir().join("config.json")
+}
+
+/// Result of loading `config.json`.
+pub struct LoadedConfig {
+    pub config: Config,
+    /// `true` when no `config.json` existed before this launch (triggers first-run setup).
+    pub first_run: bool,
+    /// Optional one-time notice for the user (e.g. corrupt JSON moved aside).
+    pub note: Option<String>,
+}
+
+/// The product was named TinyPTT before. A config written under the old name is
+/// taken over once, so a rename does not look like a first run and lose the
+/// user's settings.
+fn adopt_old_folder(path: &Path) {
+    const OLD: &str = "TinyPTT";
+    if path.exists() {
+        return;
+    }
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let Some(old_dir) = dir.parent().map(|p| p.join(OLD)) else {
+        return;
+    };
+    let old_cfg = old_dir.join("config.json");
+    if !old_cfg.exists() {
+        return;
+    }
+    if !dir.exists() && fs::rename(&old_dir, dir).is_ok() {
+        return;
+    }
+    // Target directory already exists (e.g., created for models): migrate the file directly.
+    if fs::create_dir_all(dir).is_ok() {
+        if fs::rename(&old_cfg, path).is_err() {
+            let _ = fs::copy(&old_cfg, path);
+        }
+    }
+}
+
+fn sanitize(cfg: &mut Config) {
+    if cfg.beam == 0 {
+        cfg.beam = 4;
+    } else {
+        cfg.beam = cfg.beam.clamp(1, 32);
+    }
+    if cfg.blocks_ms == 0 {
+        cfg.blocks_ms = 20;
+    } else {
+        cfg.blocks_ms = cfg.blocks_ms.clamp(10, 1000);
+    }
+    if !cfg.max_hold_s.is_finite() || cfg.max_hold_s < 0.0 || cfg.max_hold_s > 3600.0 {
+        cfg.max_hold_s = 180.0;
+    }
+    if !cfg.mode.eq_ignore_ascii_case("realtime") && !cfg.mode.eq_ignore_ascii_case("release") {
+        cfg.set_realtime(true);
+    }
+}
+
+/// Load the file, falling back to defaults.
+pub fn load() -> (Config, Option<String>) {
+    let loaded = load_detailed();
+    (loaded.config, loaded.note)
+}
+
+pub fn load_detailed() -> LoadedConfig {
+    let path = path();
+    load_from(&path)
+}
+
+fn load_from(path: &Path) -> LoadedConfig {
+    adopt_old_folder(path);
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LoadedConfig { config: Config::default(), first_run: true, note: None };
+        }
+        Err(e) => {
+            return LoadedConfig {
+                config: Config::default(),
+                first_run: false,
+                note: Some(format!("could not read {}: {e}", path.display())),
+            };
+        }
+    };
+    match serde_json::from_str::<Config>(&text) {
+        Ok(mut cfg) => {
+            sanitize(&mut cfg);
+            LoadedConfig { config: cfg, first_run: false, note: None }
+        }
+        Err(e) => {
+            let backup = path.with_file_name("config.bad.json");
+            let note = match fs::rename(path, &backup) {
+                Ok(()) => format!(
+                    "{} was not valid JSON ({e}); it was moved to {} and defaults are in use",
+                    path.display(),
+                    backup.display()
+                ),
+                Err(be) => format!(
+                    "{} was not valid JSON ({e}); could not back it up to {} ({be}), defaults are in use",
+                    path.display(),
+                    backup.display()
+                ),
+            };
+            LoadedConfig { config: Config::default(), first_run: false, note: Some(note) }
+        }
+    }
+}
+
+pub fn save(cfg: &Config) -> Result<(), String> {
+    save_to(&path(), cfg)
+}
+
+fn save_to(path: &Path, cfg: &Config) -> Result<(), String> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    }
+    let json =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("could not encode config: {e}"))?;
+    // Write beside the target and rename, so a crash cannot leave half a file.
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not replace {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("walkie-cfg-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn defaults_are_the_chord_the_preview_and_no_language_yet() {
+        let cfg = Config::default();
+        assert_eq!(cfg.chord, default_chord());
+        assert!(!cfg.autostart);
+        assert!(cfg.is_realtime());
+        assert_eq!(cfg.start_pack, None);
+    }
+
+    #[test]
+    fn the_mode_is_realtime_unless_it_says_release() {
+        let cfg = Config::default();
+        assert!(cfg.is_realtime());
+        let off = Config { mode: String::from("release"), ..Config::default() };
+        assert!(!off.is_realtime());
+        assert_eq!(off.mode_label(), "release (nothing shown while speaking)");
+    }
+
+    #[test]
+    fn a_partial_file_keeps_defaults_for_missing_fields() {
+        let cfg: Config = serde_json::from_str(r#"{"chord":"rightctrl"}"#).expect("parses");
+        assert_eq!(cfg.chord, "rightctrl");
+        assert_eq!(cfg.beam, 4);
+        assert_eq!(cfg.start_pack, None);
+    }
+
+    /// The file written before the language became automatic still loads: the old
+    /// `langs` key is not a field any more, and must not make the file invalid.
+    #[test]
+    fn an_older_file_with_a_language_list_still_loads() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"langs":["en"],"mode":"release"}"#).expect("parses");
+        assert!(!cfg.is_realtime());
+        assert_eq!(cfg.chord, default_chord());
+    }
+
+    #[test]
+    fn save_to_and_load_from_round_trip_and_sanitize_bounds() {
+        let root = unique_temp_dir("roundtrip");
+        let cfg_path = root.join("Walkie").join("config.json");
+        let first = load_from(&cfg_path);
+        assert!(first.first_run);
+        assert!(first.note.is_none());
+
+        let mut cfg = Config::default();
+        cfg.chord = String::from("shift+f9");
+        save_to(&cfg_path, &cfg).expect("save");
+        let loaded = load_from(&cfg_path);
+        assert!(!loaded.first_run);
+        assert_eq!(loaded.config.chord, "shift+f9");
+
+        // Out-of-bounds numbers are sanitized instead of disabling the hold cap or OOMing.
+        fs::write(&cfg_path, r#"{"beam":0,"blocks_ms":999999,"max_hold_s":-5.0}"#).expect("write");
+        let sanitized = load_from(&cfg_path);
+        assert_eq!(sanitized.config.beam, 4);
+        assert_eq!(sanitized.config.blocks_ms, 1000);
+        assert_eq!(sanitized.config.max_hold_s, 180.0);
+
+        // Corrupt JSON is moved aside to config.bad.json with a notice.
+        fs::write(&cfg_path, "{broken").expect("write");
+        let corrupt = load_from(&cfg_path);
+        assert!(corrupt.note.is_some());
+        assert!(cfg_path.with_file_name("config.bad.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_old_folder_migrates_even_when_target_dir_exists() {
+        let root = unique_temp_dir("adopt");
+        let old_dir = root.join("TinyPTT");
+        let new_dir = root.join("Walkie");
+        fs::create_dir_all(&old_dir).expect("old");
+        fs::create_dir_all(new_dir.join("models")).expect("new models");
+        fs::write(old_dir.join("config.json"), r#"{"chord":"rightctrl"}"#).expect("old cfg");
+
+        let loaded = load_from(&new_dir.join("config.json"));
+        assert!(!loaded.first_run);
+        assert_eq!(loaded.config.chord, "rightctrl");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

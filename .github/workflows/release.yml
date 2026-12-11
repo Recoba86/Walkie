@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary & run tests
+        run: |
+          cargo build --release --bin Walkie
+          cargo test --release --lib
+      - name: Fetch verified starter models
+        shell: pwsh
+        run: pwsh -File tools/fetch_models.ps1
+      - name: Package Windows ZIP
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:TAG_NAME
+          $stage = "dist/Walkie-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path "$stage/models" | Out-Null
+          Copy-Item "target/release/Walkie.exe" "$stage/"
+          Copy-Item "models/en-fa.tzf", "models/silero_vad.onnx", "models/tinylid.bin" "$stage/models/"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Walkie-$tag-windows-x64.zip" -Force
+          Get-Item "dist/Walkie-$tag-windows-x64.zip" | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/Walkie-*-windows-x64.zip
+
+  build-macos-arm64:
+    name: Build macOS ARM64
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run library tests
+        run: cargo test --release --lib
+      - name: Import Developer ID certificate (optional)
+        if: ${{ secrets.APPLE_CERT_BASE64 != '' && secrets.APPLE_CERT_PASSWORD != '' }}
+        env:
+          APPLE_CERT_BASE64: ${{ secrets.APPLE_CERT_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/walkie-signing.keychain-db"
+          security create-keychain -p "temp-keychain-pass" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "temp-keychain-pass" "$KEYCHAIN"
+          echo "$APPLE_CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12"
+      - name: Build and package macOS ARM64 .app, .zip, and .dmg
+        env:
+          VERSION: ${{ github.event.inputs.tag || github.ref_name }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash tools/bundle-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            dist/Walkie-*-macos-arm64.dmg
+            dist/Walkie-*-macos-arm64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-macos-arm64]
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum Walkie-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## Walkie ${{ env.TAG_NAME }}
+
+          Hold-to-talk offline speech dictation for **Windows x64** and **macOS Apple Silicon (ARM64)** with bundled Persian/English ASR (`en-fa.tzf`), Silero VAD, and automatic spoken language detection (`tinylid.bin`).
+
+          ### Downloads
+          - **Windows (x64):** `Walkie-${{ env.TAG_NAME }}-windows-x64.zip` — extract and run `Walkie.exe` (keep the `models/` folder alongside `Walkie.exe`).
+          - **macOS (Apple Silicon, macOS 13+):** `Walkie-${{ env.TAG_NAME }}-macos-arm64.dmg` (or `.zip`) — drag `Walkie.app` to `Applications`.
+            - *Unsigned build note:* If macOS blocks first launch, right-click `Walkie.app` → **Open**, or run `xattr -cr /Applications/Walkie.app`.
+            - Grant **Microphone** and **Accessibility** permissions from Walkie's first-run setup window.
+
+          ### Highlights
+          - Fixed all 17 audited Windows & shared-core bugs (hook shutdown deadlock, GDI+ bitmap UAF, VAD/ASR directory coupling, SHA-256 verified downloads, SendInput modifier/surrogate/UIPI hardening, Uniscribe Persian RTL bidi fixes, Per-Monitor V2 DPI manifest, resampler `[-1, 1]` clamp, zero-alloc capture callback, config safety).
+          - Added native macOS Apple Silicon (`aarch64-apple-darwin`) port with AppKit menu bar UI, non-activating floating recording pill & CoreText RTL/LTR live preview, `CGEventTap` global shortcut with 200 ms watchdog, strict `AXUIElement` focus-validated Unicode typing, and first-launch shortcut onboarding.
+
+          Checksums are included in `SHA256SUMS.txt`.
+          EOF
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+            gh release edit "$TAG_NAME" --notes-file release-notes.md
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --title "Walkie $TAG_NAME" \
+              --notes-file release-notes.md
+          fi

@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The push-to-talk chord: install `WH_KEYBOARD_LL` on a thread that pumps
+// messages, match a held chord, and report one Down when the chord completes and
+// one Up when any member of it is released.
+//
+// Why a low-level hook and not `RegisterHotKey`: the hotkey API reports the press
+// only, and push-to-talk is defined by the release. §7.1 of the specification has
+// the comparison; this is the chosen mechanism.
+//
+// Rules from §7.2 that are implemented here:
+//   * injected events are ignored (`LLKHF_INJECTED`, `LLKHF_LOWER_IL_INJECTED`),
+//     so our own `SendInput` text can never re-trigger the chord;
+//   * auto-repeat is deduplicated by the armed flag, so holding the chord posts
+//     exactly one Down;
+//   * Up is emitted on the first member released, not on the trigger key, so
+//     releasing Ctrl before D still ends the utterance.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::OnceLock;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+};
+
+pub use crate::app::Ptt;
+
+/// Virtual-key codes this module cares about by name.
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+const VK_LSHIFT: u16 = 0xA0;
+const VK_RSHIFT: u16 = 0xA1;
+const VK_LCONTROL: u16 = 0xA2;
+const VK_RCONTROL: u16 = 0xA3;
+const VK_LMENU: u16 = 0xA4;
+const VK_RMENU: u16 = 0xA5;
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+
+// Mouse buttons carry virtual-key codes too, so one chord type and one `down`
+// array serve both the keyboard hook and the mouse hook.
+const VK_LBUTTON: u16 = 0x01;
+const VK_RBUTTON: u16 = 0x02;
+const VK_MBUTTON: u16 = 0x04;
+const VK_XBUTTON1: u16 = 0x05;
+const VK_XBUTTON2: u16 = 0x06;
+
+/// Is this virtual key a mouse button?
+pub fn is_mouse(vk: u16) -> bool {
+    matches!(vk, VK_LBUTTON | VK_RBUTTON | VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2)
+}
+
+/// Mouse buttons that may act as a standalone push-to-talk trigger without a
+/// keyboard modifier. Left and right click (`Mouse1`, `Mouse2`) always require a
+/// modifier so they cannot lock the user out of clicking Windows UI.
+pub fn is_standalone_mouse(vk: u16) -> bool {
+    matches!(vk, VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2)
+}
+
+/// A held chord: the modifiers that must be down plus the trigger key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub vk: u16,
+    /// `vk` is itself a modifier (the modifier-only "hold Right Ctrl" mode).
+    pub modifier_only: bool,
+}
+
+impl Chord {
+    /// `ctrl+alt+d`, `rightctrl`, `shift+f9` — the same syntax the specification's
+    /// settings dialog speaks.
+    pub fn parse(text: &str) -> Result<Chord, String> {
+        let mut chord =
+            Chord { ctrl: false, alt: false, shift: false, win: false, vk: 0, modifier_only: false };
+        if text.trim().ends_with('+') {
+            return Err(format!("{text:?} ends with '+' and names no trigger key"));
+        }
+        let parts: Vec<&str> = text.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return Err(String::from("the chord is empty"));
+        }
+        let (mods, key) = parts.split_at(parts.len() - 1);
+        let mut any_modifier = false;
+        for m in mods {
+            match m.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => {
+                    chord.ctrl = true;
+                    any_modifier = true;
+                }
+                "alt" | "menu" => {
+                    chord.alt = true;
+                    any_modifier = true;
+                }
+                "shift" => {
+                    chord.shift = true;
+                    any_modifier = true;
+                }
+                "win" | "super" | "meta" | "cmd" => {
+                    chord.win = true;
+                    any_modifier = true;
+                }
+                other => return Err(format!("unknown modifier {other:?} in chord {text:?}")),
+            }
+        }
+
+        // The last part is the trigger key. A modifier name there means the
+        // modifier-only mode, which is the zero-leak alternative in §7.3.
+        match key[0].to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => {
+                chord.vk = VK_RCONTROL;
+                chord.modifier_only = true;
+            }
+            "alt" => {
+                chord.vk = VK_RMENU;
+                chord.modifier_only = true;
+            }
+            "shift" => {
+                chord.vk = VK_RSHIFT;
+                chord.modifier_only = true;
+            }
+            "win" => {
+                chord.vk = VK_RWIN;
+                chord.modifier_only = true;
+            }
+            other => {
+                chord.vk = parse_key(other)
+                    .ok_or_else(|| format!("unknown key {other:?} in chord {text:?}"))?;
+                if chord.vk == 0 {
+                    return Err(String::from("the trigger key is empty"));
+                }
+                // `rightctrl` (and the other left/right names) is the modifier-only
+                // mode, not a key that needs a modifier beside it.
+                if is_modifier(chord.vk) {
+                    chord.modifier_only = true;
+                }
+            }
+        }
+
+        // Middle/side mouse buttons are not typing or primary click buttons, so
+        // they need no modifier beside them. Left/right click still require a
+        // modifier so they never swallow normal clicking across Windows.
+        if !any_modifier && !chord.modifier_only && !is_standalone_mouse(chord.vk) {
+            if is_mouse(chord.vk) {
+                return Err(format!(
+                    "{text:?} needs a modifier — bare left/right click would block normal clicking; \
+                     use ctrl+{text}, a side button such as mouse5, or a keyboard chord"
+                ));
+            }
+            return Err(format!(
+                "{text:?} has no modifier — a bare key would dictate while typing; \
+                 use ctrl+alt+d, a modifier-only chord such as rightctrl, or a mouse \
+                 button such as mouse5"
+            ));
+        }
+        if chord.modifier_only && any_modifier {
+            return Err(format!(
+                "{text:?} names a modifier as its key and also as a requirement"
+            ));
+        }
+        Ok(chord)
+    }
+
+    /// Is the whole chord down?
+    fn matches(&self, down: &[bool; 256]) -> bool {
+        let held = |generic: u16, left: u16, right: u16| {
+            down[generic as usize] || down[left as usize] || down[right as usize]
+        };
+        if self.ctrl && !held(VK_CONTROL, VK_LCONTROL, VK_RCONTROL) {
+            return false;
+        }
+        if self.alt && !held(VK_MENU, VK_LMENU, VK_RMENU) {
+            return false;
+        }
+        if self.shift && !held(VK_SHIFT, VK_LSHIFT, VK_RSHIFT) {
+            return false;
+        }
+        if self.win && !(down[VK_LWIN as usize] || down[VK_RWIN as usize]) {
+            return false;
+        }
+        down[self.vk as usize & 0xff]
+    }
+
+    /// Is this key part of the chord? Releasing any member ends the utterance.
+    fn is_member(&self, vk: u16) -> bool {
+        if vk == self.vk {
+            return true;
+        }
+        let modifier = |generic: u16, left: u16, right: u16| vk == generic || vk == left || vk == right;
+        (self.ctrl && modifier(VK_CONTROL, VK_LCONTROL, VK_RCONTROL))
+            || (self.alt && modifier(VK_MENU, VK_LMENU, VK_RMENU))
+            || (self.shift && modifier(VK_SHIFT, VK_LSHIFT, VK_RSHIFT))
+            || (self.win && (vk == VK_LWIN || vk == VK_RWIN))
+    }
+
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        if self.ctrl {
+            out.push_str("Ctrl+");
+        }
+        if self.alt {
+            out.push_str("Alt+");
+        }
+        if self.shift {
+            out.push_str("Shift+");
+        }
+        if self.win {
+            out.push_str("Win+");
+        }
+        out.push_str(&key_name(self.vk));
+        out
+    }
+
+    fn to_bits(self) -> u32 {
+        (self.vk as u32)
+            | ((self.ctrl as u32) << 16)
+            | ((self.alt as u32) << 17)
+            | ((self.shift as u32) << 18)
+            | ((self.win as u32) << 19)
+            | ((self.modifier_only as u32) << 20)
+    }
+
+    fn from_bits(bits: u32) -> Chord {
+        Chord {
+            vk: (bits & 0xFFFF) as u16,
+            ctrl: (bits & (1 << 16)) != 0,
+            alt: (bits & (1 << 17)) != 0,
+            shift: (bits & (1 << 18)) != 0,
+            win: (bits & (1 << 19)) != 0,
+            modifier_only: (bits & (1 << 20)) != 0,
+        }
+    }
+}
+
+fn parse_key(name: &str) -> Option<u16> {
+    let lower = name.to_ascii_lowercase();
+    let mut chars = lower.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_alphabetic() {
+            return Some(c.to_ascii_uppercase() as u16);
+        }
+        if c.is_ascii_digit() {
+            return Some(c as u16);
+        }
+    }
+    let named = match lower.as_str() {
+        "leftctrl" => VK_LCONTROL,
+        "rightctrl" => VK_RCONTROL,
+        "leftalt" => VK_LMENU,
+        "rightalt" => VK_RMENU,
+        "leftshift" => VK_LSHIFT,
+        "rightshift" => VK_RSHIFT,
+        "leftwin" => VK_LWIN,
+        "rightwin" => VK_RWIN,
+        // Mouse buttons. The side buttons are "4" and "5" as every game and
+        // macro tool names them, and the official XBUTTON names work as well.
+        "mouse1" | "mouseleft" | "m1" => VK_LBUTTON,
+        "mouse2" | "mouseright" | "m2" => VK_RBUTTON,
+        "mouse3" | "mousemiddle" | "m3" => VK_MBUTTON,
+        "mouse4" | "xbutton1" | "m4" => VK_XBUTTON1,
+        "mouse5" | "xbutton2" | "m5" => VK_XBUTTON2,
+        "space" => 0x20,
+        "tab" => 0x09,
+        "enter" | "return" => 0x0D,
+        "esc" | "escape" => 0x1B,
+        "backspace" => 0x08,
+        "insert" => 0x2D,
+        "delete" | "del" => 0x2E,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "capslock" => 0x14,
+        "numlock" => 0x90,
+        "scrolllock" => 0x91,
+        "pause" => 0x13,
+        "printscreen" => 0x2C,
+        "`" | "backtick" | "grave" => 0xC0,
+        "-" | "minus" => 0xBD,
+        "=" | "equals" => 0xBB,
+        "[" | "lbracket" => 0xDB,
+        "]" | "rbracket" => 0xDD,
+        "\\" | "backslash" => 0xDC,
+        ";" | "semicolon" => 0xBA,
+        "'" | "quote" => 0xDE,
+        "," | "comma" => 0xBC,
+        "." | "period" => 0xBE,
+        "/" | "slash" => 0xBF,
+        _ => {
+            let digits = lower.strip_prefix('f').and_then(|n| n.parse::<u16>().ok());
+            match digits {
+                Some(n) if (1..=24).contains(&n) => 0x6F + n,
+                _ => return None,
+            }
+        }
+    };
+    Some(named)
+}
+
+/// Is this virtual key a modifier on its own?
+pub fn is_modifier(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL
+            | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+    )
+}
+
+fn key_name(vk: u16) -> String {
+    match vk {
+        VK_LBUTTON => String::from("Mouse1"),
+        VK_RBUTTON => String::from("Mouse2"),
+        VK_MBUTTON => String::from("Mouse3"),
+        VK_XBUTTON1 => String::from("Mouse4"),
+        VK_XBUTTON2 => String::from("Mouse5"),
+        VK_LCONTROL => String::from("LeftCtrl"),
+        VK_RCONTROL => String::from("RightCtrl"),
+        VK_LMENU => String::from("LeftAlt"),
+        VK_RMENU => String::from("RightAlt"),
+        VK_LSHIFT => String::from("LeftShift"),
+        VK_RSHIFT => String::from("RightShift"),
+        VK_LWIN => String::from("LeftWin"),
+        VK_RWIN => String::from("RightWin"),
+        0x20 => String::from("Space"),
+        0x09 => String::from("Tab"),
+        0x0D => String::from("Enter"),
+        0x1B => String::from("Esc"),
+        0x08 => String::from("Backspace"),
+        0x2D => String::from("Insert"),
+        0x2E => String::from("Delete"),
+        0x24 => String::from("Home"),
+        0x23 => String::from("End"),
+        0x21 => String::from("PageUp"),
+        0x22 => String::from("PageDown"),
+        0x25 => String::from("Left"),
+        0x26 => String::from("Up"),
+        0x27 => String::from("Right"),
+        0x28 => String::from("Down"),
+        0x14 => String::from("CapsLock"),
+        0x90 => String::from("NumLock"),
+        0x91 => String::from("ScrollLock"),
+        0x13 => String::from("Pause"),
+        0x2C => String::from("PrintScreen"),
+        0xC0 => String::from("Backtick"),
+        0xBD => String::from("Minus"),
+        0xBB => String::from("Equals"),
+        0xDB => String::from("LBracket"),
+        0xDD => String::from("RBracket"),
+        0xDC => String::from("Backslash"),
+        0xBA => String::from("Semicolon"),
+        0xDE => String::from("Quote"),
+        0xBC => String::from("Comma"),
+        0xBE => String::from("Period"),
+        0xBF => String::from("Slash"),
+        v if (0x41..=0x5A).contains(&v) => char::from_u32(v as u32).unwrap_or('?').to_string(),
+        v if (0x30..=0x39).contains(&v) => char::from_u32(v as u32).unwrap_or('?').to_string(),
+        v if (0x70..=0x87).contains(&v) => format!("F{}", v - 0x6F),
+        v => format!("VK 0x{v:02X}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The hook thread
+// ---------------------------------------------------------------------------
+
+struct State {
+    tx: Sender<Ptt>,
+    /// Packed `Chord::to_bits`, updated atomically by `set_chord` with no lock
+    /// inside low-level hook callbacks.
+    chord: AtomicU32,
+    armed: AtomicBool,
+    /// Bumped whenever key state must be reset (pause/resume), read by the hook
+    /// thread on the next event.
+    reset_gen: AtomicU64,
+}
+
+struct HookLocal {
+    down: [bool; 256],
+    active_chord: Option<Chord>,
+    swallowed_mouse: u16,
+    seen_gen: u64,
+}
+
+impl Default for HookLocal {
+    fn default() -> HookLocal {
+        HookLocal {
+            down: [false; 256],
+            active_chord: None,
+            swallowed_mouse: 0,
+            seen_gen: 0,
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL: RefCell<HookLocal> = RefCell::new(HookLocal::default());
+}
+
+static STATE: OnceLock<State> = OnceLock::new();
+
+/// Set while the settings window captures a new chord: the user is typing there,
+/// and nothing they type may start a recording.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Stop or resume watching for the chord. Pausing also clears the key state, so a
+/// key held across the pause cannot complete a chord on resume.
+pub fn set_paused(paused: bool) {
+    if paused {
+        // Set PAUSED first so no callback can race and re-arm after we clear.
+        PAUSED.store(true, Ordering::Release);
+        if let Some(state) = STATE.get() {
+            state.reset_gen.fetch_add(1, Ordering::AcqRel);
+            let was_armed = state.armed.swap(false, Ordering::AcqRel);
+            if was_armed {
+                let _ = state.tx.send(Ptt::Up);
+            }
+        }
+    } else {
+        if let Some(state) = STATE.get() {
+            state.reset_gen.fetch_add(1, Ordering::AcqRel);
+            state.armed.store(false, Ordering::Release);
+        }
+        PAUSED.store(false, Ordering::Release);
+    }
+}
+
+/// Replace the chord in the running hook, so a new shortcut needs no restart. A
+/// hold already in progress keeps the chord it started with.
+pub fn set_chord(chord: Chord) {
+    if let Some(state) = STATE.get() {
+        state.chord.store(chord.to_bits(), Ordering::Release);
+    }
+}
+
+pub struct Hook {
+    thread_id: u32,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        if self.thread_id != 0 {
+            // SAFETY: `thread_id` is the hook thread whose Win32 message queue
+            // was created via PeekMessageW before `spawn` returned.
+            unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Install the hook and start its message pump. Returns once the hook is
+/// installed, so a failure is reported before the caller claims to be listening.
+pub fn spawn(chord: Chord, tx: Sender<Ptt>) -> Result<Hook, String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+    let handle = thread::Builder::new()
+        .name(String::from("walkie-hook"))
+        .spawn(move || pump(chord, tx, ready_tx))
+        .map_err(|e| format!("could not start the hook thread: {e}"))?;
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(thread_id)) => Ok(Hook { thread_id, handle: Some(handle) }),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => Err(String::from("the keyboard hook thread did not start within 5 s")),
+    }
+}
+
+fn pump(chord: Chord, tx: Sender<Ptt>, ready: Sender<Result<u32, String>>) {
+    if STATE
+        .set(State {
+            tx,
+            chord: AtomicU32::new(chord.to_bits()),
+            armed: AtomicBool::new(false),
+            reset_gen: AtomicU64::new(0),
+        })
+        .is_err()
+    {
+        let _ = ready.send(Err(String::from("the keyboard hook was already installed")));
+        return;
+    }
+
+    // Force creation of this thread's Win32 message queue before reporting ready
+    // so an immediate `PostThreadMessageW(WM_QUIT)` in `Hook::drop` cannot race.
+    let mut msg = MSG::default();
+    unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+    let thread_id = unsafe { GetCurrentThreadId() };
+
+    // SAFETY: the callbacks only touch STATE/LOCAL and return; both hooks are
+    // tied to this thread's message queue by the null module handle and thread 0.
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL as i32, Some(callback), std::ptr::null_mut(), 0) };
+    if hook.is_null() {
+        let code = unsafe { GetLastError() };
+        let _ = ready.send(Err(format!(
+            "SetWindowsHookEx(WH_KEYBOARD_LL) failed with {code}\n  \
+             some security software blocks low-level hooks; close it or run the app \
+             at a different integrity level"
+        )));
+        return;
+    }
+    // The mouse hook is installed with the keyboard one: a side button on the
+    // mouse is a shortcut a person can hold as easily as a chord, and it must not
+    // also act in the window behind it. A failure here is not fatal — the keyboard
+    // chord still works.
+    let mouse =
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL as i32, Some(mouse_callback), std::ptr::null_mut(), 0) };
+    let _ = ready.send(Ok(thread_id));
+
+    loop {
+        // SAFETY: standard Win32 message pump on the thread that installed the hook.
+        let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if got == 0 || got == -1 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // SAFETY: both handles came from SetWindowsHookExW above and are not used
+    // after this.
+    unsafe {
+        if !mouse.is_null() {
+            UnhookWindowsHookEx(mouse);
+        }
+        UnhookWindowsHookEx(hook);
+    }
+}
+
+fn current_chord(state: &State) -> Chord {
+    Chord::from_bits(state.chord.load(Ordering::Acquire))
+}
+
+fn is_physically_down(vk: u16) -> bool {
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+fn sync_local(local: &mut HookLocal, state: &State) {
+    let generation = state.reset_gen.load(Ordering::Acquire);
+    if local.seen_gen != generation {
+        local.down = [false; 256];
+        local.active_chord = None;
+        local.swallowed_mouse = 0;
+        local.seen_gen = generation;
+    }
+}
+
+/// Reconcile any required modifier in `chord` (other than the just-arriving `vk`)
+/// against real hardware state so a missed `WM_KEYUP` (e.g. UAC or `Win+L`)
+/// cannot leave a modifier permanently latched.
+fn reconcile_modifiers(
+    chord: Chord,
+    current_vk: u16,
+    down: &mut [bool; 256],
+    phys_down: impl Fn(u16) -> bool,
+) -> bool {
+    let check_group = |down: &mut [bool; 256], keys: &[u16]| -> bool {
+        if keys.contains(&current_vk) {
+            return true;
+        }
+        if keys.iter().any(|&k| phys_down(k)) {
+            return true;
+        }
+        for &k in keys {
+            down[k as usize] = false;
+        }
+        false
+    };
+    if chord.ctrl && !check_group(down, &[VK_CONTROL, VK_LCONTROL, VK_RCONTROL]) {
+        return false;
+    }
+    if chord.alt && !check_group(down, &[VK_MENU, VK_LMENU, VK_RMENU]) {
+        return false;
+    }
+    if chord.shift && !check_group(down, &[VK_SHIFT, VK_LSHIFT, VK_RSHIFT]) {
+        return false;
+    }
+    if chord.win && !check_group(down, &[VK_LWIN, VK_RWIN]) {
+        return false;
+    }
+    true
+}
+
+/// Pure transition core shared by the live hook callbacks and unit tests.
+fn apply_transition(
+    local: &mut HookLocal,
+    configured: Chord,
+    armed: &AtomicBool,
+    vk: u16,
+    pressed: bool,
+    phys_down: impl Fn(u16) -> bool,
+) -> Option<Ptt> {
+    let slot = (vk & 0xff) as usize;
+    if pressed {
+        local.down[slot] = true;
+        if !armed.load(Ordering::Acquire) && configured.matches(&local.down) {
+            if !reconcile_modifiers(configured, vk, &mut local.down, phys_down) {
+                return None;
+            }
+            local.active_chord = Some(configured);
+            armed.store(true, Ordering::Release);
+            return Some(Ptt::Down);
+        }
+    } else {
+        local.down[slot] = false;
+        let active = local.active_chord.unwrap_or(configured);
+        if armed.load(Ordering::Acquire) && active.is_member(vk) {
+            local.active_chord = None;
+            armed.store(false, Ordering::Release);
+            return Some(Ptt::Up);
+        }
+    }
+    None
+}
+
+/// Decide whether a mouse event should be swallowed (paired Down/Up, only when
+/// the button actually completed the chord with its required modifiers).
+fn mouse_should_swallow(
+    local: &mut HookLocal,
+    configured: Chord,
+    armed: &AtomicBool,
+    vk: u16,
+    pressed: bool,
+    transition_event: Option<Ptt>,
+) -> bool {
+    if pressed {
+        let active = local.active_chord.unwrap_or(configured);
+        if (transition_event == Some(Ptt::Down) || (armed.load(Ordering::Acquire) && active.vk == vk))
+            && active.vk == vk
+        {
+            local.swallowed_mouse = vk;
+            return true;
+        }
+        false
+    } else if local.swallowed_mouse == vk {
+        local.swallowed_mouse = 0;
+        true
+    } else {
+        false
+    }
+}
+
+/// The hook callback. Runs on the hook thread's message queue and stays
+/// lock-free and allocation-free.
+unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let chain = |wparam, lparam| unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
+    if code < 0 {
+        return chain(wparam, lparam);
+    }
+    let Some(state) = STATE.get() else {
+        return chain(wparam, lparam);
+    };
+
+    // SAFETY: for WH_KEYBOARD_LL the system passes a KBDLLHOOKSTRUCT for the life
+    // of the callback; nothing stores this reference.
+    let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+    let injected = kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED);
+    if injected != 0 {
+        return chain(wparam, lparam);
+    }
+
+    if PAUSED.load(Ordering::Acquire) {
+        return chain(wparam, lparam);
+    }
+
+    let event = match wparam as u32 {
+        WM_KEYDOWN | WM_SYSKEYDOWN => Some(((kb.vkCode & 0xff) as u16, true)),
+        WM_KEYUP | WM_SYSKEYUP => Some(((kb.vkCode & 0xff) as u16, false)),
+        _ => None,
+    };
+    if let Some((vk, pressed)) = event {
+        let configured = current_chord(state);
+        let ptt = LOCAL.with(|cell| {
+            let mut local = cell.borrow_mut();
+            sync_local(&mut local, state);
+            apply_transition(&mut local, configured, &state.armed, vk, pressed, is_physically_down)
+        });
+        if let Some(ptt) = ptt {
+            let _ = state.tx.send(ptt);
+        }
+    }
+    chain(wparam, lparam)
+}
+
+/// `MSLLHOOKSTRUCT`, which windows-sys does not export for this module.
+#[repr(C)]
+pub struct MouseHook {
+    pub pt: POINT,
+    pub mouse_data: u32,
+    pub flags: u32,
+    pub time: u32,
+    pub extra: usize,
+}
+
+const LLMHF_INJECTED: u32 = 0x0001;
+const LLMHF_LOWER_IL_INJECTED: u32 = 0x0002;
+
+/// Was this mouse event made by a program rather than by the person? Our own
+/// injected input must never complete a chord.
+pub fn mouse_injected(flags: u32) -> bool {
+    flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0
+}
+
+/// Which virtual key a mouse message means, and whether it went down or up.
+pub fn mouse_button(message: u32, data: u32) -> Option<(u16, bool)> {
+    // The side buttons are named in the high word of `mouseData`.
+    let side = if (data >> 16) == 2 { VK_XBUTTON2 } else { VK_XBUTTON1 };
+    match message {
+        WM_LBUTTONDOWN => Some((VK_LBUTTON, true)),
+        WM_LBUTTONUP => Some((VK_LBUTTON, false)),
+        WM_RBUTTONDOWN => Some((VK_RBUTTON, true)),
+        WM_RBUTTONUP => Some((VK_RBUTTON, false)),
+        WM_MBUTTONDOWN => Some((VK_MBUTTON, true)),
+        WM_MBUTTONUP => Some((VK_MBUTTON, false)),
+        WM_XBUTTONDOWN => Some((side, true)),
+        WM_XBUTTONUP => Some((side, false)),
+        _ => None,
+    }
+}
+
+/// The mouse hook. It reads only buttons, and swallows a button only when it
+/// actually completes the active chord (with its required modifiers held), plus
+/// the matching button release.
+unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let chain = |wparam, lparam| unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
+    if code < 0 {
+        return chain(wparam, lparam);
+    }
+    let Some(state) = STATE.get() else {
+        return chain(wparam, lparam);
+    };
+    // SAFETY: for WH_MOUSE_LL the system passes an MSLLHOOKSTRUCT for the life of
+    // the callback; nothing stores this reference.
+    let mouse = unsafe { &*(lparam as *const MouseHook) };
+    if mouse_injected(mouse.flags) {
+        return chain(wparam, lparam);
+    }
+    if PAUSED.load(Ordering::Acquire) {
+        return chain(wparam, lparam);
+    }
+    let Some((vk, pressed)) = mouse_button(wparam as u32, mouse.mouse_data) else {
+        return chain(wparam, lparam);
+    };
+    let configured = current_chord(state);
+    let (ptt, swallow) = LOCAL.with(|cell| {
+        let mut local = cell.borrow_mut();
+        sync_local(&mut local, state);
+        let ptt =
+            apply_transition(&mut local, configured, &state.armed, vk, pressed, is_physically_down);
+        let swallow = mouse_should_swallow(&mut local, configured, &state.armed, vk, pressed, ptt);
+        (ptt, swallow)
+    });
+    if let Some(ptt) = ptt {
+        let _ = state.tx.send(ptt);
+    }
+    if swallow { 1 } else { chain(wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reached(keys: &[u16]) -> [bool; 256] {
+        let mut down = [false; 256];
+        for &k in keys {
+            down[k as usize] = true;
+        }
+        down
+    }
+
+    #[test]
+    fn default_chord_matches_only_with_every_modifier() {
+        let chord = Chord::parse("ctrl+alt+d").expect("parses");
+        assert!(chord.matches(&reached(&[VK_CONTROL, VK_MENU, 0x44])));
+        assert!(chord.matches(&reached(&[VK_LCONTROL, VK_RMENU, 0x44])));
+        assert!(!chord.matches(&reached(&[VK_CONTROL, 0x44])));
+        assert!(!chord.matches(&reached(&[VK_CONTROL, VK_MENU])));
+        // Extra modifiers do not break a chord: Shift+Ctrl+Alt+D still holds it.
+        assert!(chord.matches(&reached(&[VK_CONTROL, VK_MENU, VK_SHIFT, 0x44])));
+    }
+
+    #[test]
+    fn releasing_any_member_breaks_the_chord() {
+        let chord = Chord::parse("ctrl+alt+d").expect("parses");
+        assert!(chord.is_member(0x44));
+        assert!(chord.is_member(VK_CONTROL));
+        assert!(chord.is_member(VK_RMENU));
+        assert!(!chord.is_member(VK_SHIFT));
+        assert!(!chord.is_member(0x45));
+    }
+
+    #[test]
+    fn a_bare_key_is_rejected() {
+        assert!(Chord::parse("d").is_err());
+        assert!(Chord::parse("f9").is_err());
+        assert!(Chord::parse("ctrl+").is_err());
+        assert!(Chord::parse("hyper+d").is_err());
+    }
+
+    #[test]
+    fn modifier_only_chords_parse() {
+        let chord = Chord::parse("rightctrl").expect("parses");
+        assert!(chord.modifier_only);
+        assert_eq!(chord.vk, VK_RCONTROL);
+        assert_eq!(chord.describe(), "RightCtrl");
+        assert!(Chord::parse("ctrl+rightctrl").is_err());
+    }
+
+    /// A side button is not a typing key, so it needs no modifier beside it, and
+    /// it describes the way every game names it.
+    #[test]
+    fn mouse_buttons_are_a_chord_on_their_own() {
+        let chord = Chord::parse("mouse5").expect("parses");
+        assert!(is_mouse(chord.vk));
+        assert_eq!(chord.vk, VK_XBUTTON2);
+        assert_eq!(chord.describe(), "Mouse5");
+        assert!(chord.matches(&reached(&[VK_XBUTTON2])));
+        assert!(!chord.matches(&reached(&[VK_XBUTTON1])));
+        assert_eq!(Chord::parse("mouse4").expect("parses").vk, VK_XBUTTON1);
+        // With a modifier it is still a chord, and the modifier must be held.
+        let held = Chord::parse("ctrl+mouse5").expect("parses");
+        assert!(!held.matches(&reached(&[VK_XBUTTON2])));
+        assert!(held.matches(&reached(&[VK_CONTROL, VK_XBUTTON2])));
+        assert_eq!(held.describe(), "Ctrl+Mouse5");
+        // A bare keyboard key stays refused: it would dictate while typing.
+        assert!(Chord::parse("d").is_err());
+    }
+
+    #[test]
+    fn names_round_trip() {
+        assert_eq!(Chord::parse("shift+f9").expect("parses").describe(), "Shift+F9");
+        assert_eq!(Chord::parse("ctrl+alt+space").expect("parses").describe(), "Ctrl+Alt+Space");
+        assert_eq!(Chord::parse("win+1").expect("parses").describe(), "Win+1");
+    }
+
+    #[test]
+    fn bare_left_and_right_mouse_buttons_are_rejected() {
+        assert!(Chord::parse("mouse1").is_err());
+        assert!(Chord::parse("mouse2").is_err());
+        assert!(Chord::parse("mouse3").is_ok());
+        assert!(Chord::parse("ctrl+mouse1").is_ok());
+        assert!(Chord::parse("alt+mouse2").is_ok());
+    }
+
+    #[test]
+    fn every_named_key_round_trips_through_describe_and_parse() {
+        let single_modifiers = [
+            "leftctrl", "rightctrl", "leftalt", "rightalt", "leftshift", "rightshift", "leftwin",
+            "rightwin",
+        ];
+        for name in single_modifiers {
+            let chord = Chord::parse(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let again = Chord::parse(&chord.describe().to_lowercase())
+                .unwrap_or_else(|e| panic!("round-trip {name} -> {}: {e}", chord.describe()));
+            assert_eq!(chord, again);
+            assert_eq!(Chord::from_bits(chord.to_bits()), chord);
+        }
+        let keys = [
+            "space", "tab", "enter", "esc", "backspace", "insert", "delete", "home", "end",
+            "pageup", "pagedown", "left", "up", "right", "down", "capslock", "numlock",
+            "scrolllock", "pause", "printscreen", "backtick", "minus", "equals", "lbracket",
+            "rbracket", "backslash", "semicolon", "quote", "comma", "period", "slash", "a", "z",
+            "0", "9", "f1", "f12", "f24", "mouse1", "mouse2", "mouse3", "mouse4", "mouse5",
+        ];
+        for key in keys {
+            let spec = format!("ctrl+{key}");
+            let chord = Chord::parse(&spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
+            let again = Chord::parse(&chord.describe().to_lowercase())
+                .unwrap_or_else(|e| panic!("round-trip {spec} -> {}: {e}", chord.describe()));
+            assert_eq!(chord, again);
+            assert_eq!(Chord::from_bits(chord.to_bits()), chord);
+        }
+    }
+
+    #[test]
+    fn transition_and_mouse_swallow_enforce_modifiers_and_reconcile_stuck_keys() {
+        let chord = Chord::parse("ctrl+mouse5").expect("parses");
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+
+        // Bare Mouse5 must NOT trigger or be swallowed when Ctrl is required.
+        let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |_| false);
+        assert_eq!(ptt, None);
+        assert!(!mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, true, ptt));
+        let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, false, |_| false);
+        assert_eq!(ptt, None);
+        assert!(!mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, false, ptt));
+
+        // Stale Ctrl in down[] that is NOT physically down must be cleared and not arm.
+        local.down[VK_LCONTROL as usize] = true;
+        let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |_| false);
+        assert_eq!(ptt, None);
+        assert!(!local.down[VK_LCONTROL as usize]);
+
+        // Ctrl physically held + Mouse5 -> arms and swallows Down, then swallows Up
+        // even if Ctrl is released first.
+        apply_transition(&mut local, chord, &armed, VK_LCONTROL, true, |k| k == VK_LCONTROL);
+        let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |k| k == VK_LCONTROL);
+        assert_eq!(ptt, Some(Ptt::Down));
+        assert!(mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, true, ptt));
+        // Auto-repeat does not emit a second Down.
+        assert_eq!(
+            apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |k| k == VK_LCONTROL),
+            None
+        );
+        // Releasing Ctrl ends the hold, and releasing Mouse5 is still swallowed because Down was.
+        assert_eq!(
+            apply_transition(&mut local, chord, &armed, VK_LCONTROL, false, |_| false),
+            Some(Ptt::Up)
+        );
+        let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, false, |_| false);
+        assert_eq!(ptt, None);
+        assert!(mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, false, ptt));
+    }
+}

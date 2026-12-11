@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Walkie — hold a chord, speak, and the words appear at the caret.
+# The engine is consumed as a direct Rust dependency pinned to a commit: no C API,
+# no FFI, no static library.
+
+[package]
+name = "walkie"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+description = "Walkie: hold-to-talk dictation for Windows and macOS, with the en-fa tinyasr model"
+publish = false
+# Every binary is declared below: `src/main.rs` and the two files in `src/bin`
+# would otherwise be picked up under names that clash with the library.
+autobins = false
+
+[lib]
+# The audio pipeline, WAV reading, engine driving, Win32 platform pieces and
+# reporting live here, so the binaries share one implementation.
+name = "walkie"
+path = "src/lib.rs"
+
+[[bin]]
+name = "walkie-phase0"
+path = "src/main.rs"
+
+[[bin]]
+name = "walkie-phase1"
+path = "src/bin/walkie-phase1.rs"
+
+[[bin]]
+# The shipped application. The capital letter is what Windows shows in Explorer.
+name = "Walkie"
+path = "src/bin/walkie.rs"
+
+[dependencies]
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "5ee3fa3c24119d34ef9789da3b27111e1c1d40c8" }
+# Spoken language identification. The recogniser only knows the languages of the
+# one model it has loaded, and a person does not say which language they are
+# about to speak: this picks it from the audio (4.4 MB, no dependencies).
+tinylid = { git = "https://github.com/dkaraush/tinylid", rev = "64739ceb84a49d2b57bf2b017ac5a70cb6659a4f" }
+
+# WASAPI shared-mode capture (cpal) and 48k -> 16k resampling (rubato).
+# Both are pinned by the specification (§3.2, §6.1); tinyasr stays a direct
+# Rust dependency, so nothing here changes the audio contract at the engine.
+cpal = "0.15.3"
+rubato = "0.15"
+
+# Language packs download gzip-compressed; the engine reads them uncompressed.
+flate2 = "1"
+
+# The config file. JSON, one file, no migration machinery beyond a backup of a
+# corrupt file.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Phase 2: the low-level keyboard hook (`WH_KEYBOARD_LL`) and `SendInput`
+# Unicode injection. `windows-sys` is already in the tree as cpal's Windows
+# backend, so this adds no new build: only the modules Phase 2 calls.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Native macOS (ARM64, macOS 13+): AppKit UI, CoreGraphics event tap + Unicode
+# injection, AVFoundation microphone authorization, SMAppService login item,
+# and native-TLS HTTPS downloads.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+block2 = "0.6.2"
+dispatch2 = "0.3.0"
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSGeometry",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSAlert",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSBox",
+    "NSButton",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSScrollView",
+    "NSSegmentedControl",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSStringDrawing",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-core-foundation",
+] }
+objc2-core-foundation = { version = "0.3.2", features = [
+    "CFBase",
+    "CFDictionary",
+    "CFMachPort",
+    "CFRunLoop",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3.2", features = [
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+] }
+objc2-application-services = { version = "0.3.2", features = [
+    "HIServices",
+] }
+objc2-av-foundation = { version = "0.3.2", features = [
+    "AVCaptureDevice",
+    "AVMediaFormat",
+    "block2",
+] }
+objc2-service-management = { version = "0.3.2", features = [
+    "SMAppService",
+] }
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+
+# The icon and version resources, compiled into every binary so Explorer, the
+# taskbar and the tray all show the same logo.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "none"
