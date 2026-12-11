@@ -55,6 +55,21 @@ const ID_HANDS_FREE: usize = 105;
 const ID_LATINIZE: usize = 106;
 const ID_SOUND: usize = 107;
 const ID_CLIPBOARD: usize = 108;
+const ID_SHORTCUT_PRESET: usize = 109;
+
+const CBN_SELCHANGE: u16 = 1;
+
+const SHORTCUT_PRESETS: &[(&str, &str)] = &[
+    ("Ctrl + Alt + D (Default)", "ctrl+alt+d"),
+    ("Right Ctrl (single key — ideal for hold-to-talk)", "rightctrl"),
+    ("Right Alt (single key)", "rightalt"),
+    ("Right Shift (single key)", "rightshift"),
+    ("Ctrl + Shift + Space", "ctrl+shift+space"),
+    ("Alt + Space", "alt+space"),
+    ("Mouse 4 (Side Back)", "mouse4"),
+    ("Mouse 5 (Side Forward)", "mouse5"),
+    ("Mouse 3 (Middle Click)", "mouse3"),
+];
 
 const ID_AI_ENABLE: usize = 120;
 const ID_AI_CLEAN: usize = 121;
@@ -73,7 +88,7 @@ const ID_CANCEL: usize = 2;
 const BST_CHECKED: usize = 1;
 
 const CLIENT_W: i32 = 548;
-const CLIENT_H: i32 = 636;
+const CLIENT_H: i32 = 670;
 
 const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
@@ -247,6 +262,7 @@ struct Model {
     capturing: bool,
     combo: HWND,
     capture: HWND,
+    shortcut_preset: HWND,
     live: HWND,
     start: HWND,
     hands_free: HWND,
@@ -439,6 +455,7 @@ fn run(
             capturing: false,
             combo: std::ptr::null_mut(),
             capture: std::ptr::null_mut(),
+            shortcut_preset: std::ptr::null_mut(),
             live: std::ptr::null_mut(),
             start: std::ptr::null_mut(),
             hands_free: std::ptr::null_mut(),
@@ -501,7 +518,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
     };
 
     // Section 1: Input & Behavior
-    add_ctl(0, "STATIC", "Input, Shortcut & Behavior", 0, left, px(12, dpi), width, px(20, dpi), 0, true);
+    add_ctl(0, "STATIC", "Input, Shortcut && Behavior", 0, left, px(12, dpi), width, px(20, dpi), 0, true);
     add_ctl(0, "STATIC", "Microphone", 0, left, px(36, dpi), px(220, dpi), px(18, dpi), 0, false);
     m.combo = add_ctl(
         0,
@@ -529,6 +546,20 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
     );
     m.capture = add_ctl(0, "BUTTON", "", WS_TABSTOP, left, px(108, dpi), width, px(28, dpi), ID_CAPTURE, false);
 
+    add_ctl(0, "STATIC", "Quick preset:", 0, left, px(146, dpi), px(92, dpi), px(18, dpi), 0, false);
+    m.shortcut_preset = add_ctl(
+        0,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+        px(16 + 96, dpi),
+        px(142, dpi),
+        px(CLIENT_W - 32 - 96, dpi),
+        px(220, dpi),
+        ID_SHORTCUT_PRESET,
+        false,
+    );
+
     // 2-column checkbox grid
     m.hands_free = add_ctl(
         0,
@@ -536,7 +567,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Double-tap Hands-Free (Esc cancels)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(146, dpi),
+        px(180, dpi),
         col_w,
         px(22, dpi),
         ID_HANDS_FREE,
@@ -548,7 +579,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "English tech terms -> Latin",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         col2_x,
-        px(146, dpi),
+        px(180, dpi),
         col_w,
         px(22, dpi),
         ID_LATINIZE,
@@ -560,7 +591,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Subtle sound cues",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(172, dpi),
+        px(206, dpi),
         col_w,
         px(22, dpi),
         ID_SOUND,
@@ -572,7 +603,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Paste via clipboard (plain-text safe)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         col2_x,
-        px(172, dpi),
+        px(206, dpi),
         col_w,
         px(22, dpi),
         ID_CLIPBOARD,
@@ -584,7 +615,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Live preview while speaking",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(198, dpi),
+        px(232, dpi),
         col_w,
         px(22, dpi),
         ID_LIVE,
@@ -596,7 +627,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Start with Windows",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         col2_x,
-        px(198, dpi),
+        px(232, dpi),
         col_w,
         px(22, dpi),
         ID_START,
@@ -610,7 +641,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Optional Custom AI Polish (Any OpenAI-Compatible Base URL + API Key)",
         0,
         left,
-        px(236, dpi),
+        px(270, dpi),
         width,
         px(20, dpi),
         0,
@@ -622,7 +653,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Enable AI Polish (3.5 s cap, silent offline fallback)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(260, dpi),
+        px(294, dpi),
         width,
         px(22, dpi),
         ID_AI_ENABLE,
@@ -634,7 +665,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Also enhance Clean style (otherwise only Formal calls AI)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(284, dpi),
+        px(318, dpi),
         width,
         px(22, dpi),
         ID_AI_CLEAN,
@@ -659,7 +690,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
             short_lbl,
             WS_TABSTOP,
             x,
-            px(312, dpi),
+            px(346, dpi),
             px(p_w, dpi),
             px(24, dpi),
             ID_AI_PRESET_BASE + i,
@@ -671,40 +702,40 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
     let fld_x = px(16 + 96, dpi);
     let fld_w = px(CLIENT_W - 32 - 96, dpi);
 
-    add_ctl(0, "STATIC", "Connection:", 0, left, px(348, dpi), lbl_w, px(18, dpi), 0, false);
+    add_ctl(0, "STATIC", "Connection:", 0, left, px(382, dpi), lbl_w, px(18, dpi), 0, false);
     m.ai_provider = add_ctl(
         0,
         "COMBOBOX",
         "",
         CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
         fld_x,
-        px(344, dpi),
+        px(378, dpi),
         fld_w,
         px(120, dpi),
         ID_AI_PROVIDER,
         false,
     );
-    add_ctl(0, "STATIC", "Base URL:", 0, left, px(378, dpi), lbl_w, px(18, dpi), 0, false);
+    add_ctl(0, "STATIC", "Base URL:", 0, left, px(412, dpi), lbl_w, px(18, dpi), 0, false);
     m.ai_endpoint = add_ctl(
         WS_EX_CLIENTEDGE,
         "EDIT",
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
         fld_x,
-        px(374, dpi),
+        px(408, dpi),
         fld_w,
         px(24, dpi),
         ID_AI_ENDPOINT,
         false,
     );
-    add_ctl(0, "STATIC", "Model:", 0, left, px(408, dpi), lbl_w, px(18, dpi), 0, false);
+    add_ctl(0, "STATIC", "Model:", 0, left, px(442, dpi), lbl_w, px(18, dpi), 0, false);
     m.ai_model = add_ctl(
         WS_EX_CLIENTEDGE,
         "EDIT",
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
         fld_x,
-        px(404, dpi),
+        px(438, dpi),
         fld_w,
         px(24, dpi),
         ID_AI_MODEL,
@@ -713,14 +744,14 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
 
     let has_key = crate::secret::has_ai_api_key();
     let key_label = if has_key { "API Key (saved):" } else { "API Key:" };
-    add_ctl(0, "STATIC", key_label, 0, left, px(438, dpi), lbl_w, px(18, dpi), 0, false);
+    add_ctl(0, "STATIC", key_label, 0, left, px(472, dpi), lbl_w, px(18, dpi), 0, false);
     m.ai_key = add_ctl(
         WS_EX_CLIENTEDGE,
         "EDIT",
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
         fld_x,
-        px(434, dpi),
+        px(468, dpi),
         px(CLIENT_W - 32 - 96 - 110, dpi),
         px(24, dpi),
         ID_AI_KEY,
@@ -732,21 +763,21 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Clear saved",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         px(CLIENT_W - 16 - 102, dpi),
-        px(435, dpi),
+        px(469, dpi),
         px(102, dpi),
         px(22, dpi),
         ID_AI_CLEAR_KEY,
         false,
     );
 
-    add_ctl(0, "STATIC", "Env fallback:", 0, left, px(468, dpi), lbl_w, px(18, dpi), 0, false);
+    add_ctl(0, "STATIC", "Env fallback:", 0, left, px(502, dpi), lbl_w, px(18, dpi), 0, false);
     m.ai_env = add_ctl(
         WS_EX_CLIENTEDGE,
         "EDIT",
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
         fld_x,
-        px(464, dpi),
+        px(498, dpi),
         fld_w,
         px(24, dpi),
         ID_AI_ENV,
@@ -759,7 +790,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Test Connection",
         WS_TABSTOP,
         left,
-        px(498, dpi),
+        px(532, dpi),
         px(124, dpi),
         px(26, dpi),
         ID_AI_TEST,
@@ -775,7 +806,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         },
         0,
         px(16 + 132, dpi),
-        px(500, dpi),
+        px(534, dpi),
         px(CLIENT_W - 32 - 132, dpi),
         px(34, dpi),
         0,
@@ -783,14 +814,14 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
     );
 
     // Footer hint + OK / Cancel
-    m.hint = add_ctl(0, "STATIC", HINT_START, 0, left, px(544, dpi), width, px(36, dpi), 0, false);
+    m.hint = add_ctl(0, "STATIC", HINT_START, 0, left, px(578, dpi), width, px(36, dpi), 0, false);
     m.ok = add_ctl(
         0,
         "BUTTON",
         "Save",
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         px(CLIENT_W - 16 - 88, dpi),
-        px(592, dpi),
+        px(626, dpi),
         px(88, dpi),
         px(28, dpi),
         ID_OK,
@@ -802,7 +833,7 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         "Cancel",
         WS_TABSTOP,
         px(CLIENT_W - 16 - 88 - 8 - 88, dpi),
-        px(592, dpi),
+        px(626, dpi),
         px(88, dpi),
         px(28, dpi),
         ID_CANCEL,
@@ -829,6 +860,19 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         .and_then(|d| m.devices.iter().position(|n| n == d))
         .map_or(0, |i| i as usize + 1);
     unsafe { SendMessageW(m.combo, CB_SETCURSEL, picked, 0) };
+
+    // Populate Shortcut quick presets combo
+    let placeholder = wide("Choose a preset shortcut...");
+    unsafe { SendMessageW(m.shortcut_preset, CB_ADDSTRING, 0, placeholder.as_ptr() as isize) };
+    for &(label, _) in SHORTCUT_PRESETS {
+        let text = wide(label);
+        unsafe { SendMessageW(m.shortcut_preset, CB_ADDSTRING, 0, text.as_ptr() as isize) };
+    }
+    let preset_sel = SHORTCUT_PRESETS
+        .iter()
+        .position(|(_, cfg)| cfg.eq_ignore_ascii_case(m.chord.trim()))
+        .map_or(0, |i| i + 1);
+    unsafe { SendMessageW(m.shortcut_preset, CB_SETCURSEL, preset_sel, 0) };
 
     // Populate AI provider combo
     let p_remote = wide(AiProvider::OpenAiCompat.label());
@@ -932,10 +976,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if raw.is_null() {
                 return 0;
             }
-            if ((wparam >> 16) & 0xffff) as u16 != 0 {
+            let notify = ((wparam >> 16) & 0xffff) as u16;
+            let id = (wparam & 0xffff) as usize;
+            if notify == CBN_SELCHANGE && id == ID_SHORTCUT_PRESET {
+                let m = unsafe { &mut *raw };
+                let sel = unsafe { SendMessageW(m.shortcut_preset, CB_GETCURSEL, 0, 0) };
+                if sel > 0
+                    && let Some(&(label, cfg)) = SHORTCUT_PRESETS.get((sel - 1) as usize)
+                {
+                    if m.capturing {
+                        m.capturing = false;
+                        unsafe { stop_capture() };
+                    }
+                    m.chord = cfg.to_owned();
+                    unsafe {
+                        SetWindowTextW(m.capture, wide(&label_for(&m.chord)).as_ptr());
+                        SetWindowTextW(
+                            m.hint,
+                            wide(&format!("Selected preset: {label} — click Save to apply.")).as_ptr(),
+                        );
+                    }
+                }
                 return 0;
             }
-            let id = (wparam & 0xffff) as usize;
+            if notify != 0 {
+                return 0;
+            }
             if id >= ID_AI_PRESET_BASE && id < ID_AI_PRESET_BASE + AI_PRESETS.len() {
                 let preset = &AI_PRESETS[id - ID_AI_PRESET_BASE];
                 let m = unsafe { &*raw };
@@ -1175,7 +1241,7 @@ unsafe fn finish_capture(raw: *mut Model) {
         }
         result
     };
-    let (hint_ctl, capture_ctl, hint_text, button_label) = {
+    let (hint_ctl, capture_ctl, preset_ctl, hint_text, button_label, preset_sel) = {
         let m = unsafe { &mut *raw };
         m.capturing = false;
         let hint_text = match result {
@@ -1194,12 +1260,19 @@ unsafe fn finish_capture(raw: *mut Model) {
             Some(Captured::Cancelled) => Some("Shortcut unchanged."),
             None => None,
         };
-        (m.hint, m.capture, hint_text, label_for(&m.chord))
+        let preset_sel = SHORTCUT_PRESETS
+            .iter()
+            .position(|(_, cfg)| cfg.eq_ignore_ascii_case(m.chord.trim()))
+            .map_or(0, |i| i + 1);
+        (m.hint, m.capture, m.shortcut_preset, hint_text, label_for(&m.chord), preset_sel)
     };
     if let Some(text) = hint_text {
         set_hint_hwnd(hint_ctl, text);
     }
-    unsafe { SetWindowTextW(capture_ctl, wide(&button_label).as_ptr()) };
+    unsafe {
+        SetWindowTextW(capture_ctl, wide(&button_label).as_ptr());
+        SendMessageW(preset_ctl, CB_SETCURSEL, preset_sel, 0);
+    }
 }
 
 fn set_hint_hwnd(hint: HWND, text: &str) {
@@ -1346,5 +1419,15 @@ mod tests {
         assert_eq!(cap.on_mouse(0x01, true), (false, false));
         assert_eq!(cap.result, None);
         assert_eq!(cap.on_key(0x41, false), (false, false));
+    }
+
+    #[test]
+    fn all_windows_shortcut_presets_parse_cleanly() {
+        for &(label, cfg) in SHORTCUT_PRESETS {
+            assert!(
+                Chord::parse(cfg).is_ok(),
+                "preset {label:?} ({cfg:?}) failed to parse"
+            );
+        }
     }
 }
