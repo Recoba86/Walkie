@@ -52,6 +52,7 @@ const ID_AUTOSTART: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_COPY_LAST: usize = 7;
 const ID_UPDATES: usize = 8;
+const ID_HISTORY: usize = 9;
 
 static TX: OnceLock<Sender<Event>> = OnceLock::new();
 /// The mode the menu should show a tick against. The tray cannot read the config
@@ -285,6 +286,7 @@ unsafe fn menu(hwnd: HWND) {
     }
 
     let open = wide("Open Walkie");
+    let history = wide("History…");
     let copy_last = wide("Copy Last Dictation");
     let langs = wide("Languages…");
     let settings = wide("Settings…");
@@ -295,6 +297,7 @@ unsafe fn menu(hwnd: HWND) {
 
     unsafe {
         AppendMenuW(menu, MF_STRING, ID_HOME, open.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_HISTORY, history.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_COPY_LAST, copy_last.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_LANGS, langs.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -328,6 +331,7 @@ unsafe fn menu(hwnd: HWND) {
 
         let event = match choice {
             ID_HOME => Some(Cmd::OpenHome),
+            ID_HISTORY => Some(Cmd::OpenHistory),
             ID_COPY_LAST => Some(Cmd::CopyLast),
             ID_LANGS => Some(Cmd::OpenLanguages),
             ID_SETTINGS => Some(Cmd::OpenSettings),

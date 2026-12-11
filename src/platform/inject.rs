@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, SetLastError};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -196,13 +196,14 @@ fn token_integrity_rid(process: HANDLE) -> Option<u32> {
 }
 
 fn target_is_elevated_above_us(hwnd: isize) -> bool {
+    // Fail closed if we cannot read our own integrity level or the target PID.
     let Some(self_rid) = token_integrity_rid(unsafe { GetCurrentProcess() }) else {
-        return false;
+        return true;
     };
     let mut pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(hwnd as HWND, &mut pid) };
     if pid == 0 {
-        return false;
+        return true;
     }
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
@@ -222,7 +223,10 @@ pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
     if now == 0 {
         return Err(String::from("no window currently has focus — not typing"));
     }
-    if target.hwnd != 0 && now != target.hwnd {
+    if target.hwnd == 0 {
+        return Err(String::from("no target window was captured at key-down — not typing"));
+    }
+    if now != target.hwnd {
         return Err(if sent == 0 {
             String::from("the focused window changed while decoding — not typing")
         } else {
@@ -392,8 +396,16 @@ fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> R
         const CF_LOCALE: u32 = 16;
         let mut fmt = 0u32;
         loop {
+            // EnumClipboardFormats returns 0 both at end-of-enumeration and on
+            // error; clear LastError first and abort (preserving clipboard) if
+            // GetLastError() is non-zero.
+            unsafe { SetLastError(0) };
             fmt = unsafe { EnumClipboardFormats(fmt) };
             if fmt == 0 {
+                if unsafe { GetLastError() } != 0 {
+                    unsafe { CloseClipboard() };
+                    return Ok(false);
+                }
                 break;
             }
             let allowed = fmt == CF_UNICODETEXT as u32

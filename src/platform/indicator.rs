@@ -32,7 +32,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +84,18 @@ static LEVEL: AtomicU32 = AtomicU32::new(0);
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 /// Words the engine has heard in this hold.
 static WORDS: AtomicUsize = AtomicUsize::new(0);
+/// Active language badge (`AUTO`, `FA`, `EN`, ...) displayed on the recording pill.
+static LANG_BADGE: Mutex<String> = Mutex::new(String::new());
+
+impl Indicator {
+    /// Update the language badge shown on the recording pill (`AUTO`, `FA`, `EN`, ...).
+    pub fn set_lang_badge(&self, code: &str) {
+        if let Ok(mut g) = LANG_BADGE.lock() {
+            g.clear();
+            g.push_str(&code.to_ascii_uppercase());
+        }
+    }
+}
 
 pub struct Indicator {
     hwnd: HWND,
@@ -446,12 +458,18 @@ fn draw(m: &Model, c: &Canvas) {
         c.round(&bar, width as f32 / 2.0, Some(if words > 0 { ACCENT } else { DOT }), None);
     }
 
-    // The label: what the app is doing, and — once words exist — how many.
+    // The label: what the app is doing, active language badge, and word count.
+    let badge = LANG_BADGE
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("AUTO"));
     let text_left = left + 5 * (width + gap) + px(10, dpi);
-    let text_right = px(SHADOW + WIDTH - 20, dpi);
+    let text_right = px(SHADOW + WIDTH - 16, dpi);
     if words == 0 {
         c.text(
-            "Listening…",
+            &format!("Listening… · {badge}"),
             &RECT { left: text_left, top: px(SHADOW + 10, dpi), right: text_right, bottom: px(SHADOW + HEIGHT - 10, dpi) },
             m.label.as_ref(),
             FG,
@@ -459,7 +477,7 @@ fn draw(m: &Model, c: &Canvas) {
         );
     } else {
         c.text(
-            &format!("Listening… · {}", count_word(words)),
+            &format!("{badge} · {}", count_word(words)),
             &RECT { left: text_left, top: px(SHADOW + 7, dpi), right: text_right, bottom: mid + px(1, dpi) },
             m.label.as_ref(),
             FG,

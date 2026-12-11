@@ -231,15 +231,29 @@ pub fn polish_bounded(
     let bearer = resolve_api_key(cfg);
     let model = cfg.model.trim().to_owned();
     let input = offline_clean.to_owned();
+    let deadline = std::time::Instant::now() + AI_TIMEOUT;
     let (tx, rx) = mpsc::channel::<(u64, Result<String, String>)>();
 
     // Run DNS resolution, IP validation, and HTTP strictly INSIDE the single
-    // bounded worker so the 3.5 s wall-clock deadline covers DNS too.
+    // bounded worker under one shared wall-clock deadline so slow DNS can never
+    // send text after the 3.5 s budget has already expired.
     let spawned = thread::Builder::new()
         .name(String::from("walkie-ai-polish"))
         .spawn(move || {
             let res = validate_endpoint(&cfg_owned).and_then(|endpoint| {
-                execute_request(&endpoint, &model, bearer.as_deref(), &input, style, category)
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|d| *d >= Duration::from_millis(50))
+                    .ok_or_else(|| String::from("AI polish timed out during DNS — request not sent"))?;
+                execute_request(
+                    &endpoint,
+                    &model,
+                    bearer.as_deref(),
+                    &input,
+                    style,
+                    category,
+                    remaining,
+                )
             });
             IN_FLIGHT.store(false, Ordering::Release);
             let _ = tx.send((session_id, res));
@@ -321,9 +335,10 @@ fn execute_request(
     input: &str,
     style: WritingStyle,
     category: AppCategory,
+    remaining: Duration,
 ) -> Result<String, String> {
     let body = build_request_body(model, input, style, category)?;
-    let resp = post_json(ep, bearer, &body)?;
+    let resp = post_json(ep, bearer, &body, remaining)?;
     parse_chat_completion(&resp)
 }
 
@@ -354,24 +369,29 @@ impl ureq::unversioned::resolver::Resolver for PinnedResolver {
 }
 
 #[cfg(target_os = "macos")]
-fn post_json(ep: &ValidatedEndpoint, bearer: Option<&str>, body: &str) -> Result<Vec<u8>, String> {
+fn post_json(
+    ep: &ValidatedEndpoint,
+    bearer: Option<&str>,
+    body: &str,
+    remaining: Duration,
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     use ureq::unversioned::transport::DefaultConnector;
 
-    let mut builder = ureq::Agent::config_builder()
-        .timeout_global(Some(AI_TIMEOUT))
+    // Always disable environment proxies so connections strictly honor the
+    // validated `PinnedResolver` SocketAddrs without rerouting.
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(remaining))
         .max_redirects(0)
+        .proxy(None)
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::NativeTls)
                 .root_certs(RootCerts::PlatformVerifier)
                 .build(),
-        );
-    if ep.is_loopback_only {
-        builder = builder.proxy(None);
-    }
-    let config = builder.build();
+        )
+        .build();
     // Bind directly to the validated SocketAddrs while keeping the original URI
     // hostname for TLS SNI and certificate verification (prevents DNS rebinding).
     let agent = ureq::Agent::with_parts(
@@ -401,14 +421,18 @@ fn post_json(ep: &ValidatedEndpoint, bearer: Option<&str>, body: &str) -> Result
 }
 
 #[cfg(windows)]
-fn post_json(ep: &ValidatedEndpoint, bearer: Option<&str>, body: &str) -> Result<Vec<u8>, String> {
+fn post_json(
+    ep: &ValidatedEndpoint,
+    bearer: Option<&str>,
+    body: &str,
+    remaining: Duration,
+) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
-        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -424,19 +448,16 @@ fn post_json(ep: &ValidatedEndpoint, bearer: Option<&str>, body: &str) -> Result
     }
 
     let agent = wide(concat!("Walkie/", env!("CARGO_PKG_VERSION")));
-    let access = if ep.is_loopback_only {
-        WINHTTP_ACCESS_TYPE_NO_PROXY
-    } else {
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-    };
     let session = Handle(unsafe {
-        WinHttpOpen(agent.as_ptr(), access, std::ptr::null(), std::ptr::null(), 0)
+        WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0)
     });
     if session.0.is_null() {
         return Err(String::from("WinHttpOpen failed for AI polish"));
     }
+    let rem_ms = remaining.as_millis().clamp(100, 3500) as i32;
+    let stage = (rem_ms / 2).max(100);
     unsafe {
-        WinHttpSetTimeouts(session.0, 1500, 1500, 1500, 2000);
+        WinHttpSetTimeouts(session.0, stage, stage, stage, rem_ms);
     }
     // For loopback Ollama HTTP, connect directly to the validated loopback IP
     // literal so no second DNS resolution can occur; for HTTPS remote APIs, pass

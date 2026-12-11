@@ -181,6 +181,26 @@ pub fn pack_for(lang: &str) -> Option<&'static Pack> {
     PACKS.iter().find(|p| pack_supports(p, lang))
 }
 
+/// Resolve a requested language lock (e.g. `"fa"`, `"en"`, `"zh"`, `"zh-Hans"`)
+/// to a single declared language code in `declared`. Returns `None` if no
+/// matching code exists. Unlike `session_langs`, this NEVER adds a second
+/// bilingual language.
+pub fn resolve_locked_code<'a>(declared_langs: &'a [String], requested: &str) -> Option<&'a str> {
+    let req = requested.trim();
+    if req.is_empty() {
+        return None;
+    }
+    if let Some(exact) = declared_langs.iter().find(|d| d.eq_ignore_ascii_case(req)) {
+        return Some(exact.as_str());
+    }
+    let req_lower = req.to_ascii_lowercase();
+    let prefix = format!("{req_lower}-");
+    declared_langs
+        .iter()
+        .find(|d| d.to_ascii_lowercase().starts_with(&prefix))
+        .map(String::as_str)
+}
+
 /// The languages one session should allow for `lang` in `pack`: the language
 /// itself, plus English when the pack has it, so an English sentence inside a
 /// Persian hold still comes out in English. The language itself is first, which

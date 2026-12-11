@@ -804,6 +804,10 @@ fn build_rules(opts: &PolishOptions<'_>) -> Vec<CompiledRule> {
     rules
 }
 
+fn overlaps_spans(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(s, e)| start < e && s < end)
+}
+
 fn apply_single_pass_replacements(text: &str, opts: &PolishOptions<'_>) -> String {
     let rules = build_rules(opts);
     if rules.is_empty() {
@@ -837,6 +841,12 @@ fn apply_single_pass_replacements(text: &str, opts: &PolishOptions<'_>) -> Strin
                     continue;
                 }
                 let after = i + klen;
+                let span_end_byte = if after < chars.len() { chars[after].0 } else { text.len() };
+                // Never allow a multi-word match starting before a protected span
+                // (e.g. version number or URL) to overlap and rewrite it.
+                if overlaps_spans(byte_pos, span_end_byte, &protected) {
+                    continue;
+                }
                 // Case A: exact word boundary immediately after key (ZWNJ is word-internal!).
                 if after == chars.len() || !is_word_or_zwnj(chars[after].1) {
                     matched = Some((after, rule.replacement.clone()));
@@ -846,6 +856,11 @@ fn apply_single_pass_replacements(text: &str, opts: &PolishOptions<'_>) -> Strin
                 // or directly attached unambiguous multi-char plural suffix (`ها`, `های`, ...).
                 if rule.allow_persian_suffix {
                     if let Some((end_idx, suffix_str)) = match_persian_suffix(&chars, &norm, after) {
+                        let full_end_byte =
+                            if end_idx < chars.len() { chars[end_idx].0 } else { text.len() };
+                        if overlaps_spans(byte_pos, full_end_byte, &protected) {
+                            continue;
+                        }
                         let mut combined = String::with_capacity(rule.replacement.len() + suffix_str.len() + 3);
                         combined.push_str(&rule.replacement);
                         combined.push('\u{200c}');
@@ -1116,5 +1131,25 @@ mod tests {
         assert_eq!(classify_app("Telegram", Some("ru.keepcoder.Telegram")), AppCategory::Messaging);
         assert_eq!(classify_app("Mail", Some("com.apple.mail")), AppCategory::Email);
         assert_eq!(classify_app("Google Chrome", Some("com.google.Chrome")), AppCategory::Other);
+    }
+
+    #[test]
+    fn multi_word_rule_cannot_overlap_protected_version_span() {
+        let custom = vec![VocabRule {
+            from: String::from("نسخه v0.2.0"),
+            to: String::from("REPLACED"),
+            enabled: true,
+        }];
+        let opts = PolishOptions {
+            style: WritingStyle::Clean,
+            category: AppCategory::Code,
+            latinize_english_terms: true,
+            enabled_vocab_packs: &[],
+            custom_vocab: &custom,
+            snippets: &[],
+        };
+        let out = apply_offline("نسخه v0.2.0 آماده شد", &opts);
+        assert!(out.contains("v0.2.0"), "version span was rewritten: {out}");
+        assert!(!out.contains("REPLACED"), "rule overlapped protected span: {out}");
     }
 }

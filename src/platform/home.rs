@@ -822,11 +822,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if raw.is_null() {
                 return 0;
             }
+            // Take `pressed` BEFORE `ReleaseCapture()` because `ReleaseCapture`
+            // synchronously sends `WM_CAPTURECHANGED`, which clears `pressed`!
+            let pressed = unsafe { (*raw).pressed.take() };
             unsafe { ReleaseCapture() };
             let point = point_of(lparam);
             let hide_after = {
                 let m = unsafe { &mut *raw };
-                if let Some(zone) = m.pressed.take() {
+                if let Some(zone) = pressed {
                     let still = {
                         let view = lock_view();
                         zones(m, &view)

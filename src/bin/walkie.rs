@@ -385,7 +385,7 @@ fn run() -> Result<(), String> {
 
     // The detector is what makes the language automatic, so it is fetched once,
     // quietly, instead of asking before the app can be used.
-    if detector.is_none() {
+    if !args.dry_run && detector.is_none() {
         let worker = tx.clone();
         thread::Builder::new()
             .name(String::from("walkie-detector"))
@@ -470,6 +470,20 @@ fn run() -> Result<(), String> {
                 let target = inject::snapshot_target();
                 let pill = indicator.as_ref();
                 if let Some(pill) = pill {
+                    let badge_owned: String = if let Some(ref locked) = app.ptt_cfg.lang_lock {
+                        if let Some(pack) = pools.pack_for_installed(locked, "") {
+                            let pack_langs: Vec<String> =
+                                pack.langs.iter().map(|s| (*s).to_owned()).collect();
+                            langs::resolve_locked_code(&pack_langs, locked)
+                                .unwrap_or("AUTO")
+                                .to_owned()
+                        } else {
+                            String::from("AUTO")
+                        }
+                    } else {
+                        String::from("AUTO")
+                    };
+                    pill.set_lang_badge(&badge_owned);
                     pill.show();
                 }
                 tray::set_active(true);

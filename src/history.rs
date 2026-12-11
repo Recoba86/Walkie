@@ -226,13 +226,21 @@ impl HistoryStore {
             return Ok(false);
         };
         let removed = self.entries.remove(pos);
-        if self.persist_enabled
-            && let Err(e) = self.save()
-        {
-            self.entries.insert(pos, removed);
-            return Err(e);
+        if self.persist_enabled {
+            if let Err(e) = self.save() {
+                self.entries.insert(pos, removed);
+                return Err(e);
+            }
+        } else if removed.persisted {
+            // Even when persistence is currently toggled off, deleting a row that
+            // was previously persisted on disk must update the disk file so it
+            // cannot resurrect on restart.
+            if let Err(e) = remove_id_from_disk(&self.path, id) {
+                self.entries.insert(pos, removed);
+                return Err(e);
+            }
         }
-        if !self.deleted_ids.contains(&id) {
+        if removed.persisted && !self.deleted_ids.contains(&id) {
             self.deleted_ids.push(id);
         }
         Ok(true)
@@ -297,6 +305,37 @@ impl HistoryStore {
             json = serde_json::to_string(&self.entries)
                 .map_err(|e| format!("encode history: {e}"))?;
         }
+        // Even a single huge entry must never exceed MAX_BYTES on disk.
+        if json.len() > MAX_BYTES && !self.entries.is_empty() {
+            if let Some(entry) = self.entries.last_mut() {
+                entry.raw_text = None;
+            }
+            json = serde_json::to_string(&self.entries)
+                .map_err(|e| format!("encode history: {e}"))?;
+            while json.len() > MAX_BYTES {
+                let over = json.len() - MAX_BYTES;
+                let can_shrink = if let Some(entry) = self.entries.last_mut() {
+                    if entry.final_text.is_empty() {
+                        false
+                    } else {
+                        let target_len = entry.final_text.len().saturating_sub(over.max(64));
+                        let mut cut = target_len;
+                        while cut > 0 && !entry.final_text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        entry.final_text.truncate(cut);
+                        true
+                    }
+                } else {
+                    false
+                };
+                if !can_shrink {
+                    break;
+                }
+                json = serde_json::to_string(&self.entries)
+                    .map_err(|e| format!("encode history: {e}"))?;
+            }
+        }
         save_json(&self.path, &json)?;
         for e in &mut self.entries {
             e.persisted = true;
@@ -317,6 +356,22 @@ fn approx_bytes(entries: &[HistoryEntry]) -> usize {
         .sum()
 }
 
+fn remove_id_from_disk(path: &Path, id: u64) -> Result<(), String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let Ok(mut disk) = serde_json::from_str::<Vec<HistoryEntry>>(&text) else {
+        return Ok(());
+    };
+    let before = disk.len();
+    disk.retain(|e| e.id != id);
+    if disk.len() != before {
+        let json = serde_json::to_string(&disk).map_err(|e| format!("encode history: {e}"))?;
+        save_json(path, &json)?;
+    }
+    Ok(())
+}
+
 fn save_json(path: &Path, json: &str) -> Result<(), String> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
@@ -324,18 +379,25 @@ fn save_json(path: &Path, json: &str) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
     let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
     {
         use std::io::Write;
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // Create the temp file directly with mode 0600 so transcripts are never
-            // briefly world-readable before rename.
+            // Create a fresh temp file directly with mode 0600 so transcripts are
+            // never briefly world-readable before rename (and pre-existing looser
+            // temp files cannot survive).
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         f.write_all(json.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
         f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     }
@@ -521,6 +583,89 @@ mod tests {
         assert_eq!(reloaded.entries().len(), 1);
         reloaded.clear().unwrap();
         assert!(!p.exists());
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn deleting_persisted_row_while_off_updates_disk_and_ephemeral_id_cannot_delete_disk_row() {
+        let p = tmp_path("off_delete");
+        {
+            let mut s1 = HistoryStore::load_from(p.clone(), true, false, 30);
+            let e1 = s1.record(
+                String::from("Notes"),
+                AppCategory::Notes,
+                String::from("Persian"),
+                WritingStyle::Clean,
+                "متن اول",
+                String::from("متن اول"),
+                2,
+                1.0,
+                20.0,
+                true,
+                String::new(),
+            );
+            let e2 = s1.record(
+                String::from("Notes"),
+                AppCategory::Notes,
+                String::from("Persian"),
+                WritingStyle::Clean,
+                "متن دوم",
+                String::from("متن دوم"),
+                2,
+                1.0,
+                20.0,
+                true,
+                String::new(),
+            );
+            // Toggle persistence off and delete persisted e2: disk must also drop e2.
+            s1.set_policy(false, false, 30);
+            assert!(s1.delete(e2.id).unwrap());
+            assert_eq!(e1.id, 1);
+        }
+        // Fresh restart with persistence disabled: ephemeral entry also gets id=1.
+        // Deleting ephemeral id=1 must NOT delete persisted id=1 when re-enabled!
+        let mut s2 = HistoryStore::load_from(p.clone(), false, false, 30);
+        let eph = s2.record(
+            String::from("Mail"),
+            AppCategory::Email,
+            String::from("Persian"),
+            WritingStyle::Clean,
+            "موقت",
+            String::from("موقت"),
+            1,
+            0.5,
+            10.0,
+            true,
+            String::new(),
+        );
+        assert_eq!(eph.id, 1);
+        assert!(s2.delete(eph.id).unwrap());
+        s2.set_policy(true, false, 30);
+        assert_eq!(s2.entries().len(), 1);
+        assert_eq!(s2.entries()[0].final_text, "متن اول");
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn single_oversized_entry_is_clamped_within_two_mib_cap() {
+        let p = tmp_path("oversize");
+        let mut s = HistoryStore::load_from(p.clone(), true, true, 30);
+        let huge = "a".repeat(MAX_BYTES + 200_000);
+        s.record(
+            String::from("Notes"),
+            AppCategory::Notes,
+            String::from("English"),
+            WritingStyle::Clean,
+            &huge,
+            huge.clone(),
+            1,
+            1.0,
+            10.0,
+            true,
+            String::new(),
+        );
+        let written = fs::read(&p).expect("history.json written");
+        assert!(written.len() <= MAX_BYTES, "wrote {} bytes > {}", written.len(), MAX_BYTES);
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 }

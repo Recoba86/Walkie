@@ -508,7 +508,7 @@ fn run_core_loop(
 
     let mut hook: Option<Hook> = try_start_hook(chord, cfg.hands_free_double_tap, &hook_tx);
 
-    if detector.is_none() {
+    if !args.dry_run && detector.is_none() {
         let worker = tx.clone();
         let _ = thread::Builder::new().name(String::from("walkie-detector")).spawn(move || {
             let name = String::from(langs::DETECTOR);
@@ -621,16 +621,20 @@ fn run_core_loop(
                 let session_id = app.session_seq;
 
                 let target = inject::snapshot_target();
-                let badge = if let Some(ref locked) = app.ptt_cfg.lang_lock {
-                    if pools.pack_for_installed(locked, "").is_some() {
-                        locked.as_str()
+                let badge_owned: String = if let Some(ref locked) = app.ptt_cfg.lang_lock {
+                    if let Some(pack) = pools.pack_for_installed(locked, "") {
+                        let pack_langs: Vec<String> =
+                            pack.langs.iter().map(|s| (*s).to_owned()).collect();
+                        langs::resolve_locked_code(&pack_langs, locked)
+                            .unwrap_or("AUTO")
+                            .to_owned()
                     } else {
-                        "AUTO"
+                        String::from("AUTO")
                     }
                 } else {
-                    "AUTO"
+                    String::from("AUTO")
                 };
-                panels::set_lang_badge(badge);
+                panels::set_lang_badge(&badge_owned);
                 panels::show_pill();
                 tray::set_active(true);
                 sound::play(Cue::Start, app.cfg.sound_cues);

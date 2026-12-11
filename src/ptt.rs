@@ -217,11 +217,11 @@ pub fn record(
     let pack_file = String::from(start.file);
     let models = pools.get(&pack_file)?;
     let active = if let Some(ref code) = locked_active {
-        // Strict language lock: pass ONLY the locked language code (not bilingual
-        // `session_langs`, which adds `en` alongside `fa`).
+        // Strict language lock: pass ONLY the single locked language code (never
+        // bilingual `session_langs`, and resolving `zh` -> `zh-Hans`).
         let dec = declared(&models);
-        if let Some(exact) = dec.iter().find(|d| d.eq_ignore_ascii_case(code)) {
-            vec![exact.clone()]
+        if let Some(exact) = langs::resolve_locked_code(&dec, code) {
+            vec![exact.to_owned()]
         } else {
             session_codes(&models, start.langs)
         }
@@ -323,12 +323,76 @@ pub fn record(
                 .iter()
                 .fold(0.0f32, |loudest, sample| loudest.max(sample.abs()));
             on_level(peak);
-            if in_gap {
+
+            // Re-poll immediately AFTER reading the audio chunk so a key-up
+            // (`HoldGap` / `Stop`) or `Cancel` that arrived while reading is
+            // honored BEFORE any post-release samples are committed to ASR.
+            let mut cutoff_samples: Option<usize> = None;
+            match poll() {
+                Signal::Continue => {}
+                Signal::HoldGap => {
+                    if !in_gap {
+                        in_gap = true;
+                        released_at = Instant::now();
+                        let max_pre = (released_at
+                            .saturating_duration_since(started)
+                            .as_secs_f64()
+                            * SR as f64)
+                            .round() as usize;
+                        cutoff_samples = Some(max_pre);
+                    }
+                }
+                Signal::ResumeFromGap => {
+                    in_gap = false;
+                    hands_free = true;
+                    if !gap_buf.is_empty() {
+                        pending.extend_from_slice(&gap_buf);
+                        history.extend_from_slice(&gap_buf);
+                        gap_buf.clear();
+                    }
+                }
+                Signal::Stop => {
+                    if !in_gap {
+                        released_at = Instant::now();
+                        let max_pre = (released_at
+                            .saturating_duration_since(started)
+                            .as_secs_f64()
+                            * SR as f64)
+                            .round() as usize;
+                        cutoff_samples = Some(max_pre);
+                    }
+                    finished = true;
+                }
+                Signal::Cancel => {
+                    released_at = Instant::now();
+                    end = End::Cancelled;
+                    cancelled = true;
+                    finished = true;
+                }
+            }
+
+            if cancelled {
+                break;
+            }
+
+            if let Some(max_pre) = cutoff_samples {
+                let take_pre = max_pre.saturating_sub(history.len()).min(got);
+                if take_pre > 0 {
+                    pending.extend_from_slice(&scratch[..take_pre]);
+                    history.extend_from_slice(&scratch[..take_pre]);
+                }
+                if in_gap && take_pre < got {
+                    gap_buf.extend_from_slice(&scratch[take_pre..got]);
+                }
+            } else if in_gap {
                 // Hold gap audio separately until we know whether tap 2 latches.
                 gap_buf.extend_from_slice(&scratch[..got]);
             } else {
                 pending.extend_from_slice(&scratch[..got]);
                 history.extend_from_slice(&scratch[..got]);
+            }
+
+            if !finished && !in_gap {
                 while pending.len() >= block {
                     let t = Instant::now();
                     let events = session.push(&pending[..block]);
@@ -337,6 +401,9 @@ pub fn record(
                     preview!();
                     pending.drain(..block);
                 }
+            }
+            if finished {
+                break;
             }
         }
 
