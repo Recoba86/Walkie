@@ -101,7 +101,7 @@ xattr -cr /Applications/Walkie.app
 bash tools/fetch-models.sh
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
 cargo test --release --lib
-VERSION=v0.2.3 bash tools/bundle-macos.sh
+VERSION=v0.2.4 bash tools/bundle-macos.sh
 ```
 
 </div>
