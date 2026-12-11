@@ -2,7 +2,7 @@
 //
 // Walkie Signal — Modern Windows Settings Dialogs (Light & Dark).
 //
-// Split into two focused, clutter-free Walkie Signal dialogs matching `home.rs`:
+// Focused Walkie Signal dialogs matching `home.rs`:
 //   - `SettingsMode::ShortcutMic`: Microphone selector, tactile Record Shortcut
 //     button, and Quick preset dropdown (zero duplicate checkboxes).
 //   - `SettingsMode::AiPolish`: Optional Custom AI Polish presets, OpenAI-compat
@@ -32,11 +32,12 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CallNextHookEx, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
+    GetClientRect, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, IsDialogMessageW,
     KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
@@ -44,11 +45,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT,
     WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::ai_polish::{self, AI_PRESETS, AiPolishConfig, AiProvider};
-use crate::app::{Cmd, Event, Settings};
+use crate::app::{Cmd, Event, Settings, SmartRule};
 use crate::config::ThemeMode;
 use crate::platform::hotkey::{self, Chord};
 use crate::platform::icon;
@@ -64,6 +65,8 @@ const ES_PASSWORD: u32 = 0x0020;
 const ID_COMBO: usize = 101;
 const ID_CAPTURE: usize = 102;
 const ID_SHORTCUT_PRESET: usize = 109;
+const ID_SPOKEN: usize = 110;
+const ID_WRITTEN: usize = 111;
 
 const CBN_SELCHANGE: u16 = 1;
 
@@ -125,6 +128,7 @@ const VK_RMENU: u16 = 0xA5;
 pub enum SettingsMode {
     ShortcutMic,
     AiPolish,
+    Smart(SmartRule),
 }
 
 /// Win32 `DRAWITEMSTRUCT` (matches Windows SDK ABI for `WM_DRAWITEM`).
@@ -490,6 +494,8 @@ struct Model {
     combo: HWND,
     capture: HWND,
     shortcut_preset: HWND,
+    spoken: HWND,
+    written: HWND,
     ai_enable: HWND,
     ai_clean: HWND,
     ai_provider: HWND,
@@ -589,14 +595,14 @@ fn run(
     mode: SettingsMode,
     ready: Sender<Result<isize, String>>,
 ) {
-    if mode == SettingsMode::ShortcutMic {
-        hotkey::set_paused(true);
-    }
+    hotkey::set_paused(true);
     let dpi = screen_dpi();
     let pal = palette(resolve_dark(theme));
     let (client_w, client_h, win_title) = match mode {
         SettingsMode::ShortcutMic => (SHORTCUT_W, SHORTCUT_H, "Walkie · Shortcut & Microphone"),
         SettingsMode::AiPolish => (AI_W, AI_H, "Walkie · Custom AI Polish"),
+        SettingsMode::Smart(SmartRule::Vocabulary) => (480, 278, "Walkie · Add vocabulary rule"),
+        SettingsMode::Smart(SmartRule::Snippet) => (480, 344, "Walkie · Add voice snippet"),
     };
 
     unsafe {
@@ -694,6 +700,8 @@ fn run(
             combo: std::ptr::null_mut(),
             capture: std::ptr::null_mut(),
             shortcut_preset: std::ptr::null_mut(),
+            spoken: std::ptr::null_mut(),
+            written: std::ptr::null_mut(),
             ai_enable: std::ptr::null_mut(),
             ai_clean: std::ptr::null_mut(),
             ai_provider: std::ptr::null_mut(),
@@ -711,6 +719,7 @@ fn run(
         match mode {
             SettingsMode::ShortcutMic => fill_shortcut_mic(&mut model, &values),
             SettingsMode::AiPolish => fill_ai_polish(&mut model, &values),
+            SettingsMode::Smart(kind) => fill_smart_rule(&mut model, kind),
         }
 
         if let Ok(mut slot) = AI_TEST.lock() {
@@ -772,6 +781,30 @@ unsafe fn add_ctl(
         unsafe { SendMessageW(ctl, WM_SETFONT, f as usize, 1) };
     }
     ctl
+}
+
+unsafe fn fill_smart_rule(model: &mut Model, kind: SmartRule) {
+    let (label, height, style) = match kind {
+        SmartRule::Vocabulary => ("Replace with", 26, ES_AUTOHSCROLL),
+        SmartRule::Snippet => (
+            "Text to insert",
+            92,
+            WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+        ),
+    };
+    let edit = WS_TABSTOP | WS_BORDER;
+    let button = BS_OWNERDRAW as u32 | WS_TABSTOP;
+    let footer = 200 + height;
+    unsafe {
+        add_ctl(model, 0, "STATIC", "Spoken phrase", 0, 32, 66, 416, 18, 0, false);
+        model.spoken = add_ctl(model, 0, "EDIT", "", edit | ES_AUTOHSCROLL, 32, 88, 416, 26, ID_SPOKEN, false);
+        add_ctl(model, 0, "STATIC", label, 0, 32, 128, 416, 18, 0, false);
+        model.written = add_ctl(model, 0, "EDIT", "", edit | style, 32, 150, 416, height, ID_WRITTEN, false);
+        model.hint = add_ctl(model, 0, "STATIC", "", 0, 18, footer + 6, 252, 20, 0, false);
+        model.cancel = add_ctl(model, 0, "BUTTON", "Cancel", button, 282, footer, 86, 32, ID_CANCEL, true);
+        model.ok = add_ctl(model, 0, "BUTTON", "Add", button, 378, footer, 86, 32, ID_OK, true);
+        SetFocus(model.spoken);
+    }
 }
 
 unsafe fn fill_shortcut_mic(m: &mut Model, values: &Settings) {
@@ -887,7 +920,6 @@ unsafe fn fill_shortcut_mic(m: &mut Model, values: &Settings) {
 
 unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
     let ai = values.ai_polish.clone().unwrap_or_default();
-    let has_key = crate::secret::has_ai_api_key();
     let mark = |on: bool| if on { BST_CHECKED } else { 0 };
 
     // Card 1 (x=16..524, y=50..186): Toggles + 6 Preset Chips
@@ -996,8 +1028,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         )
     };
 
-    let key_label = if has_key { "API Key (saved):" } else { "API Key:" };
-    unsafe { add_ctl(m, 0, "STATIC", key_label, 0, 32, 332, 86, 18, 0, false) };
+    unsafe { add_ctl(m, 0, "STATIC", "API Key:", 0, 32, 332, 86, 18, 0, false) };
     m.ai_key = unsafe {
         add_ctl(
             m,
@@ -1066,7 +1097,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             m,
             0,
             "STATIC",
-            if has_key {
+            if crate::secret::has_ai_api_key(&ai) {
                 "API key is saved in Windows Credential Manager (leave blank to keep)."
             } else {
                 "Enter any OpenAI-compatible Base URL, model, and API key, then Test."
@@ -1087,7 +1118,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             m,
             0,
             "STATIC",
-            "API keys are saved in Windows Credential Manager (never config.json).",
+            "Keys are saved separately for each provider and Base URL.",
             0,
             18,
             446,
@@ -1209,6 +1240,14 @@ unsafe fn paint_dialog(hwnd: HWND, m: &Model) {
     };
 
     match m.mode {
+        SettingsMode::Smart(kind) => {
+            let (title, height) = match kind {
+                SmartRule::Vocabulary => ("Add vocabulary rule", 142),
+                SmartRule::Snippet => ("Add voice snippet", 208),
+            };
+            draw_text(title, 18, 14, 440, 26, m.title_font, p.text_primary);
+            draw_card(16, 50, 448, height);
+        }
         SettingsMode::ShortcutMic => {
             draw_text("Shortcut & Microphone", 18, 14, 380, 26, m.title_font, p.text_primary);
             draw_card(16, 50, 448, 74);
@@ -1353,7 +1392,7 @@ unsafe fn read_ai_from_dialog(m: &Model) -> (AiPolishConfig, String, bool) {
     let checked = |ctl: HWND| unsafe { SendMessageW(ctl, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
     let prov_sel = unsafe { SendMessageW(m.ai_provider, CB_GETCURSEL, 0, 0) };
     let provider = if prov_sel == 1 { AiProvider::Ollama } else { AiProvider::OpenAiCompat };
-    let cfg = AiPolishConfig {
+    let mut cfg = AiPolishConfig {
         enabled: checked(m.ai_enable),
         provider,
         endpoint: unsafe { read_edit_text(m.ai_endpoint) }.trim().to_owned(),
@@ -1361,6 +1400,9 @@ unsafe fn read_ai_from_dialog(m: &Model) -> (AiPolishConfig, String, bool) {
         api_key_env: unsafe { read_edit_text(m.ai_env) }.trim().to_owned(),
         enhance_clean: checked(m.ai_clean),
     };
+    if let Some(previous) = &m.base.ai_polish {
+        cfg.discard_inherited_env(previous);
+    }
     let key = unsafe { read_edit_text(m.ai_key) };
     let clear_key = checked(m.ai_clear_key);
     (cfg, key, clear_key)
@@ -1424,6 +1466,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let notify = ((wparam >> 16) & 0xffff) as u16;
             let id = (wparam & 0xffff) as usize;
+            if (id == ID_AI_ENDPOINT && u32::from(notify) == EN_CHANGE)
+                || (id == ID_AI_PROVIDER && notify == CBN_SELCHANGE)
+            {
+                let model = unsafe { &*raw };
+                unsafe {
+                    SetWindowTextW(model.ai_key, wide("").as_ptr());
+                    SetWindowTextW(model.ai_env, wide("").as_ptr());
+                    SendMessageW(model.ai_clear_key, BM_SETCHECK, 0, 0);
+                    SetWindowTextW(model.ai_status, wide("Destination changed. Test before saving.").as_ptr());
+                }
+                return 0;
+            }
             if notify == CBN_SELCHANGE && id == ID_SHORTCUT_PRESET {
                 let m = unsafe { &mut *raw };
                 let sel = unsafe { SendMessageW(m.shortcut_preset, CB_GETCURSEL, 0, 0) };
@@ -1463,6 +1517,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         0,
                     );
                     SetWindowTextW(m.ai_endpoint, wide(preset.base_url).as_ptr());
+                    SetWindowTextW(m.ai_key, wide("").as_ptr());
+                    SetWindowTextW(m.ai_env, wide("").as_ptr());
+                    SendMessageW(m.ai_clear_key, BM_SETCHECK, 0, 0);
                     SetWindowTextW(m.ai_model, wide(preset.model).as_ptr());
                     SetWindowTextW(
                         m.ai_status,
@@ -1516,7 +1573,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 slot.hwnd = 0;
                 slot.message = None;
             }
-            hotkey::set_paused(false);
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if !raw.is_null() {
                 let m = unsafe { Box::from_raw(raw) };
@@ -1541,14 +1597,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn run_ai_test(hwnd: HWND, raw: *mut Model) {
     let (ai_cfg, draft_key, status_ctl) = {
         let m = unsafe { &*raw };
-        let (cfg, key, _) = unsafe { read_ai_from_dialog(m) };
-        (cfg, key, m.ai_status)
+        let (cfg, key, clear) = unsafe { read_ai_from_dialog(m) };
+        let draft = if clear { Some(String::new()) } else { Some(key).filter(|key| !key.trim().is_empty()) };
+        (cfg, draft, m.ai_status)
     };
     unsafe { SetWindowTextW(status_ctl, wide("Testing connection…").as_ptr()) };
     let target_hwnd = hwnd as isize;
-    let draft_opt = if draft_key.trim().is_empty() { None } else { Some(draft_key) };
     let _ = thread::Builder::new().name(String::from("walkie-ai-test-dlg")).spawn(move || {
-        let res = ai_polish::test_connection(&ai_cfg, draft_opt.as_deref());
+        let res = ai_polish::test_connection(&ai_cfg, draft_key.as_deref());
         let text = match res {
             Ok(msg) => format!("OK: {msg}"),
             Err(e) => format!("Error: {e}"),
@@ -1563,25 +1619,38 @@ unsafe fn run_ai_test(hwnd: HWND, raw: *mut Model) {
 }
 
 unsafe fn submit(hwnd: HWND, raw: *mut Model) {
-    let (next, tx) = {
+    let (command, tx) = {
         let m = unsafe { &*raw };
-        let mut next = m.base.clone();
-        match m.mode {
+        let command = match m.mode {
+            SettingsMode::Smart(kind) => {
+                let spoken = unsafe { read_edit_text(m.spoken) };
+                let written = unsafe { read_edit_text(m.written) };
+                let Some(command) = kind.command(&spoken, &written) else {
+                    set_hint_hwnd(m.hint, "Please fill in both fields.");
+                    unsafe { SetFocus(if spoken.trim().is_empty() { m.spoken } else { m.written }) };
+                    return;
+                };
+                command
+            }
             SettingsMode::ShortcutMic => {
                 let sel = unsafe { SendMessageW(m.combo, CB_GETCURSEL, 0, 0) };
-                next.device = if sel <= 0 { None } else { m.devices.get(sel as usize - 1).cloned() };
-                next.chord = m.chord.clone();
+                Cmd::ApplySettings {
+                    device: if sel <= 0 { None } else { m.devices.get(sel as usize - 1).cloned() },
+                    chord: m.chord.clone(),
+                }
             }
             SettingsMode::AiPolish => {
                 let (ai_cfg, ai_key, clear_key) = unsafe { read_ai_from_dialog(m) };
-                next.ai_polish = Some(ai_cfg);
-                next.ai_api_key_update = if ai_key.trim().is_empty() { None } else { Some(ai_key) };
-                next.clear_ai_api_key = clear_key;
+                Cmd::SaveAiPolish {
+                    config: Box::new(ai_cfg),
+                    api_key_update: (!ai_key.trim().is_empty()).then_some(ai_key),
+                    clear_api_key: clear_key,
+                }
             }
-        }
-        (next, m.tx.clone())
+        };
+        (command, m.tx.clone())
     };
-    let _ = tx.send(Event::Cmd(Cmd::ApplySettings(Box::new(next))));
+    let _ = tx.send(Event::Cmd(command));
     unsafe { DestroyWindow(hwnd) };
 }
 
@@ -1794,14 +1863,19 @@ mod tests {
             sound_cues: true,
             latinize_english_terms: true,
             ai_polish: Some(AiPolishConfig::default()),
-            ai_api_key_update: None,
-            clear_ai_api_key: false,
         };
         let devices = vec![String::from("Microphone (Test)"), String::from("Line in")];
-        let window = open(tx, values, devices, ThemeMode::System, SettingsMode::ShortcutMic)
-            .expect("the window is created");
-        assert!(window.is_open());
-        window.close();
+        for mode in [
+            SettingsMode::ShortcutMic,
+            SettingsMode::AiPolish,
+            SettingsMode::Smart(SmartRule::Vocabulary),
+            SettingsMode::Smart(SmartRule::Snippet),
+        ] {
+            let window = open(tx.clone(), values.clone(), devices.clone(), ThemeMode::System, mode)
+                .expect("the window is created");
+            assert!(window.is_open());
+            window.close();
+        }
     }
 
     #[test]

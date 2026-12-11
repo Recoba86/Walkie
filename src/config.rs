@@ -160,6 +160,10 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn with_shortcut(&self, chord: String, device: Option<String>) -> Self {
+        Self { chord, device, onboarding_done: true, ..self.clone() }
+    }
+
     /// Live preview on (the `realtime` mode) or off (the `release` mode).
     pub fn is_realtime(&self) -> bool {
         !self.mode.eq_ignore_ascii_case("release")
@@ -355,6 +359,47 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     save_to(&path(), cfg)
 }
 
+pub fn save_ai(
+    current: &mut Config,
+    next: AiPolishConfig,
+    key: Option<&str>,
+    clear: bool,
+) -> Result<(), String> {
+    save_ai_with(current, next, key, clear, save, |ai, key, clear| {
+        if clear {
+            crate::secret::clear_ai_api_key(ai)
+        } else if let Some(key) = key {
+            crate::secret::save_ai_api_key(ai, key)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn save_ai_with(
+    current: &mut Config,
+    next: AiPolishConfig,
+    key: Option<&str>,
+    clear: bool,
+    mut write: impl FnMut(&Config) -> Result<(), String>,
+    update_key: impl FnOnce(&AiPolishConfig, Option<&str>, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let key = key.map(str::trim).filter(|key| !key.is_empty());
+    if (next.enabled && !clear) || key.is_some() || next.endpoint != current.ai_polish.endpoint
+        || next.provider != current.ai_polish.provider
+    {
+        crate::ai_polish::validate_endpoint(&next)?;
+    }
+    let candidate = Config { ai_polish: next, ..current.clone() };
+    write(&candidate)?;
+    if let Err(error) = update_key(&candidate.ai_polish, key, clear) {
+        write(current).map_err(|rollback| format!("{error}; restoring settings failed: {rollback}"))?;
+        return Err(error);
+    }
+    *current = candidate;
+    Ok(())
+}
+
 fn save_to(path: &Path, cfg: &Config) -> Result<(), String> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
@@ -385,6 +430,56 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn saving_shortcut_uses_latest_settings_not_the_open_dialog_snapshot() {
+        let latest = Config {
+            hands_free_double_tap: false,
+            sound_cues: false,
+            mode: "release".into(),
+            history_enabled: true,
+            ..Config::default()
+        };
+        let updated = latest.with_shortcut("f7".into(), Some("USB".into()));
+        assert_eq!(updated.chord, "f7");
+        assert_eq!(updated.device.as_deref(), Some("USB"));
+        assert!(!updated.hands_free_double_tap && !updated.sound_cues && !updated.is_realtime());
+        assert!(updated.onboarding_done && updated.history_enabled);
+        assert_eq!(latest.chord, default_chord());
+    }
+
+    #[test]
+    fn invalid_ai_destination_does_not_touch_settings_or_credentials() {
+        let mut config = Config::default();
+        let before = config.ai_polish.clone();
+        let invalid = AiPolishConfig { endpoint: "invalid".into(), ..Default::default() };
+        let error = save_ai_with(&mut config, invalid, Some("test-key"), false,
+            |_| panic!("unexpected config write"), |_, _, _| panic!("unexpected credential update"));
+        assert!(error.is_err());
+        assert_eq!(config.ai_polish, before);
+    }
+
+    #[test]
+    fn failed_ai_save_preserves_current_config_and_does_not_apply_key() {
+        let mut config = Config::default();
+        let before = config.ai_polish.clone();
+        let next = AiPolishConfig { enabled: true, ..Default::default() };
+        assert!(save_ai_with(&mut config, next, Some("test-key"), false,
+            |_| Err("full".into()), |_, _, _| panic!("unexpected credential update")).is_err());
+        assert_eq!(config.ai_polish, before);
+    }
+
+    #[test]
+    fn failed_key_write_rolls_back_config() {
+        let mut config = Config::default();
+        let mut writes = Vec::new();
+        let next = AiPolishConfig { enabled: true, ..Default::default() };
+        assert!(save_ai_with(&mut config, next, Some("test-key"), false,
+            |candidate| { writes.push(candidate.ai_polish.enabled); Ok(()) },
+            |_, _, _| Err("vault unavailable".into())).is_err());
+        assert_eq!(writes, [true, false]);
+        assert!(!config.ai_polish.enabled);
     }
 
     #[test]

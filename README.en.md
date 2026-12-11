@@ -63,6 +63,8 @@ Grab the latest binaries from [**GitHub Releases**](https://github.com/Recoba86/
 <details>
 <summary><strong>Optional AI Polish (Custom API / Local Ollama)</strong></summary>
 
+**Upgrading to 0.2.5:** Re-enter any previously saved API key once for the intended provider and Base URL. Walkie no longer reuses saved keys across destinations.
+
 Strictly **off by default**. Walkie's offline `Clean` engine already fixes Persian half-spaces (ZWNJ) and technical terms (`GitHub`, `Opus`, `PR`, …) locally with zero latency.
 
 If you want LLM rewriting for `Formal` style, open **AI Polish** and connect any OpenAI-compatible **Base URL** (OpenAI, OpenRouter, DeepSeek, Groq, or local **Ollama / LM Studio**) with live **Test Connection**. API keys are never stored in `config.json`, and every request has a 3.5s timeout with silent fallback to offline `Clean`.
@@ -71,6 +73,9 @@ If you want LLM rewriting for `Formal` style, open **AI Polish** and connect any
 
 <details>
 <summary><strong>Shortcuts, CLI &amp; Storage Paths</strong></summary>
+
+- **History:** Enabling disk storage only affects future dictations. Earlier session-only text stays off disk.
+- **Smart Text:** On Windows, use **Add rule** for vocabulary replacements or **Add snippet** to expand a spoken phrase into longer text.
 
 - **Supported triggers (macOS &amp; Windows):** Any single keyboard key (`Fn`, `RightCtrl`, `RightOpt`, `PgUp`/`PgDn`, `F1–F24`, …), modifier chords, and side mouse buttons (`Mouse3`–`Mouse5`). Press `Esc` anytime to cancel.
 - **CLI flags:** Run `Walkie --help` for optional overrides (`--chord`, `--mode`, `--device`, `--dry-run`, `--background`).
@@ -90,7 +95,7 @@ If you want LLM rewriting for `Formal` style, open **AI Polish** and connect any
 bash tools/fetch-models.sh
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
 cargo test --release --lib
-VERSION=v0.2.4 bash tools/bundle-macos.sh
+VERSION=v0.2.5 bash tools/bundle-macos.sh
 ```
 
 **Windows (x64):**

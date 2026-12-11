@@ -73,6 +73,8 @@ pub struct HistoryStore {
     entries: Vec<HistoryEntry>,
     deleted_ids: Vec<u64>,
     cleared_disk: bool,
+    read_failed: bool,
+    last_error: Option<String>,
 }
 
 impl HistoryStore {
@@ -87,13 +89,13 @@ impl HistoryStore {
         store_raw_text: bool,
         retention_days: u32,
     ) -> Self {
-        let mut entries: Vec<HistoryEntry> = if persist_enabled {
-            fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Vec<HistoryEntry>>(&s).ok())
-                .unwrap_or_default()
+        let (mut entries, last_error) = if persist_enabled {
+            match read_disk(&path) {
+                Ok(entries) => (entries, None),
+                Err(error) => (Vec::new(), Some(error)),
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         for e in &mut entries {
             e.persisted = true;
@@ -108,12 +110,49 @@ impl HistoryStore {
             entries,
             deleted_ids: Vec::new(),
             cleared_disk: false,
+            read_failed: last_error.is_some(),
+            last_error,
         };
         let pruned = store.prune(now_unix_s());
         if persist_enabled && pruned {
-            let _ = store.save();
+            store.last_error = store.save().err();
         }
         store
+    }
+
+    pub fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+
+    pub fn save_policy(
+        &mut self,
+        runtime: &mut config::Config,
+        saved: &mut config::Config,
+        enabled: bool,
+        raw: bool,
+        days: u32,
+        write: impl FnOnce(&config::Config) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let candidate = config::Config {
+            history_enabled: enabled,
+            store_raw_text: raw,
+            history_retention_days: days,
+            ..saved.clone()
+        };
+        if let Err(error) = write(&candidate) {
+            runtime.history_enabled &= enabled;
+            runtime.store_raw_text &= raw;
+            saved.history_enabled &= enabled;
+            saved.store_raw_text &= raw;
+            self.set_policy(runtime.history_enabled, runtime.store_raw_text, runtime.history_retention_days);
+            return Err(error);
+        }
+        *saved = candidate;
+        runtime.history_enabled = enabled;
+        runtime.store_raw_text = raw;
+        runtime.history_retention_days = days;
+        self.set_policy(enabled, raw, days);
+        self.take_error().map_or(Ok(()), Err)
     }
 
     pub fn set_policy(&mut self, persist_enabled: bool, store_raw_text: bool, retention_days: u32) {
@@ -121,13 +160,19 @@ impl HistoryStore {
         self.persist_enabled = persist_enabled;
         self.store_raw_text = store_raw_text;
         self.retention_days = retention_days;
-        if persist_enabled && !was_enabled {
+        if persist_enabled && (!was_enabled || self.read_failed) {
             // Merge any un-cleared disk history without duplicating already-persisted
             // entries or resurrecting rows deleted during this session.
-            if !self.cleared_disk
-                && let Ok(text) = fs::read_to_string(&self.path)
-                && let Ok(mut disk) = serde_json::from_str::<Vec<HistoryEntry>>(&text)
-            {
+            if !self.cleared_disk {
+                let mut disk = match read_disk(&self.path) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        self.read_failed = true;
+                        self.last_error = Some(error);
+                        return;
+                    }
+                };
+                self.read_failed = false;
                 disk.retain(|e| !self.deleted_ids.contains(&e.id));
                 for e in &mut disk {
                     e.persisted = true;
@@ -149,21 +194,15 @@ impl HistoryStore {
                         next = next.saturating_add(1);
                     }
                     existing_ids.push(e.id);
-                    e.persisted = true;
                     disk.push(e);
                 }
                 self.entries = disk;
                 self.next_id = next;
-            } else {
-                for e in &mut self.entries {
-                    e.persisted = true;
-                }
             }
             self.cleared_disk = false;
-            self.prune(now_unix_s());
-            let _ = self.save();
-        } else if persist_enabled && self.prune(now_unix_s()) {
-            let _ = self.save();
+        }
+        if persist_enabled && self.prune(now_unix_s()) {
+            self.last_error = self.save().err();
         }
     }
 
@@ -191,7 +230,8 @@ impl HistoryStore {
         note: String,
     ) -> HistoryEntry {
         let now = now_unix_s();
-        let raw_opt = if self.store_raw_text && raw_text != final_text {
+        let persisted = self.persist_enabled && !self.read_failed;
+        let raw_opt = if persisted && self.store_raw_text && raw_text != final_text {
             Some(raw_text.to_owned())
         } else {
             None
@@ -210,13 +250,13 @@ impl HistoryStore {
             wrote_ms,
             ok,
             note,
-            persisted: self.persist_enabled,
+            persisted,
         };
         self.next_id = self.next_id.saturating_add(1);
         self.entries.push(entry.clone());
         self.prune(now);
-        if self.persist_enabled {
-            let _ = self.save();
+        if persisted {
+            self.last_error = self.save().err();
         }
         entry
     }
@@ -226,7 +266,7 @@ impl HistoryStore {
             return Ok(false);
         };
         let removed = self.entries.remove(pos);
-        if self.persist_enabled {
+        if self.persist_enabled && removed.persisted {
             if let Err(e) = self.save() {
                 self.entries.insert(pos, removed);
                 return Err(e);
@@ -247,10 +287,13 @@ impl HistoryStore {
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
-        if self.path.exists() {
-            fs::remove_file(&self.path)
-                .map_err(|e| format!("could not remove {}: {e}", self.path.display()))?;
+        if let Err(error) = fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("could not remove {}: {error}", self.path.display()));
         }
+        self.read_failed = false;
+        self.last_error = None;
         self.entries.clear();
         self.deleted_ids.clear();
         self.cleared_disk = true;
@@ -297,13 +340,21 @@ impl HistoryStore {
     }
 
     fn save(&mut self) -> Result<(), String> {
-        let json = encode_bounded(&mut self.entries)?;
-        save_json(&self.path, &json)?;
-        for e in &mut self.entries {
-            e.persisted = true;
+        if self.read_failed {
+            return Err(String::from("History could not be read; disk writes are paused"));
         }
-        Ok(())
+        let mut disk: Vec<_> = self.entries.iter().filter(|entry| entry.persisted).cloned().collect();
+        let json = encode_bounded(&mut disk)?;
+        save_json(&self.path, &json)
     }
+}
+
+fn truncate_utf8(value: &mut String, limit: usize) {
+    let mut cut = limit.min(value.len());
+    while !value.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    value.truncate(cut);
 }
 
 fn encode_bounded(entries: &mut Vec<HistoryEntry>) -> Result<String, String> {
@@ -327,11 +378,7 @@ fn encode_bounded(entries: &mut Vec<HistoryEntry>) -> Result<String, String> {
                     false
                 } else {
                     let target_len = entry.final_text.len().saturating_sub(over.max(64));
-                    let mut cut = target_len;
-                    while cut > 0 && !entry.final_text.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    entry.final_text.truncate(cut);
+                    truncate_utf8(&mut entry.final_text, target_len);
                     true
                 }
             } else {
@@ -347,10 +394,8 @@ fn encode_bounded(entries: &mut Vec<HistoryEntry>) -> Result<String, String> {
         if json.len() > MAX_BYTES {
             if let Some(entry) = entries.last_mut() {
                 entry.note.clear();
-                entry
-                    .app_name
-                    .truncate(entry.app_name.floor_char_boundary(64.min(entry.app_name.len())));
-                entry.lang.truncate(entry.lang.floor_char_boundary(32.min(entry.lang.len())));
+                truncate_utf8(&mut entry.app_name, 64);
+                truncate_utf8(&mut entry.lang, 32);
             }
             json = serde_json::to_string(entries).map_err(|e| format!("encode history: {e}"))?;
             if json.len() > MAX_BYTES {
@@ -374,14 +419,17 @@ fn approx_bytes(entries: &[HistoryEntry]) -> usize {
         .sum()
 }
 
-fn remove_id_from_disk(path: &Path, id: u64) -> Result<(), String> {
+fn read_disk(path: &Path) -> Result<Vec<HistoryEntry>, String> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
-    let mut disk: Vec<HistoryEntry> = serde_json::from_str(&text)
-        .map_err(|e| format!("could not parse {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("could not parse {}: {e}", path.display()))
+}
+
+fn remove_id_from_disk(path: &Path, id: u64) -> Result<(), String> {
+    let mut disk = read_disk(path)?;
     let before = disk.len();
     disk.retain(|e| e.id != id);
     if disk.len() != before {
@@ -528,6 +576,76 @@ mod tests {
     }
 
     #[test]
+    fn failed_policy_write_can_only_reduce_storage() {
+        let path = tmp_path("policy");
+        let mut store = HistoryStore::load_from(path.clone(), false, false, 30);
+        let mut runtime = config::Config::default();
+        let mut saved = runtime.clone();
+        let fail = |_: &config::Config| Err(String::from("disk full"));
+        assert!(store.save_policy(&mut runtime, &mut saved, true, true, 30, fail).is_err());
+        assert!(!store.persist_enabled && !runtime.history_enabled && !saved.history_enabled);
+        store.save_policy(&mut runtime, &mut saved, true, true, 30, |_| Ok(())).unwrap();
+        assert!(store.save_policy(&mut runtime, &mut saved, false, false, 30, fail).is_err());
+        assert!(!store.persist_enabled && !runtime.history_enabled && !saved.history_enabled);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unreadable_history_is_preserved_until_explicit_clear() {
+        let path = tmp_path("corrupt");
+        fs::write(&path, "broken").unwrap();
+        let mut store = HistoryStore::load_from(path.clone(), true, false, 30);
+        assert!(store.take_error().is_some());
+        store.record("Demo".into(), AppCategory::Other, "fa".into(), WritingStyle::Clean,
+            "private", "private".into(), 1, 1.0, 1.0, true, String::new());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
+        store.set_policy(false, false, 30);
+        store.set_policy(true, false, 30);
+        assert!(store.take_error().is_some());
+        store.clear().unwrap();
+        store.record("Demo".into(), AppCategory::Other, "fa".into(), WritingStyle::Clean,
+            "new", "new".into(), 1, 1.0, 1.0, true, String::new());
+        assert_eq!(HistoryStore::load_from(path.clone(), true, false, 30).last_text(), Some("new"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_history_write_reports_error_and_keeps_session_copy() {
+        let path = tmp_path("write");
+        let mut store = HistoryStore::load_from(path.clone(), true, false, 30);
+        fs::create_dir(&path).unwrap();
+        store.record("Demo".into(), AppCategory::Other, "fa".into(), WritingStyle::Clean,
+            "text", "text".into(), 1, 1.0, 1.0, true, String::new());
+        assert!(store.take_error().is_some());
+        assert_eq!(store.last_text(), Some("text"));
+        assert!(store.clear().is_err());
+        assert_eq!(store.last_text(), Some("text"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn paused_dictations_never_reach_disk_on_resume_or_later_saves() {
+        let path = tmp_path("resume");
+        let mut store = HistoryStore::load_from(path.clone(), false, true, 30);
+        let record = |store: &mut HistoryStore, text: &str| {
+            store.record("Demo".into(), AppCategory::Other, "English".into(), WritingStyle::Clean,
+                "private raw", text.into(), 1, 1.0, 1.0, true, String::new());
+        };
+        record(&mut store, "private first");
+        store.set_policy(true, false, 30);
+        record(&mut store, "public");
+        store.set_policy(false, false, 30);
+        record(&mut store, "private second");
+        store.set_policy(true, false, 30);
+        assert_eq!(store.entries().len(), 3);
+        assert!(!fs::read_to_string(&path).unwrap().contains("private"));
+        let reloaded = HistoryStore::load_from(path.clone(), true, false, 30);
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.last_text(), Some("public"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn disabled_history_never_writes_to_disk_but_keeps_session_copy() {
         let p = tmp_path("disabled");
         let mut store = HistoryStore::load_from(p.clone(), false, false, 30);
@@ -663,6 +781,15 @@ mod tests {
         assert_eq!(s2.entries().len(), 1);
         assert_eq!(s2.entries()[0].final_text, "متن اول");
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn truncation_never_splits_a_multibyte_character() {
+        let mut value = String::from("abcسلام");
+        truncate_utf8(&mut value, 6);
+        assert_eq!(value, "abcس");
+        truncate_utf8(&mut value, 64);
+        assert_eq!(value, "abcس");
     }
 
     #[test]

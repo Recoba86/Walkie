@@ -416,7 +416,7 @@ impl Canvas {
 
     /// Hand the whole picture to Windows. The position is left alone: passing the
     /// window's current place would pin it while it is being dragged.
-    pub fn present(&self, hwnd: HWND) -> bool {
+    pub(crate) fn present(&self, hwnd: HWND) -> bool {
         let size = SIZE { cx: self.width, cy: self.height };
         let origin = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {

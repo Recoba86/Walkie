@@ -110,6 +110,17 @@ pub struct AiPolishConfig {
     pub enhance_clean: bool,
 }
 
+impl AiPolishConfig {
+    pub fn discard_inherited_env(&mut self, previous: &Self) {
+        if self.api_key_env == previous.api_key_env
+            && (self.provider != previous.provider
+                || normalize_chat_url(&self.endpoint) != normalize_chat_url(&previous.endpoint))
+        {
+            self.api_key_env.clear();
+        }
+    }
+}
+
 impl Default for AiPolishConfig {
     fn default() -> Self {
         Self {
@@ -371,7 +382,7 @@ fn resolve_api_key(cfg: &AiPolishConfig) -> Option<String> {
     // Prefer the user's directly saved key from the OS secure store (0600 file
     // on macOS, Windows Credential Manager on Windows), falling back to an
     // optional environment variable name.
-    if let Some(saved) = crate::secret::load_ai_api_key().and_then(|k| sanitize_bearer(&k)) {
+    if let Some(saved) = crate::secret::load_ai_api_key(cfg).and_then(|k| sanitize_bearer(&k)) {
         return Some(saved);
     }
     let var = cfg.api_key_env.trim().trim_start_matches('$');
@@ -401,9 +412,10 @@ pub fn test_connection(
     let started = std::time::Instant::now();
     let deadline = started + TEST_TIMEOUT;
     let endpoint = validate_endpoint(cfg)?;
-    let bearer = draft_api_key
-        .and_then(sanitize_bearer)
-        .or_else(|| resolve_api_key(cfg));
+    let bearer = match draft_api_key {
+        Some(key) => sanitize_bearer(key),
+        None => resolve_api_key(cfg),
+    };
     let remaining = deadline
         .checked_duration_since(std::time::Instant::now())
         .filter(|d| *d >= Duration::from_millis(100))
@@ -738,6 +750,21 @@ fn post_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_endpoint_drops_inherited_env_but_keeps_new_selection() {
+        let previous = AiPolishConfig { api_key_env: "FIRST_KEY".into(), ..Default::default() };
+        let mut draft = previous.clone();
+        draft.endpoint = "http://127.0.0.1:11434/v1/".into();
+        draft.discard_inherited_env(&previous);
+        assert_eq!(draft.api_key_env, "FIRST_KEY");
+        draft.endpoint = "http://127.0.0.1:1234/v1".into();
+        draft.discard_inherited_env(&previous);
+        assert!(draft.api_key_env.is_empty());
+        draft.api_key_env = "SECOND_KEY".into();
+        draft.discard_inherited_env(&previous);
+        assert_eq!(draft.api_key_env, "SECOND_KEY");
+    }
 
     #[test]
     fn ollama_accepts_loopback_and_rejects_remote_or_https() {

@@ -6,15 +6,21 @@
 // - API keys are NEVER written into `config.json`, never logged, and never
 //   exposed via `Debug`.
 // - Windows: stored encrypted in Windows Credential Manager (`CredWriteW` /
-//   `CredReadW` / `CredDeleteW`) under `Walkie:ai_api_key` with
+//   `CredReadW` / `CredDeleteW`) under `Walkie:ai_api_key-<scope>` with
 //   `CRED_PERSIST_LOCAL_MACHINE` (per-user vault, non-roaming).
 // - macOS / Unix: stored in a dedicated owner-only (`0600`) file inside the
-//   non-roaming local data directory (`.ai_api_key`), created atomically with
+//   non-roaming local data directory (`.ai_api_key-<scope>`), created atomically with
 //   `create_new(true)` + `mode(0o600)` + `set_permissions(0o600)`. Using a
 //   separate `0600` file avoids macOS Keychain ACL prompts on ad-hoc signed
 //   builds while keeping `config.json` strictly secret-free.
 
 use std::sync::Mutex;
+use crate::ai_polish::{AiPolishConfig, normalize_chat_url};
+
+fn scope(config: &AiPolishConfig) -> String {
+    let identity = format!("{:?}:{}", config.provider, normalize_chat_url(&config.endpoint));
+    format!("-{}", crate::langs::sha256_hex(identity.as_bytes()))
+}
 
 static SECRET_LOCK: Mutex<()> = Mutex::new(());
 
@@ -31,12 +37,12 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn save(key: &str) -> Result<(), String> {
+    pub fn save(scope: &str, key: &str) -> Result<(), String> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
-            return clear();
+            return clear(scope);
         }
-        let mut target = wide_nul(TARGET);
+        let mut target = wide_nul(&format!("{TARGET}{scope}"));
         let mut user = wide_nul("walkie-ai");
         let mut bytes = trimmed.as_bytes().to_vec();
         let cred = CREDENTIALW {
@@ -61,8 +67,8 @@ mod imp {
         }
     }
 
-    pub fn load() -> Option<String> {
-        let target = wide_nul(TARGET);
+    pub fn load(scope: &str) -> Option<String> {
+        let target = wide_nul(&format!("{TARGET}{scope}"));
         let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
         let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
         if ok == 0 || ptr.is_null() {
@@ -82,9 +88,15 @@ mod imp {
         res
     }
 
-    pub fn clear() -> Result<(), String> {
-        let target = wide_nul(TARGET);
-        let _ = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+    pub fn clear(scope: &str) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+        let target = wide_nul(&format!("{TARGET}{scope}"));
+        if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_NOT_FOUND {
+                return Err(format!("Could not delete Windows credential (error {code})"));
+            }
+        }
         Ok(())
     }
 }
@@ -97,12 +109,12 @@ mod imp {
 
     use crate::config;
 
-    fn key_path() -> PathBuf {
-        config::local_data_dir().join(".ai_api_key")
+    fn key_path(scope: &str) -> PathBuf {
+        config::local_data_dir().join(format!(".ai_api_key{scope}"))
     }
 
-    pub fn save(key: &str) -> Result<(), String> {
-        save_to(&key_path(), key)
+    pub fn save(scope: &str, key: &str) -> Result<(), String> {
+        save_to(&key_path(scope), key)
     }
 
     pub fn save_to(path: &std::path::Path, key: &str) -> Result<(), String> {
@@ -142,8 +154,8 @@ mod imp {
         Ok(())
     }
 
-    pub fn load() -> Option<String> {
-        load_from(&key_path())
+    pub fn load(scope: &str) -> Option<String> {
+        load_from(&key_path(scope))
     }
 
     pub fn load_from(path: &std::path::Path) -> Option<String> {
@@ -153,8 +165,8 @@ mod imp {
             .filter(|s| !s.is_empty())
     }
 
-    pub fn clear() -> Result<(), String> {
-        clear_at(&key_path())
+    pub fn clear(scope: &str) -> Result<(), String> {
+        clear_at(&key_path(scope))
     }
 
     pub fn clear_at(path: &std::path::Path) -> Result<(), String> {
@@ -178,37 +190,54 @@ fn sanitize_key(key: &str) -> Result<String, String> {
 
 /// Save a user-supplied AI API key securely outside `config.json`.
 /// Passing an empty/whitespace key clears any previously saved key.
-pub fn save_ai_api_key(key: &str) -> Result<(), String> {
+pub fn save_ai_api_key(config: &AiPolishConfig, key: &str) -> Result<(), String> {
     let clean = sanitize_key(key)?;
     let _g = SECRET_LOCK.lock().map_err(|_| String::from("secret lock poisoned"))?;
-    imp::save(&clean)
+    imp::save(&scope(config), &clean)
 }
 
 /// Load the saved AI API key, if one exists.
-pub fn load_ai_api_key() -> Option<String> {
+pub fn load_ai_api_key(config: &AiPolishConfig) -> Option<String> {
     let _g = SECRET_LOCK.lock().ok()?;
-    imp::load().filter(|k| !k.bytes().any(|b| b < 0x20 || b == 0x7f))
+    imp::load(&scope(config)).filter(|k| !k.bytes().any(|b| b < 0x20 || b == 0x7f))
 }
 
 /// Remove any saved AI API key.
-pub fn clear_ai_api_key() -> Result<(), String> {
+pub fn clear_ai_api_key(config: &AiPolishConfig) -> Result<(), String> {
     let _g = SECRET_LOCK.lock().map_err(|_| String::from("secret lock poisoned"))?;
-    imp::clear()
+    imp::clear(&scope(config))?;
+    imp::clear("")
 }
 
 /// Returns true if an API key is currently stored in the local secure store.
-pub fn has_ai_api_key() -> bool {
-    load_ai_api_key().is_some()
+pub fn has_ai_api_key(config: &AiPolishConfig) -> bool {
+    load_ai_api_key(config).is_some()
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod tests {
-    use super::imp;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn credential_scope_includes_provider_host_port_and_path() {
+        use crate::ai_polish::{AiPolishConfig, AiProvider};
+        let mut config = AiPolishConfig::default();
+        let original = super::scope(&config);
+        config.endpoint = "http://127.0.0.1:11434/v1/".into();
+        assert_eq!(original, super::scope(&config));
+        for endpoint in ["http://127.0.0.1:1234/v1", "http://localhost:11434/v1", "http://127.0.0.1:11434/other"] {
+            config.endpoint = endpoint.into();
+            assert_ne!(original, super::scope(&config));
+        }
+        config = AiPolishConfig { provider: AiProvider::OpenAiCompat, ..Default::default() };
+        assert_ne!(original, super::scope(&config));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn secret_file_is_0600_round_trips_and_clears() {
+        use super::imp;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("walkie-secret-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join(".ai_api_key");

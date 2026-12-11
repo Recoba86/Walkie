@@ -39,7 +39,7 @@ pub fn app_icon() -> HICON {
 
 /// Put the icon on a window that has a caption, so the title bar and the taskbar
 /// button both show it.
-pub fn set_window_icon(hwnd: HWND) {
+pub(crate) fn set_window_icon(hwnd: HWND) {
     let icon = app_icon();
     if icon.is_null() {
         return;

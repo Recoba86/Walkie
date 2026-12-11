@@ -608,11 +608,14 @@ fn run_core_loop(
         });
     }
 
-    let history = HistoryStore::load(
+    let mut history = HistoryStore::load(
         cfg.history_enabled,
         cfg.store_raw_text,
         cfg.history_retention_days,
     );
+    if let Some(error) = history.take_error() {
+        show_alert("History storage error", &error, true);
+    }
     let ptt_cfg = ptt::Config {
         beam: cfg.beam,
         blocks_ms: cfg.blocks_ms,
@@ -653,6 +656,15 @@ fn run_core_loop(
         }
     }
 
+    macro_rules! persist_settings {
+        () => {
+            if let Err(error) = config::save(&app.persisted_cfg) {
+                publish(&pools, &app, "Not saved", &error, detector.is_some());
+                show_alert("Settings not saved", &error, true);
+                continue;
+            }
+        };
+    }
     let mut queued: Vec<Event> = Vec::new();
     loop {
         let event = match queued.pop() {
@@ -798,7 +810,9 @@ fn run_core_loop(
                             app.cfg.start_pack = Some(u.pack.clone());
                             app.persisted_cfg.start_pack = Some(u.pack.clone());
                             app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
-                            let _ = config::save(&app.persisted_cfg);
+                            if let Err(error) = config::save(&app.persisted_cfg) {
+                                show_alert("Settings not saved", &error, true);
+                            }
                         }
                         let (detail, typed, final_text, style, ai_note) =
                             process_and_deliver(&u, session_id, &target, args.dry_run, &app.cfg);
@@ -832,6 +846,9 @@ fn run_core_loop(
                                 typed,
                                 note,
                             );
+                            if let Some(error) = app.history.take_error() {
+                                show_alert("History storage error", &error, true);
+                            }
                         }
                         let status = if u.end == End::DeviceLost {
                             "Microphone disconnected"
@@ -969,14 +986,13 @@ fn run_core_loop(
                     publish(&pools, &app, "Ready", &detail, detector.is_some());
                 }
                 Cmd::SetHistoryPolicy { enabled, store_raw, retention_days } => {
-                    app.cfg.history_enabled = enabled;
-                    app.cfg.store_raw_text = store_raw;
-                    app.cfg.history_retention_days = retention_days;
-                    app.persisted_cfg.history_enabled = enabled;
-                    app.persisted_cfg.store_raw_text = store_raw;
-                    app.persisted_cfg.history_retention_days = retention_days;
-                    app.history.set_policy(enabled, store_raw, retention_days);
-                    let _ = config::save(&app.persisted_cfg);
+                    if let Err(error) = app.history.save_policy(
+                        &mut app.cfg, &mut app.persisted_cfg, enabled, store_raw, retention_days, config::save,
+                    ) {
+                        publish(&pools, &app, "History storage error", &error, detector.is_some());
+                        show_alert("History storage error", &error, true);
+                        continue;
+                    }
                     publish(
                         &pools,
                         &app,
@@ -992,7 +1008,7 @@ fn run_core_loop(
                 Cmd::SetLatinize(on) => {
                     app.cfg.latinize_english_terms = on;
                     app.persisted_cfg.latinize_english_terms = on;
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", "English Latinization updated", detector.is_some());
                 }
                 Cmd::ToggleVocabPack(id) => {
@@ -1002,7 +1018,7 @@ fn run_core_loop(
                         app.cfg.enabled_vocab_packs.push(id);
                     }
                     app.persisted_cfg.enabled_vocab_packs = app.cfg.enabled_vocab_packs.clone();
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", "Vocabulary packs updated", detector.is_some());
                 }
                 Cmd::AddVocab { from, to } => {
@@ -1011,7 +1027,7 @@ fn run_core_loop(
                     if !f.is_empty() && !t.is_empty() {
                         app.cfg.custom_vocab.push(VocabRule { from: f, to: t, enabled: true });
                         app.persisted_cfg.custom_vocab = app.cfg.custom_vocab.clone();
-                        let _ = config::save(&app.persisted_cfg);
+                        persist_settings!();
                         publish(&pools, &app, "Ready", "Vocabulary rule added", detector.is_some());
                     }
                 }
@@ -1019,7 +1035,7 @@ fn run_core_loop(
                     if idx < app.cfg.custom_vocab.len() {
                         app.cfg.custom_vocab.remove(idx);
                         app.persisted_cfg.custom_vocab = app.cfg.custom_vocab.clone();
-                        let _ = config::save(&app.persisted_cfg);
+                        persist_settings!();
                         publish(&pools, &app, "Ready", "Vocabulary rule removed", detector.is_some());
                     }
                 }
@@ -1029,7 +1045,7 @@ fn run_core_loop(
                     if !tr.is_empty() && !ex.is_empty() {
                         app.cfg.snippets.push(SnippetRule { trigger: tr, expansion: ex, enabled: true });
                         app.persisted_cfg.snippets = app.cfg.snippets.clone();
-                        let _ = config::save(&app.persisted_cfg);
+                        persist_settings!();
                         publish(&pools, &app, "Ready", "Snippet added", detector.is_some());
                     }
                 }
@@ -1037,14 +1053,14 @@ fn run_core_loop(
                     if idx < app.cfg.snippets.len() {
                         app.cfg.snippets.remove(idx);
                         app.persisted_cfg.snippets = app.cfg.snippets.clone();
-                        let _ = config::save(&app.persisted_cfg);
+                        persist_settings!();
                         publish(&pools, &app, "Ready", "Snippet removed", detector.is_some());
                     }
                 }
                 Cmd::SetAppStyle { category, style } => {
                     app.cfg.styles.set(category, style);
                     app.persisted_cfg.styles.set(category, style);
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(
                         &pools,
                         &app,
@@ -1057,58 +1073,44 @@ fn run_core_loop(
                     app.cfg.lang_mode = mode.clone();
                     app.persisted_cfg.lang_mode = mode.clone();
                     app.ptt_cfg.lang_lock = lang_lock_from_mode(&mode);
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", &format!("Language mode: {mode}"), detector.is_some());
                 }
                 Cmd::SetTheme(theme) => {
                     app.cfg.theme = theme;
                     app.persisted_cfg.theme = theme;
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", &format!("Theme: {}", theme.label()), detector.is_some());
                 }
                 Cmd::SetDeliveryMode(mode) => {
                     app.cfg.delivery_mode = mode;
                     app.persisted_cfg.delivery_mode = mode;
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", mode.label(), detector.is_some());
                 }
                 Cmd::SetHandsFree(on) => {
                     app.cfg.hands_free_double_tap = on;
                     app.persisted_cfg.hands_free_double_tap = on;
                     hotkey::set_hands_free(on);
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", "Hands-Free double-tap updated", detector.is_some());
                 }
                 Cmd::SetSoundCues(on) => {
                     app.cfg.sound_cues = on;
                     app.persisted_cfg.sound_cues = on;
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", "Sound cues updated", detector.is_some());
                 }
                 Cmd::SaveAiPolish { config: ai, api_key_update, clear_api_key } => {
-                    if ai.enabled
-                        && let Err(e) = ai_polish::validate_endpoint(&ai)
-                    {
-                        app.ai_test_status = Some(format!("✕ {e}"));
-                        publish(&pools, &app, "Ready", "Invalid AI endpoint", detector.is_some());
-                        show_alert("Invalid AI Polish endpoint", &e, true);
+                    if let Err(error) = config::save_ai(
+                        &mut app.persisted_cfg, *ai, api_key_update.as_deref(), clear_api_key,
+                    ) {
+                        app.ai_test_status = Some(format!("Error: {error}"));
+                        publish(&pools, &app, "Not saved", &error, detector.is_some());
+                        show_alert("AI settings not saved", &error, true);
                         continue;
                     }
-                    if clear_api_key {
-                        if let Err(e) = crate::secret::clear_ai_api_key() {
-                            show_alert("Could not clear API key", &e, true);
-                            continue;
-                        }
-                    } else if let Some(ref key) = api_key_update
-                        && !key.trim().is_empty()
-                        && let Err(e) = crate::secret::save_ai_api_key(key)
-                    {
-                        show_alert("Invalid API key", &e, true);
-                        continue;
-                    }
-                    app.cfg.ai_polish = (*ai).clone();
-                    app.persisted_cfg.ai_polish = *ai;
-                    let _ = config::save(&app.persisted_cfg);
+                    app.cfg.ai_polish = app.persisted_cfg.ai_polish.clone();
                     app.ai_test_status = Some(if clear_api_key {
                         String::from("✓ Saved (API key cleared)")
                     } else if api_key_update.as_deref().is_some_and(|k| !k.trim().is_empty()) {
@@ -1142,7 +1144,7 @@ fn run_core_loop(
                     app.persisted_cfg.set_realtime(app.live);
                     app.ptt_cfg.live = app.live;
                     tray::set_live(app.live);
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(
                         &pools,
                         &app,
@@ -1163,9 +1165,12 @@ fn run_core_loop(
                             app.persisted_cfg.autostart = now;
                             tray::set_autostart(now);
                         }
-                        Err(e) => show_alert("Could not change login item", &e, true),
+                        Err(e) => {
+                            show_alert("Could not change login item", &e, true);
+                            continue;
+                        }
                     }
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     publish(&pools, &app, "Ready", "Login setting updated", detector.is_some());
                 }
                 Cmd::ApplySettings(next) => {
@@ -1205,13 +1210,16 @@ fn run_core_loop(
                                 app.persisted_cfg.autostart = now;
                                 tray::set_autostart(now);
                             }
-                            Err(e) => show_alert("Could not change login item", &e, true),
+                            Err(e) => {
+                                show_alert("Could not change login item", &e, true);
+                                continue;
+                            }
                         }
                     } else {
                         app.cfg.autostart = next.autostart;
                         app.persisted_cfg.autostart = next.autostart;
                     }
-                    let _ = config::save(&app.persisted_cfg);
+                    persist_settings!();
                     if hook.is_none() {
                         hook = try_start_hook(app.chord, app.cfg.hands_free_double_tap, &hook_tx);
                     }
@@ -1264,7 +1272,7 @@ fn run_core_loop(
                         app.cfg.lang_mode = String::from("auto");
                         app.persisted_cfg.lang_mode = String::from("auto");
                         app.ptt_cfg.lang_lock = None;
-                        let _ = config::save(&app.persisted_cfg);
+                        persist_settings!();
                     }
                     publish(&pools, &app, "Ready", "Language removed", detector.is_some());
                 }
@@ -1293,8 +1301,6 @@ fn open_settings_window(app: &CoreApp, onboarding: bool) {
         sound_cues: app.cfg.sound_cues,
         latinize_english_terms: app.cfg.latinize_english_terms,
         ai_polish: None,
-        ai_api_key_update: None,
-        clear_ai_api_key: false,
     };
     let devices = capture::devices().unwrap_or_default();
     settings::open(app.tx.clone(), values, devices, onboarding);
@@ -1339,7 +1345,7 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
         snippets: app.cfg.snippets.clone(),
         styles: app.cfg.styles.clone(),
         ai_polish: app.cfg.ai_polish.clone(),
-        ai_has_saved_key: crate::secret::has_ai_api_key(),
+        ai_has_saved_key: crate::secret::has_ai_api_key(&app.cfg.ai_polish),
         ai_test_status: app.ai_test_status.clone(),
         lang_mode: app.cfg.lang_mode.clone(),
         theme: app.cfg.theme,

@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ai_polish::{AiPolishConfig, AiProvider};
-use crate::app::{Cmd, Event};
+use crate::app::{Cmd, Event, SmartRule};
 use crate::config::{DeliveryMode, ThemeMode};
 use crate::history::{self, HistoryEntry, WeeklyStats};
 use crate::langs;
@@ -465,6 +465,7 @@ enum Zone {
     SmartSubtab(usize),
     CatStyle(usize, usize),
     VocabPack(usize),
+    AddRule(SmartRule),
     RemoveVocab(usize),
     RemoveSnippet(usize),
     // AI Polish
@@ -748,6 +749,7 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                             rect(dpi, cx + col_w - 58, cy + 18, cx + col_w - 16, cy + 40),
                         ));
                     }
+                    out.push((Zone::AddRule(SmartRule::Vocabulary), rect(dpi, x0 + pw - 106, sy + 216, x0 + pw, sy + 244)));
                     let list_top = sy + 248;
                     let list_bot = y0 + ph;
                     for i in 0..view.custom_vocab.len() {
@@ -762,6 +764,7 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                     }
                 }
                 _ => {
+                    out.push((Zone::AddRule(SmartRule::Snippet), rect(dpi, x0 + pw - 120, sy, x0 + pw, sy + 30)));
                     let list_top = sy + 40;
                     let list_bot = y0 + ph;
                     for i in 0..view.snippets.len() {
@@ -1313,6 +1316,7 @@ fn act(m: &mut Model, zone: Zone) -> bool {
                 send(Cmd::ToggleVocabPack(pack.id.to_owned()));
             }
         }
+        Zone::AddRule(kind) => send(Cmd::OpenSmartRule(kind)),
         Zone::RemoveVocab(idx) => send(Cmd::RemoveVocab(idx)),
         Zone::RemoveSnippet(idx) => send(Cmd::RemoveSnippet(idx)),
         Zone::AiToggle => {
@@ -2078,7 +2082,8 @@ fn draw_smart(m: &Model, c: &Canvas, p: &Palette, view: &View) {
                 draw_switch(c, p, dpi, cx + col_w - 58, cy + 18, on, m.hover == Some(Zone::VocabPack(i)), view.latinize_english_terms);
             }
 
-            c.text("CUSTOM VOCABULARY OVERRIDES (CONFIG.JSON)", &rect(dpi, x0, sy + 226, x0 + 460, sy + 242), f.overline.as_ref(), p.accent_text, Align::Left);
+            c.text("CUSTOM VOCABULARY", &rect(dpi, x0, sy + 222, x0 + 460, sy + 238), f.overline.as_ref(), p.accent_text, Align::Left);
+            draw_button(c, p, dpi, x0 + pw - 106, sy + 216, x0 + pw, sy + 244, "+ Add rule", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::AddRule(SmartRule::Vocabulary)));
             let list_top = sy + 248;
             let list_bot = y0 + CONTENT_H;
             draw_surface_card(c, p, dpi, x0, list_top, x0 + pw, list_bot);
@@ -2102,8 +2107,9 @@ fn draw_smart(m: &Model, c: &Canvas, p: &Palette, view: &View) {
             }
         }
         _ => {
-            c.text("Voice snippets expand short spoken triggers automatically (configure custom rules in config.json).", &rect(dpi, x0, sy, x0 + pw, sy + 22), f.small.as_ref(), p.text_secondary, Align::Left);
-            let list_top = sy + 36;
+            c.text("Say a short phrase to insert a longer piece of text.", &rect(dpi, x0, sy, x0 + pw - 136, sy + 30), f.small.as_ref(), p.text_secondary, Align::Left);
+            draw_button(c, p, dpi, x0 + pw - 120, sy, x0 + pw, sy + 30, "+ Add snippet", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::AddRule(SmartRule::Snippet)));
+            let list_top = sy + 40;
             let list_bot = y0 + CONTENT_H;
             draw_surface_card(c, p, dpi, x0, list_top, x0 + pw, list_bot);
             if view.snippets.is_empty() {
@@ -2118,7 +2124,7 @@ fn draw_smart(m: &Model, c: &Canvas, p: &Palette, view: &View) {
                     if i > 0 {
                         c.round(&rect(dpi, x0 + 16, ry, x0 + pw - 16, ry + 1), 0.0, Some(p.hairline), None);
                     }
-                    let txt = format!("{}  →  {}", rule.trigger, rule.expansion);
+                    let txt = format!("{}  →  {}", rule.trigger, rule.expansion.lines().collect::<Vec<_>>().join(" · "));
                     c.text_bidi(&txt, &rect(dpi, x0 + 16, ry + 8, x0 + pw - 104, ry + 36), f.body.as_ref(), f.persian_body.as_ref(), p.text_primary);
                     draw_button(c, p, dpi, x0 + pw - 92, ry + 8, x0 + pw - 14, ry + 34, "Remove", f.small_bold.as_ref(), Kind::DangerGhost, m.hover == Some(Zone::RemoveSnippet(i)));
                 }

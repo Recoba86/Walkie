@@ -429,6 +429,7 @@ struct HookLocal {
     down: [bool; 256],
     active_chord: Option<Chord>,
     swallowed_mouse: u16,
+    swallowed_key: Option<u16>,
     seen_gen: u64,
     gesture: GestureReducer,
 }
@@ -439,6 +440,7 @@ impl Default for HookLocal {
             down: [false; 256],
             active_chord: None,
             swallowed_mouse: 0,
+            swallowed_key: None,
             seen_gen: 0,
             gesture: GestureReducer::new(false),
         }
@@ -481,22 +483,26 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 /// Stop or resume watching for the chord. Pausing also clears the key state, so a
 /// key held across the pause cannot complete a chord on resume.
 pub fn set_paused(paused: bool) {
+    change_pause(&PAUSED, STATE.get(), paused);
+}
+
+fn change_pause(flag: &AtomicBool, state: Option<&State>, paused: bool) {
     if paused {
         // Set PAUSED first so no callback can race and re-arm after we clear.
-        PAUSED.store(true, Ordering::Release);
-        if let Some(state) = STATE.get() {
+        flag.store(true, Ordering::Release);
+        if let Some(state) = state {
             state.reset_gen.fetch_add(1, Ordering::AcqRel);
             let was_armed = state.armed.swap(false, Ordering::AcqRel);
             if was_armed {
                 let _ = state.tx.send(Ptt::Cancel);
             }
         }
-    } else {
-        if let Some(state) = STATE.get() {
+    } else if flag.load(Ordering::Acquire) {
+        if let Some(state) = state {
             state.reset_gen.fetch_add(1, Ordering::AcqRel);
             state.armed.store(false, Ordering::Release);
         }
-        PAUSED.store(false, Ordering::Release);
+        flag.store(false, Ordering::Release);
     }
 }
 
@@ -634,7 +640,10 @@ fn sync_local(local: &mut HookLocal, state: &State) {
     if local.seen_gen != generation {
         local.down = [false; 256];
         local.active_chord = None;
-        local.swallowed_mouse = 0;
+        if PAUSED.load(Ordering::Acquire) {
+            local.swallowed_mouse = 0;
+            local.swallowed_key = None;
+        }
         local.gesture.reset(false);
         local.seen_gen = generation;
     }
@@ -688,8 +697,11 @@ fn apply_transition(
     let now = Instant::now();
     let slot = (vk & 0xff) as usize;
     if pressed {
+        if local.down[slot] {
+            return None;
+        }
         local.down[slot] = true;
-        if configured.matches(&local.down) {
+        if vk == configured.vk && configured.matches(&local.down) {
             if !reconcile_modifiers(configured, vk, &mut local.down, phys_down) {
                 return None;
             }
@@ -720,21 +732,40 @@ fn apply_transition(
     None
 }
 
-/// Decide whether a mouse event should be swallowed (paired Down/Up, only when
-/// the button actually completed the chord with its required modifiers).
-fn mouse_should_swallow(
+fn keyboard_transition(
     local: &mut HookLocal,
     configured: Chord,
     armed: &AtomicBool,
     vk: u16,
     pressed: bool,
+    phys_down: impl Fn(u16) -> bool,
+) -> (Option<Ptt>, bool) {
+    if local.swallowed_key == Some(vk) && pressed {
+        return (None, true);
+    }
+    let event = apply_transition(local, configured, armed, vk, pressed, phys_down);
+    if pressed && event.is_some() && vk == configured.vk && !is_modifier(vk) {
+        local.swallowed_key = Some(vk);
+        return (event, true);
+    }
+    if !pressed && local.swallowed_key == Some(vk) {
+        local.swallowed_key = None;
+        return (event, true);
+    }
+    (event, false)
+}
+
+/// Decide whether a mouse event should be swallowed (paired Down/Up, only when
+/// the button actually completed the chord with its required modifiers).
+fn mouse_should_swallow(
+    local: &mut HookLocal,
+    configured: Chord,
+    vk: u16,
+    pressed: bool,
     transition_event: Option<Ptt>,
 ) -> bool {
     if pressed {
-        let active = local.active_chord.unwrap_or(configured);
-        if (transition_event == Some(Ptt::Down) || (armed.load(Ordering::Acquire) && active.vk == vk))
-            && active.vk == vk
-        {
+        if transition_event.is_some() && configured.vk == vk {
             local.swallowed_mouse = vk;
             return true;
         }
@@ -792,15 +823,14 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 let now = Instant::now();
                 (act.map(|a| action_to_ptt(a, now)), sup)
             } else {
-                let ptt = apply_transition(
+                keyboard_transition(
                     &mut local,
                     configured,
                     &state.armed,
                     vk,
                     pressed,
                     is_physically_down,
-                );
-                (ptt, false)
+                )
             }
         });
         if let Some(ptt) = ptt {
@@ -878,7 +908,7 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
         sync_local(&mut local, state);
         let ptt =
             apply_transition(&mut local, configured, &state.armed, vk, pressed, is_physically_down);
-        let swallow = mouse_should_swallow(&mut local, configured, &state.armed, vk, pressed, ptt);
+        let swallow = mouse_should_swallow(&mut local, configured, vk, pressed, ptt);
         (ptt, swallow)
     });
     if let Some(ptt) = ptt {
@@ -1015,6 +1045,74 @@ mod tests {
     }
 
     #[test]
+    fn redundant_resume_preserves_active_hold_and_release() {
+        let chord = Chord::parse("a").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let state = State {
+            tx,
+            chord: AtomicU32::new(chord.to_bits()),
+            armed: AtomicBool::new(false),
+            hands_free: AtomicBool::new(false),
+            reset_gen: AtomicU64::new(0),
+        };
+        let paused = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        let key = |local: &mut HookLocal, pressed| {
+            keyboard_transition(local, chord, &state.armed, chord.vk, pressed, |_| true)
+        };
+        assert_eq!(key(&mut local, true), (Some(Ptt::Down), true));
+        change_pause(&paused, Some(&state), false);
+        sync_local(&mut local, &state);
+        assert!(matches!(key(&mut local, false), (Some(Ptt::Up(_)), true)));
+        assert_eq!(key(&mut local, true), (Some(Ptt::Down), true));
+        change_pause(&paused, Some(&state), true);
+        change_pause(&paused, Some(&state), false);
+        assert_eq!(rx.try_recv(), Ok(Ptt::Cancel));
+        assert!(!state.armed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn bare_click_during_hands_free_is_not_a_shortcut() {
+        let mut local = HookLocal::default();
+        let chord = Chord::parse("ctrl+mouse1").unwrap();
+        local.active_chord = Some(chord);
+        assert!(!mouse_should_swallow(&mut local, chord, VK_LBUTTON, true, None));
+    }
+
+    #[test]
+    fn cancelled_trigger_cannot_restart_until_released() {
+        let chord = Chord::parse("a").unwrap();
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        let transition = |local: &mut HookLocal, vk, pressed| {
+            apply_transition(local, chord, &armed, vk, pressed, |_| true)
+        };
+        assert_eq!(transition(&mut local, chord.vk, true), Some(Ptt::Down));
+        assert_eq!(local.gesture.on_escape(true).0, Some(GestureAction::Cancel));
+        local.active_chord = None;
+        armed.store(false, Ordering::Release);
+        assert_eq!(transition(&mut local, chord.vk, true), None);
+        assert_eq!(transition(&mut local, VK_LSHIFT, true), None);
+        assert_eq!(transition(&mut local, chord.vk, false), None);
+        assert_eq!(transition(&mut local, chord.vk, true), Some(Ptt::Down));
+    }
+
+    #[test]
+    fn matched_key_and_repeats_are_consumed_but_unmatched_keys_pass() {
+        let chord = Chord::parse("ctrl+delete").unwrap();
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        let mut key = |vk, pressed| keyboard_transition(&mut local, chord, &armed, vk, pressed, |_| true);
+        assert_eq!(key(chord.vk, true), (None, false));
+        assert_eq!(key(chord.vk, false), (None, false));
+        assert_eq!(key(VK_LCONTROL, true), (None, false));
+        assert_eq!(key(chord.vk, true), (Some(Ptt::Down), true));
+        assert_eq!(key(chord.vk, true), (None, true));
+        assert!(matches!(key(VK_LCONTROL, false), (Some(Ptt::Up(_)), false)));
+        assert_eq!(key(chord.vk, false), (None, true));
+    }
+
+    #[test]
     fn transition_and_mouse_swallow_enforce_modifiers_and_reconcile_stuck_keys() {
         let chord = Chord::parse("ctrl+mouse5").expect("parses");
         let armed = AtomicBool::new(false);
@@ -1023,10 +1121,10 @@ mod tests {
         // Bare Mouse5 must NOT trigger or be swallowed when Ctrl is required.
         let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |_| false);
         assert_eq!(ptt, None);
-        assert!(!mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, true, ptt));
+        assert!(!mouse_should_swallow(&mut local, chord, VK_XBUTTON2, true, ptt));
         let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, false, |_| false);
         assert_eq!(ptt, None);
-        assert!(!mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, false, ptt));
+        assert!(!mouse_should_swallow(&mut local, chord, VK_XBUTTON2, false, ptt));
 
         // Stale Ctrl in down[] that is NOT physically down must be cleared and not arm.
         local.down[VK_LCONTROL as usize] = true;
@@ -1040,7 +1138,7 @@ mod tests {
         apply_transition(&mut local, chord, &armed, VK_LCONTROL, true, |k| k == VK_LCONTROL);
         let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |k| k == VK_LCONTROL);
         assert_eq!(ptt, Some(Ptt::Down));
-        assert!(mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, true, ptt));
+        assert!(mouse_should_swallow(&mut local, chord, VK_XBUTTON2, true, ptt));
         // Auto-repeat does not emit a second Down.
         assert_eq!(
             apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |k| k == VK_LCONTROL),
@@ -1053,6 +1151,6 @@ mod tests {
         ));
         let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, false, |_| false);
         assert_eq!(ptt, None);
-        assert!(mouse_should_swallow(&mut local, chord, &armed, VK_XBUTTON2, false, ptt));
+        assert!(mouse_should_swallow(&mut local, chord, VK_XBUTTON2, false, ptt));
     }
 }

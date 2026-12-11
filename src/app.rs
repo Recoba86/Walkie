@@ -42,10 +42,28 @@ pub struct Settings {
     pub latinize_english_terms: bool,
     /// Optional Custom AI Polish settings (Windows Settings dialog applies these too).
     pub ai_polish: Option<AiPolishConfig>,
-    /// Optional new API key entered in the Settings dialog (stored securely outside config.json;
-    /// `Some("")` means leave existing key unchanged unless `clear_ai_key` is true).
-    pub ai_api_key_update: Option<String>,
-    pub clear_ai_api_key: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartRule {
+    Vocabulary,
+    Snippet,
+}
+
+impl SmartRule {
+    pub fn command(self, spoken: &str, written: &str) -> Option<Cmd> {
+        if spoken.trim().is_empty() || written.trim().is_empty() {
+            return None;
+        }
+        let spoken = spoken.trim().to_owned();
+        Some(match self {
+            Self::Vocabulary => Cmd::AddVocab { from: spoken, to: written.trim().to_owned() },
+            Self::Snippet => Cmd::AddSnippet {
+                trigger: spoken,
+                expansion: written.replace("\r\n", "\n"),
+            },
+        })
+    }
 }
 
 /// Something the user asked for in the window, the tray menu or the settings dialog.
@@ -56,10 +74,15 @@ pub enum Cmd {
     ToggleLive,
     OpenSettings,
     OpenAiSettings,
+    #[cfg(windows)]
+    OpenSmartRule(SmartRule),
     OpenHome,
     OpenLanguages,
     OpenHistory,
+    #[cfg(not(windows))]
     ApplySettings(Box<Settings>),
+    #[cfg(windows)]
+    ApplySettings { device: Option<String>, chord: String },
     DownloadPack(String),
     RemovePack(String),
     RecheckPermissions,
@@ -183,5 +206,22 @@ pub enum Event {
 impl From<Ptt> for Event {
     fn from(value: Ptt) -> Event {
         Event::Ptt(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_text_requires_both_fields_and_routes_unicode_rules() {
+        for kind in [SmartRule::Vocabulary, SmartRule::Snippet] {
+            assert!(kind.command("  ", "text").is_none());
+            assert!(kind.command("word", "\r\n").is_none());
+        }
+        assert!(matches!(SmartRule::Vocabulary.command("  گیت هاب ", "GitHub"),
+            Some(Cmd::AddVocab { from, to }) if from == "گیت هاب" && to == "GitHub"));
+        assert!(matches!(SmartRule::Snippet.command("امضا", "با احترام\r\nAmin"),
+            Some(Cmd::AddSnippet { trigger, expansion }) if trigger == "امضا" && expansion == "با احترام\nAmin"));
     }
 }

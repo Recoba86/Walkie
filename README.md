@@ -71,6 +71,8 @@ xattr -cr /Applications/Walkie.app
 <details dir="rtl">
 <summary><strong>ویرایشگر اختیاری هوش مصنوعی (Custom API / Ollama)</strong></summary>
 
+**ارتقا به نسخهٔ ۰٫۲٫۵:** اگر قبلاً کلید API ذخیره کرده‌اید، آن را یک بار دیگر برای سرویس و آدرس موردنظر وارد کنید. واکی دیگر کلید ذخیره‌شده را برای سرویس یا آدرس دیگری نمی‌فرستد.
+
 به‌صورت پیش‌فرض **کاملاً خاموش** است و موتور آفلاین <code dir="ltr">Clean</code> بدون اینترنت نیم‌فاصله‌ها و اصطلاحات فنی (<code dir="ltr">GitHub</code>، <code dir="ltr">Opus</code>، <code dir="ltr">PR</code> و…) را اصلاح می‌کند.
 
 در صورت نیاز به بازنویسی رسمی (<code dir="ltr">Formal</code>)، از تب **AI Polish** می‌توانید هر **Base URL** سازگار با OpenAI (مثل OpenAI، OpenRouter، DeepSeek، Groq یا سرور محلی **Ollama / LM Studio**) را وصل کنید و با **Test Connection** تست بگیرید. کلید API هرگز در <code dir="ltr">config.json</code> ذخیره نمی‌شود و سقف انتظار هر درخواست ۳٫۵ ثانیه با بازگشت خودکار به خروجی آفلاین است.
@@ -79,6 +81,9 @@ xattr -cr /Applications/Walkie.app
 
 <details dir="rtl">
 <summary><strong>میانبرها، خط فرمان و مسیر تنظیمات</strong></summary>
+
+- **تاریخچه:** روشن کردن ذخیره‌سازی فقط روی دیکته‌های بعدی اثر دارد. متن‌های موقت قبلی روی دیسک نوشته نمی‌شوند.
+- **متن هوشمند:** در تب **Smart Text** با **Add rule** جایگزینی واژه و با **Add snippet** میانبر صوتی بسازید.
 
 - **میانبرهای پشتیبانی‌شده (مک و ویندوز):** هر کلید تکی کیبورد (<code dir="ltr">Fn</code>، <code dir="ltr">RightCtrl</code>، <code dir="ltr">RightOpt</code>، <code dir="ltr">PgUp/PgDn</code>، <code dir="ltr">F1–F24</code> و…)، میانبرهای ترکیبی با Modifier و دکمه‌های جانبی ماوس (<code dir="ltr">Mouse3–Mouse5</code>). کلید <code dir="ltr">Esc</code> ضبط را لغو می‌کند.
 - **خط فرمان:** برای مشاهدهٔ فلگ‌های اختیاری دستور <code dir="ltr">Walkie --help</code> را اجرا کنید.
@@ -101,7 +106,7 @@ xattr -cr /Applications/Walkie.app
 bash tools/fetch-models.sh
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
 cargo test --release --lib
-VERSION=v0.2.4 bash tools/bundle-macos.sh
+VERSION=v0.2.5 bash tools/bundle-macos.sh
 ```
 
 </div>

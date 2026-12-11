@@ -36,7 +36,7 @@ use objc2_foundation::{
 };
 
 use crate::ai_polish::{AI_PRESETS, AiPolishConfig, AiProvider};
-use crate::app::{Cmd, Event, View};
+use crate::app::{Cmd, Event, SmartRule, View};
 use crate::config::{DeliveryMode, ThemeMode};
 use crate::history::{self, HistoryEntry, WeeklyStats};
 use crate::langs;
@@ -1604,6 +1604,8 @@ fn dispatch_pill_action(action: PillAction) {
                         AiProvider::Ollama => 1,
                     });
                     s.ai_endpoint_field.setStringValue(&NSString::from_str(preset.base_url));
+                    s.ai_key_field.setStringValue(&NSString::from_str(""));
+                    s.ai_env_field.setStringValue(&NSString::from_str(""));
                     s.ai_model_field.setStringValue(&NSString::from_str(preset.model));
                     s.ai_test_lbl.setStringValue(&NSString::from_str(&format!(
                         "Loaded {} template — edit URL/Model or paste API key, then Test or Save.",
@@ -1648,10 +1650,10 @@ fn dispatch_pill_action(action: PillAction) {
             PillAction::AddVocab => {
                 let from = s.vocab_from_field.stringValue().to_string();
                 let to = s.vocab_to_field.stringValue().to_string();
-                if !from.trim().is_empty() && !to.trim().is_empty() {
+                if let Some(command) = SmartRule::Vocabulary.command(&from, &to) {
                     s.vocab_from_field.setStringValue(&NSString::from_str(""));
                     s.vocab_to_field.setStringValue(&NSString::from_str(""));
-                    let _ = tx.send(Event::Cmd(Cmd::AddVocab { from, to }));
+                    let _ = tx.send(Event::Cmd(command));
                 }
             }
             PillAction::RemoveVocab(idx) => {
@@ -1660,10 +1662,10 @@ fn dispatch_pill_action(action: PillAction) {
             PillAction::AddSnippet => {
                 let trigger = s.snip_trigger_field.stringValue().to_string();
                 let expansion = s.snip_expand_field.stringValue().to_string();
-                if !trigger.trim().is_empty() && !expansion.trim().is_empty() {
+                if let Some(command) = SmartRule::Snippet.command(&trigger, &expansion) {
                     s.snip_trigger_field.setStringValue(&NSString::from_str(""));
                     s.snip_expand_field.setStringValue(&NSString::from_str(""));
-                    let _ = tx.send(Event::Cmd(Cmd::AddSnippet { trigger, expansion }));
+                    let _ = tx.send(Event::Cmd(command));
                 }
             }
             PillAction::RemoveSnippet(idx) => {
@@ -1785,7 +1787,12 @@ fn read_ai_form(s: &HomeState) -> AiPolishConfig {
     let endpoint = s.ai_endpoint_field.stringValue().to_string().trim().to_owned();
     let model = s.ai_model_field.stringValue().to_string().trim().to_owned();
     let api_key_env = s.ai_env_field.stringValue().to_string().trim().to_owned();
-    AiPolishConfig { enabled, provider, endpoint, model, api_key_env, enhance_clean }
+    let mut draft = AiPolishConfig { enabled, provider, endpoint, model, api_key_env, enhance_clean };
+    LAST_VIEW.with(|view| draft.discard_inherited_env(&view.borrow().ai_polish));
+    if draft.api_key_env.is_empty() {
+        s.ai_env_field.setStringValue(&NSString::from_str(""));
+    }
+    draft
 }
 
 // ---------------------------------------------------------------------------
