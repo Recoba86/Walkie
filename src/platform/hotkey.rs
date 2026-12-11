@@ -912,6 +912,7 @@ mod tests {
         let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, true, |_| false);
         assert_eq!(ptt, None);
         assert!(!local.down[VK_LCONTROL as usize]);
+        let _ = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, false, |_| false);
 
         // Ctrl physically held + Mouse5 -> arms and swallows Down, then swallows Up
         // even if Ctrl is released first.
