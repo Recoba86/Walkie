@@ -42,6 +42,7 @@ struct SettingsTargetIvars {
     tx: Sender<Event>,
     devices: RefCell<Vec<String>>,
     recording: Cell<bool>,
+    ax_prompted: Cell<bool>,
 }
 
 define_class!(
@@ -168,8 +169,16 @@ define_class!(
 
         #[unsafe(method(onGrantAx:))]
         fn on_grant_ax(&self, _sender: Option<&AnyObject>) {
-            if !permissions::accessibility_trusted(true) {
-                permissions::open_accessibility_settings();
+            if !permissions::accessibility_trusted(false) {
+                if !self.ivars().ax_prompted.replace(true) {
+                    // First click: show only macOS's native prompt (which includes its
+                    // own "Open System Settings" button) — never open both at once.
+                    let _ = permissions::accessibility_trusted(true);
+                } else {
+                    // Follow-up click if the native prompt was already dismissed: open
+                    // System Settings directly without showing a duplicate alert.
+                    permissions::open_accessibility_settings();
+                }
             }
             let _ = self.ivars().tx.send(Event::Cmd(Cmd::RecheckPermissions));
         }
@@ -251,6 +260,7 @@ impl SettingsTarget {
             tx,
             devices: RefCell::new(devices),
             recording: Cell::new(false),
+            ax_prompted: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }

@@ -77,7 +77,14 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Walkie.icns"
 
 # Sign the app bundle.
+# Priority:
+#   1. Explicit APPLE_SIGNING_IDENTITY (Developer ID + hardened runtime + optional notarization)
+#   2. Local self-signed cert ("Walkie Local Dev" or LOCAL_SIGNING_IDENTITY) in Keychain
+#      — keeps a stable Designated Requirement across local rebuilds so macOS Accessibility
+#        permission is NOT reset every time you rebuild Walkie locally!
+#   3. Ad-hoc `-` fallback (changes cdhash on every rebuild)
 NOTARIZE=0
+LOCAL_CERT_NAME="${LOCAL_SIGNING_IDENTITY:-Walkie Local Dev}"
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     echo "sign   : Developer ID hardened runtime ($APPLE_SIGNING_IDENTITY)"
     codesign --force --deep --options runtime --timestamp \
@@ -87,8 +94,14 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
         NOTARIZE=1
     fi
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$LOCAL_CERT_NAME\""; then
+    echo "sign   : local stable identity ($LOCAL_CERT_NAME)"
+    codesign --force --deep \
+        --entitlements "$ENTITLEMENTS" \
+        --sign "$LOCAL_CERT_NAME" \
+        "$APP"
 else
-    echo "sign   : ad-hoc signature (set APPLE_SIGNING_IDENTITY for Developer ID)"
+    echo "sign   : ad-hoc signature (create a local '$LOCAL_CERT_NAME' code-signing cert or set APPLE_SIGNING_IDENTITY to keep TCC permissions across rebuilds)"
     codesign --force --deep --sign - "$APP"
 fi
 
