@@ -62,13 +62,13 @@ cp "$MODELS_DIR/en-fa.tzf"       "$APP/Contents/Resources/models/"
 cp "$MODELS_DIR/silero_vad.onnx" "$APP/Contents/Resources/models/"
 cp "$MODELS_DIR/tinylid.bin"     "$APP/Contents/Resources/models/"
 
-# Generate Walkie.icns from TrayIdle.png (center-cropped to square so it never stretches).
+# Generate Walkie.icns from assets/tray/TrayIdle.png (center-cropped to square so it never stretches).
 TMP_ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_ICON_DIR"' EXIT
 ICON_SQ="$TMP_ICON_DIR/square.png"
 ICONSET="$TMP_ICON_DIR/Walkie.iconset"
 mkdir -p "$ICONSET"
-sips -c 1024 1024 "$ROOT/TrayIdle.png" --out "$ICON_SQ" >/dev/null
+sips -c 1024 1024 "$ROOT/assets/tray/TrayIdle.png" --out "$ICON_SQ" >/dev/null
 for sz in 16 32 128 256 512; do
     sz2=$((sz * 2))
     sips -z "$sz"  "$sz"  "$ICON_SQ" --out "$ICONSET/icon_${sz}x${sz}.png"     >/dev/null

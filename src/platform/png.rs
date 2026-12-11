@@ -21,13 +21,13 @@ use flate2::read::ZlibDecoder;
 /// The idle logo, decoded once per process.
 pub fn idle() -> Option<&'static Rgba> {
     static IDLE: OnceLock<Option<Rgba>> = OnceLock::new();
-    IDLE.get_or_init(|| decode(include_bytes!("../../TrayIdle.png")).ok()).as_ref()
+    IDLE.get_or_init(|| decode(include_bytes!("../../assets/tray/TrayIdle.png")).ok()).as_ref()
 }
 
 /// The logo used while Walkie is listening or writing.
 pub fn active() -> Option<&'static Rgba> {
     static ACTIVE: OnceLock<Option<Rgba>> = OnceLock::new();
-    ACTIVE.get_or_init(|| decode(include_bytes!("../../TrayActive.png")).ok()).as_ref()
+    ACTIVE.get_or_init(|| decode(include_bytes!("../../assets/tray/TrayActive.png")).ok()).as_ref()
 }
 
 /// An image as decoded: 8-bit RGBA, rows top-down.
@@ -280,13 +280,13 @@ mod tests {
 
     #[test]
     fn the_two_tray_images_decode_to_the_size_they_are() {
-        check(include_bytes!("../../TrayIdle.png"));
-        check(include_bytes!("../../TrayActive.png"));
+        check(include_bytes!("../../assets/tray/TrayIdle.png"));
+        check(include_bytes!("../../assets/tray/TrayActive.png"));
     }
 
     #[test]
     fn a_scaled_image_is_the_requested_size_and_keeps_its_alpha() {
-        let bytes = include_bytes!("../../TrayIdle.png");
+        let bytes = include_bytes!("../../assets/tray/TrayIdle.png");
         let image = decode(bytes).expect("decodes");
         let small = image.scaled_bgra(16);
         assert_eq!(small.len(), 16 * 16 * 4);

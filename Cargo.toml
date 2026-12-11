@@ -12,23 +12,15 @@ rust-version = "1.89"
 license = "GPL-3.0-or-later"
 description = "Walkie: hold-to-talk dictation for Windows and macOS, with the en-fa tinyasr model"
 publish = false
-# Every binary is declared below: `src/main.rs` and the two files in `src/bin`
-# would otherwise be picked up under names that clash with the library.
+# Keep binary declarations explicit so the shipped executable name (`Walkie`)
+# stays exact across Windows and macOS without clashing with the `walkie` lib.
 autobins = false
 
 [lib]
-# The audio pipeline, WAV reading, engine driving, Win32 platform pieces and
-# reporting live here, so the binaries share one implementation.
+# The audio pipeline, WAV reading, engine driving, Win32/macOS platform pieces
+# and reporting live here.
 name = "walkie"
 path = "src/lib.rs"
-
-[[bin]]
-name = "walkie-phase0"
-path = "src/main.rs"
-
-[[bin]]
-name = "walkie-phase1"
-path = "src/bin/walkie-phase1.rs"
 
 [[bin]]
 # The shipped application. The capital letter is what Windows shows in Explorer.
