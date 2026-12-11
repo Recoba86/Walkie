@@ -61,11 +61,14 @@ jobs:
       - name: Run library tests
         run: cargo test --release --lib
       - name: Import Developer ID certificate (optional)
-        if: ${{ secrets.APPLE_CERT_BASE64 != '' && secrets.APPLE_CERT_PASSWORD != '' }}
         env:
           APPLE_CERT_BASE64: ${{ secrets.APPLE_CERT_BASE64 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
         run: |
+          if [[ -z "${APPLE_CERT_BASE64:-}" || -z "${APPLE_CERT_PASSWORD:-}" ]]; then
+            echo "No Developer ID certificate secrets configured — using ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN="$RUNNER_TEMP/walkie-signing.keychain-db"
           security create-keychain -p "temp-keychain-pass" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
