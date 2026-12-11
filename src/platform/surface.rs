@@ -204,6 +204,12 @@ impl Canvas {
         unsafe { GdipDeletePath(path) };
     }
 
+    /// A rounded rectangle with explicit ARGB fill/border (supports translucent tints
+    /// such as semantic badge backgrounds or crisp top specular highlights).
+    pub fn round_tinted(&self, rc: &RECT, radius: f32, fill_argb: Option<u32>, border_argb: Option<(u32, f32)>) {
+        self.round_argb(rc, radius, fill_argb, border_argb);
+    }
+
     /// A filled circle, for status dots and switch knobs.
     pub fn circle(&self, cx: i32, cy: i32, radius: i32, color: u32) {
         let rc = RECT { left: cx - radius, top: cy - radius, right: cx + radius, bottom: cy + radius };
@@ -261,7 +267,7 @@ impl Canvas {
     /// One run of text, vertically centred in `rc`. A missing font draws nothing,
     /// so a caller never needs to check for one.
     pub fn text(&self, body: &str, rc: &RECT, font: Option<&Font>, color: u32, align: Align) {
-        self.text_with_flags(body, rc, font, color, align, false);
+        self.text_with_flags(body, rc, font, color, align, false, true, false);
     }
 
     /// Automatic bidirectional text: detects Persian/Arabic RTL via first strong
@@ -282,7 +288,31 @@ impl Canvas {
         } else {
             font
         };
-        self.text_with_flags(body, rc, chosen, color, Align::Left, rtl);
+        self.text_with_flags(body, rc, chosen, color, Align::Left, rtl, true, false);
+    }
+
+    /// Multi-line wrapped bidirectional text (top-aligned) for History Detail cards,
+    /// formatting comparisons, and wrapped notes.
+    pub fn text_wrap_bidi(
+        &self,
+        body: &str,
+        rc: &RECT,
+        font: Option<&Font>,
+        persian_font: Option<&Font>,
+        color: u32,
+    ) {
+        let rtl = crate::polish::is_rtl(body);
+        let chosen = if crate::polish::has_persian(body) {
+            persian_font.or(font)
+        } else {
+            font
+        };
+        self.text_with_flags(body, rc, chosen, color, Align::Left, rtl, false, true);
+    }
+
+    /// Multi-line wrapped LTR text (top-aligned).
+    pub fn text_wrap(&self, body: &str, rc: &RECT, font: Option<&Font>, color: u32, align: Align) {
+        self.text_with_flags(body, rc, font, color, align, false, false, true);
     }
 
     fn text_with_flags(
@@ -293,6 +323,8 @@ impl Canvas {
         color: u32,
         align: Align,
         rtl: bool,
+        single_line: bool,
+        top_align: bool,
     ) {
         let Some(font) = font else {
             return;
@@ -310,14 +342,19 @@ impl Canvas {
             unsafe { GdipDeleteStringFormat(format) };
             return;
         }
-        let flags = if rtl {
-            StringFormatFlagsNoWrap | STRING_FORMAT_RTL
-        } else {
-            StringFormatFlagsNoWrap
-        };
+        let mut flags = 0i32;
+        if single_line {
+            flags |= StringFormatFlagsNoWrap;
+        }
+        if rtl {
+            flags |= STRING_FORMAT_RTL;
+        }
         unsafe {
             GdipSetStringFormatFlags(format, flags);
-            GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
+            GdipSetStringFormatLineAlign(
+                format,
+                if top_align { StringAlignmentNear } else { StringAlignmentCenter },
+            );
             GdipSetStringFormatAlign(
                 format,
                 match align {

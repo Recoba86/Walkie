@@ -61,6 +61,7 @@ const CBN_SELCHANGE: u16 = 1;
 
 const SHORTCUT_PRESETS: &[(&str, &str)] = &[
     ("Ctrl + Alt + D (Default)", "ctrl+alt+d"),
+    ("Fn (if exposed by your keyboard/driver)", "fn"),
     ("Right Ctrl (single key — ideal for hold-to-talk)", "rightctrl"),
     ("Right Alt (single key)", "rightalt"),
     ("Right Shift (single key)", "rightshift"),

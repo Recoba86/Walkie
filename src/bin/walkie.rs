@@ -437,6 +437,7 @@ fn run() -> Result<(), String> {
         download_progress: None,
         history,
         ai_test_status: None,
+        update_status: None,
         session_seq: 0,
     };
     publish_app(
@@ -671,22 +672,27 @@ fn run() -> Result<(), String> {
                     } else {
                         String::from("The download failed — try again")
                     };
-                    publish(&pools, &app.cfg, "Ready", &detail, detector.is_some(), None);
+                    publish_app(&pools, &app, "Ready", &detail, detector.is_some());
                 }
             }
             Event::UpdateChecked(res) => match res {
                 Ok(UpdateCheck::UpToDate { current }) => {
-                    tell(&format!("Walkie v{current} is up to date."), false);
+                    let msg = format!("Walkie v{current} is up to date.");
+                    app.update_status = Some(msg.clone());
+                    publish_app(&pools, &app, "Ready", &msg, detector.is_some());
+                    tell(&msg, false);
                 }
                 Ok(UpdateCheck::Available { current, latest, url }) => {
-                    tell(
-                        &format!(
-                            "Walkie {latest} is available (installed: v{current}).\n\nDownload at:\n{url}"
-                        ),
-                        false,
-                    );
+                    let msg = format!("Walkie {latest} is available (installed: v{current}).");
+                    app.update_status = Some(msg.clone());
+                    publish_app(&pools, &app, "Ready", &msg, detector.is_some());
+                    tell(&format!("{msg}\n\nDownload at:\n{url}"), false);
                 }
-                Err(e) => tell(&format!("Could not check for updates.\n\n{e}"), true),
+                Err(e) => {
+                    app.update_status = Some(format!("Update check failed: {e}"));
+                    publish_app(&pools, &app, "Ready", "Could not check for updates", detector.is_some());
+                    tell(&format!("Could not check for updates.\n\n{e}"), true);
+                }
             },
             Event::AiTested(res) => match res {
                 Ok(msg) => {
@@ -866,14 +872,7 @@ fn run() -> Result<(), String> {
                     if let Err(e) = langs::remove(&file) {
                         tell(&format!("Could not remove {file}.\n\n{e}"), true);
                     }
-                    publish(
-                        &pools,
-                        &app.cfg,
-                        "Ready",
-                        "Language removed",
-                        detector.is_some(),
-                        app.download_progress.clone(),
-                    );
+                    publish_app(&pools, &app, "Ready", "Language removed", detector.is_some());
                 }
                 Cmd::RecheckPermissions => {}
                 Cmd::CopyText(text) => {
@@ -928,24 +927,28 @@ fn run() -> Result<(), String> {
                     app.cfg.custom_vocab.push(VocabRule { from, to, enabled: true });
                     app.persisted_cfg.custom_vocab = app.cfg.custom_vocab.clone();
                     let _ = config::save(&app.persisted_cfg);
+                    publish_app(&pools, &app, "Ready", "Custom vocabulary updated", detector.is_some());
                 }
                 Cmd::RemoveVocab(idx) => {
                     if idx < app.cfg.custom_vocab.len() {
                         app.cfg.custom_vocab.remove(idx);
                         app.persisted_cfg.custom_vocab = app.cfg.custom_vocab.clone();
                         let _ = config::save(&app.persisted_cfg);
+                        publish_app(&pools, &app, "Ready", "Vocabulary rule removed", detector.is_some());
                     }
                 }
                 Cmd::AddSnippet { trigger, expansion } => {
                     app.cfg.snippets.push(SnippetRule { trigger, expansion, enabled: true });
                     app.persisted_cfg.snippets = app.cfg.snippets.clone();
                     let _ = config::save(&app.persisted_cfg);
+                    publish_app(&pools, &app, "Ready", "Voice snippet added", detector.is_some());
                 }
                 Cmd::RemoveSnippet(idx) => {
                     if idx < app.cfg.snippets.len() {
                         app.cfg.snippets.remove(idx);
                         app.persisted_cfg.snippets = app.cfg.snippets.clone();
                         let _ = config::save(&app.persisted_cfg);
+                        publish_app(&pools, &app, "Ready", "Voice snippet removed", detector.is_some());
                     }
                 }
                 Cmd::SetAppStyle { category, style } => {
@@ -965,11 +968,13 @@ fn run() -> Result<(), String> {
                     app.cfg.theme = theme;
                     app.persisted_cfg.theme = theme;
                     let _ = config::save(&app.persisted_cfg);
+                    publish_app(&pools, &app, "Ready", "Appearance updated", detector.is_some());
                 }
                 Cmd::SetDeliveryMode(mode) => {
                     app.cfg.delivery_mode = mode;
                     app.persisted_cfg.delivery_mode = mode;
                     let _ = config::save(&app.persisted_cfg);
+                    publish_app(&pools, &app, "Ready", "Text delivery updated", detector.is_some());
                 }
                 Cmd::SetHandsFree(on) => {
                     app.cfg.hands_free_double_tap = on;
@@ -1059,6 +1064,7 @@ struct App {
     download_progress: Option<(String, u64, u64)>,
     history: HistoryStore,
     ai_test_status: Option<String>,
+    update_status: Option<String>,
     session_seq: u64,
 }
 
@@ -1074,27 +1080,52 @@ fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: 
     let entries = app.history.entries().to_vec();
     let weekly = app.history.weekly_stats();
     let history_enabled = app.cfg.history_enabled;
+    let store_raw_text = app.cfg.store_raw_text;
+    let retention_days = app.cfg.history_retention_days;
     let latinize = app.cfg.latinize_english_terms;
     let packs = app.cfg.enabled_vocab_packs.clone();
+    let custom_vocab = app.cfg.custom_vocab.clone();
+    let snippets = app.cfg.snippets.clone();
+    let styles = app.cfg.styles.clone();
     let style = app.cfg.styles.get(walkie::polish::AppCategory::Other);
     let lang_mode = app.cfg.lang_mode.clone();
     let hands_free = app.cfg.hands_free_double_tap;
+    let sound_cues = app.cfg.sound_cues;
+    let delivery_mode = app.cfg.delivery_mode;
+    let theme = app.cfg.theme;
+    let removable: Vec<String> = pools
+        .installed_packs()
+        .iter()
+        .filter(|p| langs::dir().join(p.file).exists())
+        .map(|p| p.file.to_owned())
+        .collect();
     let ai_polish = app.cfg.ai_polish.clone();
     let ai_has_saved_key = walkie::secret::has_ai_api_key();
     let ai_test_status = app.ai_test_status.clone();
+    let update_status = app.update_status.clone();
     publish(pools, &app.cfg, status, detail, detecting, app.download_progress.clone());
     home::update(move |v| {
         v.history = entries;
         v.weekly = weekly;
         v.history_enabled = history_enabled;
+        v.store_raw_text = store_raw_text;
+        v.retention_days = retention_days;
         v.latinize_english_terms = latinize;
         v.enabled_vocab_packs = packs;
+        v.custom_vocab = custom_vocab;
+        v.snippets = snippets;
+        v.styles = styles;
         v.default_style = style;
         v.lang_mode = lang_mode;
         v.hands_free = hands_free;
+        v.sound_cues = sound_cues;
+        v.delivery_mode = delivery_mode;
+        v.theme = theme;
+        v.removable = removable;
         v.ai_polish = ai_polish;
         v.ai_has_saved_key = ai_has_saved_key;
         v.ai_test_status = ai_test_status;
+        v.update_status = update_status;
     });
 }
 

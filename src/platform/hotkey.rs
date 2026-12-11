@@ -291,6 +291,7 @@ fn parse_key(name: &str) -> Option<u16> {
         "pause" => 0x13,
         "printscreen" => 0x2C,
         "apps" | "contextmenu" => 0x5D,
+        "fn" | "globe" => 0xFF,
         "numpad0" => 0x60,
         "numpad1" => 0x61,
         "numpad2" => 0x62,
@@ -382,6 +383,7 @@ fn key_name(vk: u16) -> String {
         0x13 => String::from("Pause"),
         0x2C => String::from("PrintScreen"),
         0x5D => String::from("Apps"),
+        0xFF => String::from("Fn"),
         0x60..=0x69 => format!("Numpad{}", vk - 0x60),
         0x6A => String::from("NumpadMul"),
         0x6B => String::from("NumpadAdd"),
@@ -925,7 +927,8 @@ mod tests {
         // Any keyboard key is allowed standalone (including typing, nav, F-keys, numpad, OEM VKs).
         for spec in [
             "d", "space", "backtick", "left", "f9", "pagedown", "pageup", "pgdn", "pgup",
-            "end", "home", "del", "insert", "pause", "capslock", "numpad0", "leftctrl", "vk0xe8",
+            "end", "home", "del", "insert", "pause", "capslock", "numpad0", "leftctrl", "fn",
+            "vk0xe8",
         ] {
             let c = Chord::parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
             let rt = Chord::parse(&c.describe().to_lowercase())
