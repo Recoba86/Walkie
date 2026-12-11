@@ -143,3 +143,8 @@ cargo test --release --lib
 - Voice activity detection: Silero VAD
 
 Walkie is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for details.
+
+
+## Contributors
+
+- [Extellligence](https://github.com/Extellligence)
