@@ -466,8 +466,8 @@ fn post_json(
     let connect_ms = q.max(1);
     let send_ms = q.max(1);
     let recv_ms = (total_ms - resolve_ms - connect_ms - send_ms).max(1);
-    unsafe {
-        WinHttpSetTimeouts(session.0, resolve_ms, connect_ms, send_ms, recv_ms);
+    if unsafe { WinHttpSetTimeouts(session.0, resolve_ms, connect_ms, send_ms, recv_ms) } == 0 {
+        return Err(String::from("WinHttpSetTimeouts failed for AI polish"));
     }
     // For loopback Ollama HTTP, connect directly to the validated loopback IP
     // literal so no second DNS resolution can occur; for HTTPS remote APIs, pass
@@ -560,11 +560,16 @@ fn post_json(
         if rem_read_ms < 1 {
             return Err(String::from("AI response exceeded wall-clock deadline"));
         }
-        unsafe {
-            WinHttpSetTimeouts(req.0, rem_read_ms, rem_read_ms, rem_read_ms, rem_read_ms);
+        if unsafe { WinHttpSetTimeouts(req.0, rem_read_ms, rem_read_ms, rem_read_ms, rem_read_ms) }
+            == 0
+        {
+            return Err(String::from("WinHttpSetTimeouts failed during AI response read"));
         }
         let mut avail: u32 = 0;
-        if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {
+        if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+            return Err(String::from("WinHttpQueryDataAvailable failed"));
+        }
+        if avail == 0 {
             break;
         }
         let take = (avail as usize).min(8192);

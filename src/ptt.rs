@@ -468,31 +468,34 @@ pub fn record(
         });
     }
 
-    // If stopped on PendingGap expiry, discard `gap_buf` and skip draining post-release
-    // audio so nothing spoken after the original key-up enters the transcript.
-    // On normal `Stop`, cap drained samples to `stop_cutoff` so audio arriving
-    // after the exact hook key-up edge cannot enter ASR either.
-    if !in_gap {
-        loop {
-            let got = consumer.read(&mut scratch);
-            if got == 0 {
-                break;
-            }
-            let take = match stop_cutoff {
-                Some(max_pre) => max_pre.saturating_sub(history.len()).min(got),
-                None => got,
-            };
-            if take == 0 {
-                break;
-            }
-            pending.extend_from_slice(&scratch[..take]);
-            history.extend_from_slice(&scratch[..take]);
-            if take < got {
-                break;
-            }
-        }
-    } else {
+    // Always discard `gap_buf` if stopped on PendingGap expiry, and drain ONLY
+    // unread pre-release samples up to `stop_cutoff` so nothing spoken before
+    // key-up is lost and nothing spoken after key-up can enter ASR.
+    if in_gap {
         gap_buf.clear();
+    }
+    loop {
+        if let Some(max_pre) = stop_cutoff
+            && history.len() >= max_pre
+        {
+            break;
+        }
+        let got = consumer.read(&mut scratch);
+        if got == 0 {
+            break;
+        }
+        let take = match stop_cutoff {
+            Some(max_pre) => max_pre.saturating_sub(history.len()).min(got),
+            None => got,
+        };
+        if take == 0 {
+            break;
+        }
+        pending.extend_from_slice(&scratch[..take]);
+        history.extend_from_slice(&scratch[..take]);
+        if take < got {
+            break;
+        }
     }
     while pending.len() >= block {
         let t = Instant::now();
