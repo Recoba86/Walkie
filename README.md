@@ -143,3 +143,8 @@ cargo test --release --lib
 - تشخیص فعالیت صوتی (VAD): Silero VAD
 
 پروژهٔ Walkie تحت مجوز **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** منتشر شده است. برای جزئیات بیشتر فایل [LICENSE](LICENSE) را ببینید.
+
+
+## مشارکت‌کنندگان
+
+- [Extellligence](https://github.com/Extellligence)
