@@ -124,7 +124,7 @@ cargo test --release --lib
 
 ## تشکر و منابع
 
-- تشکر ویژه از **[@Extellligence](https://github.com/Extellligence)** بابت ایدهٔ اولیه و همراهی در شکل‌گیری هستهٔ اصلی پروژه.
+- تشکر ویژه از **[@Extellligence](https://github.com/Extellligence)** بابت ایدهٔ اولیه و همراهی در شکل‌گیری هستهٔ پروژه.
 - موتور تشخیص گفتار و زبان: <span dir="ltr">[`tinyasr`](https://github.com/dkaraush/tinyasr) · [`tinylid`](https://github.com/dkaraush/tinylid) · Silero VAD</span>
 - فونت فارسی رابط کاربری: [`Vazirmatn`](https://github.com/rastikerdar/vazirmatn) (<code dir="ltr">SIL OFL 1.1</code>)
 
