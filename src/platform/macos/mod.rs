@@ -26,7 +26,7 @@ use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSWorkspace,
+    NSApplicationTerminateReply, NSMenu, NSMenuItem, NSWorkspace,
 };
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString, NSURL};
 
@@ -300,6 +300,46 @@ impl WalkieAppDelegate {
     }
 }
 
+fn install_edit_menu(mtm: MainThreadMarker, app: &NSApplication) {
+    let main_menu = NSMenu::new(mtm);
+    let app_item = NSMenuItem::new(mtm);
+    let app_sub = NSMenu::new(mtm);
+    let quit_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str("Quit Walkie"),
+            Some(objc2::sel!(terminate:)),
+            &NSString::from_str("q"),
+        )
+    };
+    app_sub.addItem(&quit_item);
+    app_item.setSubmenu(Some(&app_sub));
+    main_menu.addItem(&app_item);
+
+    let edit_item = NSMenuItem::new(mtm);
+    let edit_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
+    for (title, action, key) in [
+        ("Undo", objc2::sel!(undo:), "z"),
+        ("Cut", objc2::sel!(cut:), "x"),
+        ("Copy", objc2::sel!(copy:), "c"),
+        ("Paste", objc2::sel!(paste:), "v"),
+        ("Select All", objc2::sel!(selectAll:), "a"),
+    ] {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        edit_sub.addItem(&item);
+    }
+    edit_item.setSubmenu(Some(&edit_sub));
+    main_menu.addItem(&edit_item);
+    app.setMainMenu(Some(&main_menu));
+}
+
 pub fn run_app() -> ExitCode {
     let mut args = match Args::parse(std::env::args().skip(1).collect()) {
         Ok(a) => a,
@@ -323,6 +363,7 @@ pub fn run_app() -> ExitCode {
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    install_edit_menu(mtm, &app);
 
     let _lock = match acquire_instance_lock() {
         Ok(Some(lock)) => lock,
@@ -468,6 +509,7 @@ struct CoreApp {
     download_progress: Option<(String, u64, u64)>,
     history: HistoryStore,
     update_status: Option<String>,
+    ai_test_status: Option<String>,
     session_seq: u64,
 }
 
@@ -548,6 +590,7 @@ fn run_core_loop(
         download_progress: None,
         history,
         update_status: None,
+        ai_test_status: None,
         session_seq: 0,
     };
 
@@ -821,11 +864,21 @@ fn run_core_loop(
                     publish(&pools, &app, "Ready", "Could not check for updates", detector.is_some());
                 }
             },
+            Event::AiTested(res) => match res {
+                Ok(msg) => {
+                    app.ai_test_status = Some(format!("✓ {msg}"));
+                    publish(&pools, &app, "Ready", "AI endpoint connected", detector.is_some());
+                }
+                Err(e) => {
+                    app.ai_test_status = Some(format!("✕ {e}"));
+                    publish(&pools, &app, "Ready", "AI connection test failed", detector.is_some());
+                }
+            },
             Event::Cmd(cmd) => match cmd {
                 Cmd::Quit => break,
                 Cmd::OpenHome => home::show(app.tx.clone()),
                 Cmd::OpenHistory => home::open_tab(app.tx.clone(), 1),
-                Cmd::OpenLanguages => home::open_tab(app.tx.clone(), 5),
+                Cmd::OpenLanguages => home::open_tab(app.tx.clone(), 6),
                 Cmd::OpenSettings => open_settings_window(&app, false),
                 Cmd::RecheckPermissions => {
                     if hook.is_none() {
@@ -988,17 +1041,47 @@ fn run_core_loop(
                     let _ = config::save(&app.persisted_cfg);
                     publish(&pools, &app, "Ready", "Sound cues updated", detector.is_some());
                 }
-                Cmd::SaveAiPolish(ai) => {
+                Cmd::SaveAiPolish { config: ai, api_key_update, clear_api_key } => {
                     if ai.enabled
                         && let Err(e) = ai_polish::validate_endpoint(&ai)
                     {
+                        app.ai_test_status = Some(format!("✕ {e}"));
+                        publish(&pools, &app, "Ready", "Invalid AI endpoint", detector.is_some());
                         show_alert("Invalid AI Polish endpoint", &e, true);
+                        continue;
+                    }
+                    if clear_api_key {
+                        if let Err(e) = crate::secret::clear_ai_api_key() {
+                            show_alert("Could not clear API key", &e, true);
+                            continue;
+                        }
+                    } else if let Some(ref key) = api_key_update
+                        && !key.trim().is_empty()
+                        && let Err(e) = crate::secret::save_ai_api_key(key)
+                    {
+                        show_alert("Invalid API key", &e, true);
                         continue;
                     }
                     app.cfg.ai_polish = (*ai).clone();
                     app.persisted_cfg.ai_polish = *ai;
                     let _ = config::save(&app.persisted_cfg);
+                    app.ai_test_status = Some(if clear_api_key {
+                        String::from("✓ Saved (API key cleared)")
+                    } else if api_key_update.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                        String::from("✓ Saved with API key stored securely")
+                    } else {
+                        String::from("✓ AI Polish settings saved")
+                    });
                     publish(&pools, &app, "Ready", "AI Polish settings saved", detector.is_some());
+                }
+                Cmd::TestAiPolish { config: ai, draft_api_key } => {
+                    app.ai_test_status = Some(String::from("Testing connection…"));
+                    publish(&pools, &app, "Ready", "Testing AI endpoint…", detector.is_some());
+                    let worker = app.tx.clone();
+                    let _ = thread::Builder::new().name(String::from("walkie-ai-test")).spawn(move || {
+                        let res = ai_polish::test_connection(&ai, draft_api_key.as_deref());
+                        let _ = worker.send(Event::AiTested(res));
+                    });
                 }
                 Cmd::CheckUpdates => {
                     app.update_status = Some(String::from("Checking GitHub Releases…"));
@@ -1165,6 +1248,9 @@ fn open_settings_window(app: &CoreApp, onboarding: bool) {
         delivery_mode: app.cfg.delivery_mode,
         sound_cues: app.cfg.sound_cues,
         latinize_english_terms: app.cfg.latinize_english_terms,
+        ai_polish: None,
+        ai_api_key_update: None,
+        clear_ai_api_key: false,
     };
     let devices = capture::devices().unwrap_or_default();
     settings::open(app.tx.clone(), values, devices, onboarding);
@@ -1209,6 +1295,8 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
         snippets: app.cfg.snippets.clone(),
         styles: app.cfg.styles.clone(),
         ai_polish: app.cfg.ai_polish.clone(),
+        ai_has_saved_key: crate::secret::has_ai_api_key(),
+        ai_test_status: app.ai_test_status.clone(),
         lang_mode: app.cfg.lang_mode.clone(),
         theme: app.cfg.theme,
         delivery_mode: app.cfg.delivery_mode,

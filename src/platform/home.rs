@@ -1,30 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Walkie window: the app's face.
+// The Walkie window (Windows): the app's face.
 //
-// The application is a background service — a keyboard hook, a microphone and a
-// tray icon — but a service with no face leaves a person with a black console and
-// four options to remember. This window is that face: whether it is ready, the
-// shortcut, the languages it can write, what it did last, and how long it took.
-//
-// It is drawn by hand, not a dialog: the project has no widget library and no
-// webview, and a small window with a known layout does not need one. Every
-// surface is a rounded GDI+ rectangle in the logo's colours (warm near-black,
-// warm white, one orange), the type is the Windows 11 system face with Segoe UI
-// behind it, and the whole picture — shadow, corners and text — is one
-// premultiplied bitmap, so nothing in it is aliased. Scaled by the screen DPI,
-// never by a fixed pixel size.
-//
-// Three pages live in one window. Home is the state of the app; Log is what it
-// has done, in words a person can read without knowing what a millisecond is;
-// Languages is the list of model packs with a download button each. Switching is
-// local to the window, so no click needs the main loop to answer before the
-// screen changes.
-//
-// Nothing here reads the config or touches the microphone: a click becomes a
-// `Cmd` on the application channel, and state arrives as a `View` written by the
-// main loop. That is why a download or a language switch can never leave the
-// window showing something the app is not doing.
+// Drawn with per-pixel antialiased GDI+ rounded surfaces in Walkie's warm dark
+// palette (warm near-black, warm white, Walkie orange accent), DPI-scaled cleanly.
+// Five pages live in one window: Home, History, Smart, AI Polish, and Languages.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -48,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_POPUP,
 };
 
+use crate::ai_polish::{AiPolishConfig, AiProvider};
 use crate::app::{Cmd, Event};
 use crate::history::{self, HistoryEntry, WeeklyStats};
 use crate::langs;
@@ -70,8 +51,8 @@ const WM_HOME_HIDE: u32 = WM_APP + 5;
 
 /// The card, in device-independent pixels. The window is larger than the card by
 /// `SHADOW` on every side, because the shadow is part of the picture.
-const CARD_W: i32 = 560;
-const CARD_H: i32 = 640;
+const CARD_W: i32 = 640;
+const CARD_H: i32 = 680;
 const SHADOW: i32 = 22;
 const W: i32 = CARD_W + SHADOW * 2;
 const H: i32 = CARD_H + SHADOW * 2;
@@ -79,14 +60,15 @@ const H: i32 = CARD_H + SHADOW * 2;
 // The logo's palette: warm near-black, warm white, one orange (COLORREF is
 // 0x00BBGGRR, so these read blue-green-red).
 const BG: u32 = 0x0015_1314;
-const CARD: u32 = 0x001C_1A1D;
-const CARD_HI: u32 = 0x0026_2228;
-const LINE: u32 = 0x0031_2C32;
-const TEXT: u32 = 0x00F3_F0EB;
-const MUTED: u32 = 0x009C_969E;
+const CARD: u32 = 0x001D_1A1E;
+const CARD_HERO: u32 = 0x001B_171A;
+const CARD_HI: u32 = 0x0028_232A;
+const LINE: u32 = 0x0034_2E36;
+const TEXT: u32 = 0x00F4_F1EC;
+const MUTED: u32 = 0x009E_98A0;
 const ACCENT: u32 = 0x002F_7AFF;
 const ON_ACCENT: u32 = 0x0009_1018;
-const GOOD: u32 = 0x005F_9A6E;
+const GOOD: u32 = 0x0066_B476;
 
 /// What the window shows. Written by the main loop, read by the painter: one
 /// struct, one lock, and no way for the two to disagree about a value.
@@ -98,6 +80,7 @@ pub struct View {
     pub detail: String,
     pub chord: String,
     pub live: bool,
+    pub hands_free: bool,
     pub autostart: bool,
     /// The detector model is on disk, so the language is picked from the audio.
     pub detecting: bool,
@@ -107,7 +90,7 @@ pub struct View {
     pub download: Option<(String, u64, u64)>,
     /// What Walkie has written this session, newest last.
     pub log: Vec<LogRow>,
-    // --- Walkie v0.2 parity fields ---
+    // --- Walkie v0.2+ parity fields ---
     pub history: Vec<HistoryEntry>,
     pub weekly: WeeklyStats,
     pub history_enabled: bool,
@@ -115,10 +98,12 @@ pub struct View {
     pub enabled_vocab_packs: Vec<String>,
     pub default_style: WritingStyle,
     pub lang_mode: String,
+    pub ai_polish: AiPolishConfig,
+    pub ai_has_saved_key: bool,
+    pub ai_test_status: Option<String>,
 }
 
-/// One phrase in the log, in the words the window shows. No jargon: "spoke 3.2 s,
-/// wrote it in 1.4 s" is what a person wants to know, not a decode latency.
+/// One phrase in the log, in the words the window shows.
 #[derive(Clone)]
 pub struct LogRow {
     pub lang: String,
@@ -136,6 +121,7 @@ impl Default for View {
             detail: String::from("Loading the speech model"),
             chord: String::from("Ctrl+Alt+D"),
             live: true,
+            hands_free: true,
             autostart: false,
             detecting: false,
             installed: Vec::new(),
@@ -148,6 +134,9 @@ impl Default for View {
             enabled_vocab_packs: crate::polish::default_vocab_packs(),
             default_style: WritingStyle::Clean,
             lang_mode: String::from("auto"),
+            ai_polish: AiPolishConfig::default(),
+            ai_has_saved_key: false,
+            ai_test_status: None,
         }
     }
 }
@@ -166,18 +155,16 @@ impl View {
             }
         }
         if codes.is_empty() {
-            return String::from("No language yet — add one below");
+            return String::from("No language yet — add one in Languages");
         }
         let names = langs::list_label(&codes);
         if self.detecting {
-            format!("{names} — detected from your voice")
+            format!("{names} (auto-detected)")
         } else {
             names
         }
     }
 
-    /// How many phrases, how many words, and the average wait: one sentence the
-    /// log page can put at its top.
     pub fn summary(&self) -> (usize, usize, f64) {
         let words = self.log.iter().map(|r| r.words).sum();
         let total: f64 = self.log.iter().map(|r| r.wrote_ms).sum();
@@ -212,8 +199,6 @@ pub fn update(change: impl FnOnce(&mut View)) {
     }
 }
 
-/// Add one phrase to the log, newest last, keeping the last 40 so a long session
-/// cannot grow the window's memory without limit.
 pub fn add_log(row: LogRow) {
     update(move |view| {
         view.log.push(row);
@@ -224,8 +209,6 @@ pub fn add_log(row: LogRow) {
     });
 }
 
-/// Bring the window forward from another thread, on the language list. Used by
-/// the tray, where "Languages…" must open that page and not the home page.
 pub fn open_languages() {
     let hwnd = HWND.load(Ordering::Relaxed);
     if hwnd == 0 {
@@ -246,7 +229,6 @@ pub fn open_history() {
     }
 }
 
-/// The window on screen, for a thread that wants to bring it forward.
 pub struct Home {
     hwnd: HWND,
     handle: Option<JoinHandle<()>>,
@@ -265,7 +247,6 @@ impl Home {
         }
     }
 
-    /// Close the window and end its thread (application exit).
     pub fn close(mut self) {
         if HWND.load(Ordering::Relaxed) != 0 {
             unsafe { PostMessageW(self.hwnd, WM_HOME_QUIT, 0, 0) };
@@ -294,14 +275,15 @@ fn screen_dpi() -> i32 {
         return 96;
     }
     let dpi = unsafe {
-        windows_sys::Win32::Graphics::Gdi::GetDeviceCaps(hdc, windows_sys::Win32::Graphics::Gdi::LOGPIXELSY as i32)
+        windows_sys::Win32::Graphics::Gdi::GetDeviceCaps(
+            hdc,
+            windows_sys::Win32::Graphics::Gdi::LOGPIXELSY as i32,
+        )
     };
     unsafe { windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), hdc) };
     if dpi <= 0 { 96 } else { dpi }
 }
 
-/// The type sizes the window uses. One place, so the rhythm of the page is a
-/// property of the design and not of each call site.
 struct Fonts {
     title: Option<Font>,
     heading: Option<Font>,
@@ -317,12 +299,12 @@ impl Fonts {
         let size = |value: f32| value * dpi as f32 / 96.0;
         Fonts {
             title: families.font(size(19.0), true, true),
-            heading: families.font(size(14.5), true, true),
+            heading: families.font(size(15.0), true, true),
             body: families.font(size(13.5), false, false),
             body_bold: families.font(size(13.5), true, false),
             small: families.font(size(12.0), false, false),
             small_bold: families.font(size(12.0), true, false),
-            tiny: families.font(size(11.0), false, false),
+            tiny: families.font(size(10.5), false, false),
         }
     }
 }
@@ -332,16 +314,20 @@ enum Page {
     Home,
     Log,
     Smart,
+    Ai,
     Languages,
 }
 
 impl Page {
+    const ALL: [Page; 5] = [Page::Home, Page::Log, Page::Smart, Page::Ai, Page::Languages];
+
     fn index(self) -> usize {
         match self {
             Page::Home => 0,
             Page::Log => 1,
             Page::Smart => 2,
-            Page::Languages => 3,
+            Page::Ai => 3,
+            Page::Languages => 4,
         }
     }
 
@@ -349,7 +335,8 @@ impl Page {
         match index {
             1 => Page::Log,
             2 => Page::Smart,
-            3 => Page::Languages,
+            3 => Page::Ai,
+            4 => Page::Languages,
             _ => Page::Home,
         }
     }
@@ -359,23 +346,22 @@ impl Page {
             Page::Home => "Home",
             Page::Log => "History",
             Page::Smart => "Smart",
+            Page::Ai => "AI Polish",
             Page::Languages => "Languages",
         }
     }
 }
 
-/// One clickable thing. Painting and hit testing both ask `zones`, so a button
-/// cannot be drawn somewhere it cannot be clicked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Zone {
     Close,
     Tab(Page),
-    /// The short way to the language list from the home page.
-    Add,
     Live,
+    HandsFree,
     Start,
     Settings,
     CopyLast,
+    CheckUpdates,
     Quit,
     Pack(usize),
     HistoryPersist,
@@ -385,6 +371,10 @@ enum Zone {
     VocabPack(usize),
     CycleStyle,
     CycleLang,
+    AiToggle,
+    AiEnhanceClean,
+    AiConfigure,
+    AiTest,
 }
 
 struct Model {
@@ -393,24 +383,16 @@ struct Model {
     fonts: Fonts,
     logo: Option<Picture>,
     page: Page,
-    /// Scroll offset per page (`Page::index`), so leaving a list and coming back
-    /// does not jump to the top.
-    scroll: [i32; 4],
+    scroll: [i32; 5],
     hover: Option<Zone>,
-    /// The mouse is down on this zone: pressed feedback, and the click fires on
-    /// release inside the same zone.
     pressed: Option<Zone>,
-    /// Whether `TrackMouseEvent(TME_LEAVE)` is currently armed.
     tracking: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// The one action on a page.
     Primary,
-    /// A normal button on the card's background.
     Quiet,
-    /// Text that acts as a button, with no box until the pointer is on it.
     Ghost,
 }
 
@@ -418,7 +400,6 @@ enum Kind {
 // Layout: every number in the design, in card coordinates
 // ---------------------------------------------------------------------------
 
-/// A rectangle in card coordinates, as screen pixels.
 fn rect(dpi: i32, l: i32, t: i32, r: i32, b: i32) -> RECT {
     RECT {
         left: px(SHADOW + l, dpi),
@@ -433,33 +414,33 @@ fn card(dpi: i32) -> RECT {
 }
 
 fn tab_rect(dpi: i32, page: Page) -> RECT {
-    let x = 24 + page.index() as i32 * 126;
-    rect(dpi, x, 76, x + 118, 110)
+    let x = 24 + page.index() as i32 * 120;
+    rect(dpi, x, 74, x + 112, 108)
 }
 
 fn list_top(page: Page) -> i32 {
     match page {
-        Page::Home | Page::Smart => 122,
+        Page::Home | Page::Smart | Page::Ai => 122,
         Page::Log => 222,
         Page::Languages => 152,
     }
 }
 
 fn list_bottom() -> i32 {
-    540
+    648
 }
 
 fn row_pitch(page: Page) -> i32 {
     match page {
-        Page::Home | Page::Smart => 0,
-        Page::Log => 62,
+        Page::Home | Page::Smart | Page::Ai => 0,
+        Page::Log => 64,
         Page::Languages => 70,
     }
 }
 
 fn row_height(page: Page) -> i32 {
     match page {
-        Page::Log => 56,
+        Page::Log => 58,
         _ => 64,
     }
 }
@@ -468,41 +449,41 @@ fn max_scroll(m: &Model, view: &View) -> i32 {
     let rows = match m.page {
         Page::Log => view.history.len().max(view.log.len()) as i32,
         Page::Languages => langs::PACKS.len() as i32,
-        Page::Home | Page::Smart => 0,
+        Page::Home | Page::Smart | Page::Ai => 0,
     };
     (rows * row_pitch(m.page) - (list_bottom() - list_top(m.page))).max(0)
 }
 
-/// The zones of the page on screen, in the order they are drawn.
 fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
     zones_for(m.page, m.scroll, m.dpi, view.history.len())
 }
 
-fn zones_for(page: Page, scroll: [i32; 4], dpi: i32, history_len: usize) -> Vec<(Zone, RECT)> {
+fn zones_for(page: Page, scroll: [i32; 5], dpi: i32, history_len: usize) -> Vec<(Zone, RECT)> {
     let offset = scroll[page.index()];
-    let mut out = Vec::with_capacity(langs::PACKS.len() + history_len.min(32) + 12);
+    let mut out = Vec::with_capacity(langs::PACKS.len() + history_len.min(32) + 14);
     out.push((Zone::Close, rect(dpi, CARD_W - 56, 16, CARD_W - 24, 48)));
-    for p in [Page::Home, Page::Log, Page::Smart, Page::Languages] {
+    for p in Page::ALL {
         out.push((Zone::Tab(p), tab_rect(dpi, p)));
     }
     match page {
         Page::Home => {
-            out.push((Zone::Live, rect(dpi, 458, 243, 512, 269)));
-            out.push((Zone::Start, rect(dpi, 458, 313, 512, 339)));
-            out.push((Zone::Add, rect(dpi, CARD_W - 24 - 92, 376, CARD_W - 24 - 16, 410)));
-            out.push((Zone::Settings, rect(dpi, 24, 552, 134, 588)));
-            out.push((Zone::CopyLast, rect(dpi, 142, 552, 240, 588)));
-            out.push((Zone::Quit, rect(dpi, 246, 552, 314, 588)));
+            out.push((Zone::Live, rect(dpi, 538, 243, 592, 269)));
+            out.push((Zone::HandsFree, rect(dpi, 538, 299, 592, 325)));
+            out.push((Zone::Start, rect(dpi, 538, 355, 592, 381)));
+            out.push((Zone::Settings, rect(dpi, 24, 584, 132, 620)));
+            out.push((Zone::CopyLast, rect(dpi, 140, 584, 236, 620)));
+            out.push((Zone::CheckUpdates, rect(dpi, 244, 584, 330, 620)));
+            out.push((Zone::Quit, rect(dpi, 338, 584, 400, 620)));
         }
         Page::Log => {
-            out.push((Zone::HistoryPersist, rect(dpi, 356, 166, 410, 192)));
-            out.push((Zone::HistoryClear, rect(dpi, 424, 162, CARD_W - 36, 196)));
+            out.push((Zone::HistoryPersist, rect(dpi, 436, 166, 490, 192)));
+            out.push((Zone::HistoryClear, rect(dpi, 504, 162, CARD_W - 36, 196)));
             let vp_top = list_top(Page::Log);
             let vp_bot = list_bottom();
             for i in 0..history_len {
                 let top = vp_top - offset + i as i32 * row_pitch(Page::Log);
-                let btn_top = (top + 12).max(vp_top);
-                let btn_bot = (top + 42).min(vp_bot);
+                let btn_top = (top + 13).max(vp_top);
+                let btn_bot = (top + 43).min(vp_bot);
                 if btn_top >= btn_bot {
                     continue;
                 }
@@ -513,13 +494,19 @@ fn zones_for(page: Page, scroll: [i32; 4], dpi: i32, history_len: usize) -> Vec<
             }
         }
         Page::Smart => {
-            out.push((Zone::Latinize, rect(dpi, 458, 138, 512, 164)));
+            out.push((Zone::Latinize, rect(dpi, 538, 138, 592, 164)));
             for i in 0..VOCAB_PACKS.len() {
-                let y = 196 + i as i32 * 54;
-                out.push((Zone::VocabPack(i), rect(dpi, 458, y + 10, 512, y + 36)));
+                let y = 196 + i as i32 * 56;
+                out.push((Zone::VocabPack(i), rect(dpi, 538, y + 11, 592, y + 37)));
             }
-            out.push((Zone::CycleStyle, rect(dpi, 384, 434, CARD_W - 36, 468)));
-            out.push((Zone::CycleLang, rect(dpi, 384, 496, CARD_W - 36, 530)));
+            out.push((Zone::CycleStyle, rect(dpi, 456, 444, CARD_W - 36, 478)));
+            out.push((Zone::CycleLang, rect(dpi, 456, 514, CARD_W - 36, 548)));
+        }
+        Page::Ai => {
+            out.push((Zone::AiToggle, rect(dpi, 538, 144, 592, 170)));
+            out.push((Zone::AiEnhanceClean, rect(dpi, 538, 221, 592, 247)));
+            out.push((Zone::AiConfigure, rect(dpi, 24, 448, 236, 486)));
+            out.push((Zone::AiTest, rect(dpi, 248, 448, 404, 486)));
         }
         Page::Languages => {
             let vp_top = list_top(Page::Languages);
@@ -593,12 +580,8 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
         let width = px(W, dpi);
         let height = px(H, dpi);
         let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - height) / 3;
+        let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 3).max(20);
         let title = wide("Walkie");
-        // WS_POPUP: the whole frame is the design, and the window is dragged by its
-        // header through WM_NCHITTEST. WS_EX_LAYERED: the picture is presented with
-        // per-pixel transparency, which is what makes the card's own corners as
-        // smooth as the corners inside it.
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW | WS_EX_LAYERED,
             class.as_ptr(),
@@ -625,7 +608,7 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
             fonts: Fonts::new(&families, dpi),
             logo,
             page: Page::Home,
-            scroll: [0; 4],
+            scroll: [0; 5],
             hover: None,
             pressed: None,
             tracking: false,
@@ -638,8 +621,6 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
         );
 
         HWND.store(hwnd as isize, Ordering::Relaxed);
-        // The picture is drawn before the window appears, so there is no grey flash
-        // of an empty window on start-up.
         redraw(hwnd);
         if !start_hidden {
             ShowWindow(hwnd, SW_SHOW);
@@ -683,11 +664,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { redraw(hwnd) };
             0
         }
-        // Everything is in the presented picture, so the class brush must never
-        // show through.
         WM_ERASEBKGND => 1,
-        // Alt+F4 or Taskbar "Close window" hides to the tray instead of killing
-        // the home thread; only WM_HOME_QUIT destroys the window.
         WM_CLOSE => {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
@@ -805,7 +782,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 (hit, drag)
             };
             if drag_header {
-                // The header is the window's handle: drag it like a title bar.
                 unsafe {
                     ReleaseCapture();
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
@@ -822,8 +798,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if raw.is_null() {
                 return 0;
             }
-            // Take `pressed` BEFORE `ReleaseCapture()` because `ReleaseCapture`
-            // synchronously sends `WM_CAPTURECHANGED`, which clears `pressed`!
             let pressed = unsafe { (*raw).pressed.take() };
             unsafe { ReleaseCapture() };
             let point = point_of(lparam);
@@ -866,11 +840,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let changed = {
                 let m = unsafe { &mut *raw };
-                if m.page == Page::Home {
+                if matches!(m.page, Page::Home | Page::Smart | Page::Ai) {
                     return 0;
                 }
-                // The wheel delta is in the high word, signed; scroll offsets are
-                // stored in DIPs so the step stays in DIPs too.
                 let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
                 let limit = {
                     let view = lock_view();
@@ -899,8 +871,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 )
             };
             if !raw.is_null() {
-                // Safe: this pointer came from `Box::into_raw`, and the window has
-                // no messages left that could use it.
                 drop(unsafe { Box::from_raw(raw) });
             }
             unsafe { PostQuitMessage(0) };
@@ -920,8 +890,6 @@ fn scroll_next(current: i32, wheel_delta: i32, limit: i32) -> i32 {
     (current - wheel_delta * WHEEL_STEP_DIP / 120).clamp(0, limit)
 }
 
-/// Do what the click means: a page switch here, a command on the app channel.
-/// Returns `true` when the caller should hide the window after dropping `&mut Model`.
 fn act(m: &mut Model, zone: Zone) -> bool {
     let send = |cmd: Cmd| {
         let _ = m.tx.send(Event::Cmd(cmd));
@@ -931,13 +899,15 @@ fn act(m: &mut Model, zone: Zone) -> bool {
         Zone::Tab(page) => {
             m.page = page;
         }
-        Zone::Add => {
-            m.page = Page::Languages;
-        }
         Zone::Live => send(Cmd::ToggleLive),
+        Zone::HandsFree => {
+            let cur = lock_view().hands_free;
+            send(Cmd::SetHandsFree(!cur));
+        }
         Zone::Start => send(Cmd::ToggleAutostart),
-        Zone::Settings => send(Cmd::OpenSettings),
+        Zone::Settings | Zone::AiConfigure => send(Cmd::OpenSettings),
         Zone::CopyLast => send(Cmd::CopyLast),
+        Zone::CheckUpdates => send(Cmd::CheckUpdates),
         Zone::Quit => send(Cmd::Quit),
         Zone::HistoryPersist => {
             let cur = lock_view().history_enabled;
@@ -983,6 +953,28 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             };
             send(Cmd::SetLangMode(next.to_owned()));
         }
+        Zone::AiToggle => {
+            let mut ai = lock_view().ai_polish.clone();
+            ai.enabled = !ai.enabled;
+            send(Cmd::SaveAiPolish {
+                config: Box::new(ai),
+                api_key_update: None,
+                clear_api_key: false,
+            });
+        }
+        Zone::AiEnhanceClean => {
+            let mut ai = lock_view().ai_polish.clone();
+            ai.enhance_clean = !ai.enhance_clean;
+            send(Cmd::SaveAiPolish {
+                config: Box::new(ai),
+                api_key_update: None,
+                clear_api_key: false,
+            });
+        }
+        Zone::AiTest => {
+            let ai = lock_view().ai_polish.clone();
+            send(Cmd::TestAiPolish { config: Box::new(ai), draft_api_key: None });
+        }
         Zone::Pack(i) => {
             let Some(pack) = langs::PACKS.get(i) else {
                 return false;
@@ -1021,19 +1013,11 @@ unsafe fn redraw(hwnd: HWND) {
     let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc) };
 
-    match Canvas::new(rc.right.max(1), rc.bottom.max(1)) {
-        Some(canvas) => {
-            canvas.clear();
-            let view = {
-                let v = lock_view();
-                v.clone()
-            };
-            draw(m, &canvas, &view);
-            canvas.present(hwnd);
-        }
-        // No GDI+: the window stays blank rather than drawing something wrong, and
-        // the reason is written down once by `present`.
-        None => {}
+    if let Some(canvas) = Canvas::new(rc.right.max(1), rc.bottom.max(1)) {
+        canvas.clear();
+        let view = lock_view().clone();
+        draw(m, &canvas, &view);
+        canvas.present(hwnd);
     }
 }
 
@@ -1044,39 +1028,69 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
     let pressed = m.pressed;
 
     let shell = card(dpi);
-    // The shadow, then the card itself: one picture, no system frame.
-    c.shadow(&shell, px(18, dpi) as f32, px(16, dpi), 120);
+    c.shadow(&shell, px(18, dpi) as f32, px(16, dpi), 130);
     c.round(&shell, px(18, dpi) as f32, Some(BG), Some((LINE, hair(dpi))));
 
-    // Header: the mark, the name, and the one sentence that explains the app.
+    // Header
     if let Some(logo) = &m.logo {
         c.image(logo, &rect(dpi, 24, 18, 24 + 36, 18 + 36));
     }
-    c.text("Walkie", &rect(dpi, 70, 10, 380, 40), f.title.as_ref(), TEXT, Align::Left);
+    c.text("Walkie", &rect(dpi, 70, 12, 320, 40), f.title.as_ref(), TEXT, Align::Left);
     c.text(
-        "Speak, and the words appear where you type.",
-        &rect(dpi, 70, 36, CARD_W - 80, 60),
+        concat!("v", env!("CARGO_PKG_VERSION"), " · Hold-to-talk offline dictation"),
+        &rect(dpi, 70, 38, 360, 58),
         f.small.as_ref(),
         MUTED,
         Align::Left,
     );
 
-    // Close: a glyph in a quiet box that only appears under the pointer.
+    // Compact live status badge in header
+    let listening = view.status.starts_with("Listening");
+    let badge_rc = rect(dpi, 404, 18, CARD_W - 66, 46);
+    c.round(&badge_rc, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.circle(
+        px(SHADOW + 420, dpi),
+        px(SHADOW + 32, dpi),
+        px(4, dpi).max(3),
+        if listening { ACCENT } else { GOOD },
+    );
+    let lang_tag = if view.lang_mode.eq_ignore_ascii_case("auto") {
+        "Auto"
+    } else {
+        view.lang_mode.as_str()
+    };
+    c.text(
+        &format!("{} · {}", view.status, lang_tag),
+        &rect(dpi, 430, 18, CARD_W - 74, 46),
+        f.small_bold.as_ref(),
+        if listening { ACCENT } else { TEXT },
+        Align::Left,
+    );
+
+    // Close button
     let close = rect(dpi, CARD_W - 56, 16, CARD_W - 24, 48);
     let close_on = hover == Some(Zone::Close);
     if close_on || pressed == Some(Zone::Close) {
-        c.round(&close, px(8, dpi) as f32, Some(CARD_HI), None);
+        c.round(&close, px(9, dpi) as f32, Some(CARD_HI), None);
     }
     c.text("×", &close, f.heading.as_ref(), if close_on { TEXT } else { MUTED }, Align::Center);
 
-    // Tabs.
-    for page in [Page::Home, Page::Log, Page::Smart, Page::Languages] {
+    // 5 modern pill tabs with bottom orange active indicator
+    for page in Page::ALL {
         let rc = tab_rect(dpi, page);
         let selected = m.page == page;
         if selected {
-            c.round(&rc, px(9, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+            c.round(&rc, px(10, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+            let bar = rect(
+                dpi,
+                24 + page.index() as i32 * 120 + 26,
+                104,
+                24 + page.index() as i32 * 120 + 86,
+                107,
+            );
+            c.round(&bar, px(2, dpi) as f32, Some(ACCENT), None);
         } else if hover == Some(Zone::Tab(page)) {
-            c.round(&rc, px(9, dpi) as f32, Some(CARD), None);
+            c.round(&rc, px(10, dpi) as f32, Some(CARD), None);
         }
         c.text(
             page.title(),
@@ -1091,6 +1105,7 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
         Page::Home => draw_home(m, c, view),
         Page::Log => draw_log(m, c, view),
         Page::Smart => draw_smart(m, c, view),
+        Page::Ai => draw_ai(m, c, view),
         Page::Languages => draw_languages(m, c, view),
     }
 }
@@ -1100,152 +1115,143 @@ fn draw_home(m: &Model, c: &Canvas, view: &View) {
     let f = &m.fonts;
     let hover = m.hover;
 
-    // Status: whether the app is listening, and one line of what it is doing.
-    let status = rect(dpi, 24, 122, CARD_W - 24, 218);
-    c.round(&status, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    let listening = view.status.starts_with("Listening");
-    c.circle(
-        px(SHADOW + 48, dpi),
-        px(SHADOW + 158, dpi),
-        px(5, dpi).max(3),
-        if listening { ACCENT } else { GOOD },
-    );
-    c.text(&view.status, &rect(dpi, 64, 136, CARD_W - 48, 164), f.heading.as_ref(), TEXT, Align::Left);
-    c.text(&view.detail, &rect(dpi, 64, 162, CARD_W - 48, 190), f.small.as_ref(), MUTED, Align::Left);
-
-    // Switches, on one card split by a hairline.
-    let rows = rect(dpi, 24, 230, CARD_W - 24, 352);
-    c.round(&rows, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.round(&rect(dpi, 44, 291, CARD_W - 44, 292), 1.0, Some(LINE), None);
-    c.text("Live preview", &rect(dpi, 44, 240, 340, 264), f.body_bold.as_ref(), TEXT, Align::Left);
+    // Hero Card with stylized waveform accent on the right
+    let hero = rect(dpi, 24, 120, CARD_W - 24, 216);
+    c.round(&hero, px(15, dpi) as f32, Some(CARD_HERO), Some((LINE, hair(dpi))));
+    c.round(&rect(dpi, 26, 134, 30, 202), px(2, dpi) as f32, Some(ACCENT), None);
     c.text(
-        "Show the words while I speak",
-        &rect(dpi, 44, 262, 380, 282),
-        f.small.as_ref(),
-        MUTED,
-        Align::Left,
-    );
-    c.text("Start with Windows", &rect(dpi, 44, 310, 340, 334), f.body_bold.as_ref(), TEXT, Align::Left);
-    c.text(
-        "Ready as soon as you sign in",
-        &rect(dpi, 44, 332, 380, 350),
-        f.small.as_ref(),
-        MUTED,
-        Align::Left,
-    );
-    switch(c, &rect(dpi, 458, 243, 512, 269), view.live, hover == Some(Zone::Live), dpi);
-    switch(c, &rect(dpi, 458, 313, 512, 339), view.autostart, hover == Some(Zone::Start), dpi);
-
-    // Language: what the app can write.
-    let lang = rect(dpi, 24, 364, CARD_W - 24, 440);
-    c.round(&lang, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.text(
-        "Language",
-        &rect(dpi, 44, 372, 200, 390),
-        f.tiny.as_ref(),
-        MUTED,
-        Align::Left,
-    );
-    c.text(
-        &view.language_line(),
-        &rect(dpi, 44, 390, CARD_W - 44, 416),
-        f.body.as_ref(),
-        TEXT,
-        Align::Left,
-    );
-    button(
-        c,
-        &rect(dpi, CARD_W - 24 - 92, 376, CARD_W - 24 - 16, 410),
-        "Add…",
-        f.small_bold.as_ref(),
-        Kind::Ghost,
-        hover == Some(Zone::Add),
-        dpi,
-    );
-
-    // Weekly stats & last phrase.
-    let last = rect(dpi, 24, 452, CARD_W - 24, 540);
-    c.round(&last, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.text(
-        &format!(
-            "This week: {} · {} · {} wpm",
-            count_word(view.weekly.total_words, "word"),
-            count_word(view.weekly.total_dictations, "dictation"),
-            view.weekly.avg_wpm
-        ),
-        &rect(dpi, 44, 460, CARD_W - 44, 478),
+        "HOLD TO TALK · TAP TWICE FOR HANDS-FREE · ESC CANCELS",
+        &rect(dpi, 44, 128, 520, 146),
         f.tiny.as_ref(),
         ACCENT,
         Align::Left,
     );
+    c.text(
+        &format!("Hold {} and talk.", view.chord),
+        &rect(dpi, 44, 148, 520, 178),
+        f.title.as_ref(),
+        TEXT,
+        Align::Left,
+    );
+    c.text(
+        &view.detail,
+        &rect(dpi, 44, 182, 520, 204),
+        f.small.as_ref(),
+        MUTED,
+        Align::Left,
+    );
+
+    // 5 stylized waveform bars on right side of hero card
+    const WAVE_H: [i32; 5] = [14, 26, 36, 22, 14];
+    for (i, &bh) in WAVE_H.iter().enumerate() {
+        let bx = 550 + i as i32 * 9;
+        let top = 168 - bh / 2;
+        c.round(&rect(dpi, bx, top, bx + 5, top + bh), px(2, dpi) as f32, Some(ACCENT), None);
+    }
+
+    // 3 quick toggles in one card
+    let rows = rect(dpi, 24, 228, CARD_W - 24, 396);
+    c.round(&rows, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.round(&rect(dpi, 44, 284, CARD_W - 44, 285), 1.0, Some(LINE), None);
+    c.round(&rect(dpi, 44, 340, CARD_W - 44, 341), 1.0, Some(LINE), None);
+
+    c.text("Live preview", &rect(dpi, 44, 236, 440, 258), f.body_bold.as_ref(), TEXT, Align::Left);
+    c.text("Show words in a floating strip while speaking", &rect(dpi, 44, 258, 490, 276), f.small.as_ref(), MUTED, Align::Left);
+    switch(c, &rect(dpi, 538, 243, 592, 269), view.live, hover == Some(Zone::Live), dpi);
+
+    c.text("Hands-Free double-tap", &rect(dpi, 44, 292, 440, 314), f.body_bold.as_ref(), TEXT, Align::Left);
+    c.text("Tap shortcut twice to lock recording · Esc cancels", &rect(dpi, 44, 314, 490, 332), f.small.as_ref(), MUTED, Align::Left);
+    switch(c, &rect(dpi, 538, 299, 592, 325), view.hands_free, hover == Some(Zone::HandsFree), dpi);
+
+    c.text("Start with Windows", &rect(dpi, 44, 348, 440, 370), f.body_bold.as_ref(), TEXT, Align::Left);
+    c.text("Ready automatically as soon as you sign in", &rect(dpi, 44, 370, 490, 388), f.small.as_ref(), MUTED, Align::Left);
+    switch(c, &rect(dpi, 538, 355, 592, 381), view.autostart, hover == Some(Zone::Start), dpi);
+
+    // Weekly stats + 7-day bar chart + last phrase card
+    let stats = rect(dpi, 24, 408, CARD_W - 24, 568);
+    c.round(&stats, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.text("THIS WEEK (LOCAL)", &rect(dpi, 44, 418, 340, 434), f.tiny.as_ref(), ACCENT, Align::Left);
+    c.text(
+        &format!(
+            "{}  ·  {}  ·  {} wpm",
+            count_word(view.weekly.total_words, "word"),
+            count_word(view.weekly.total_dictations, "dictation"),
+            view.weekly.avg_wpm
+        ),
+        &rect(dpi, 44, 436, 388, 464),
+        f.heading.as_ref(),
+        TEXT,
+        Align::Left,
+    );
+    c.round(&rect(dpi, 44, 472, 384, 473), 1.0, Some(LINE), None);
+
     match view.history.last() {
         Some(entry) => {
             c.text(
-                &format!("{} · {} · {}", entry.app_name, entry.lang, entry.style.label()),
-                &rect(dpi, 44, 478, CARD_W - 44, 504),
-                f.body_bold.as_ref(),
+                &format!("Last · {} · {}", entry.app_name, entry.style.label()),
+                &rect(dpi, 44, 480, 384, 502),
+                f.small_bold.as_ref(),
                 TEXT,
                 Align::Left,
             );
-            let snippet: String = entry.final_text.chars().take(58).collect();
-            c.text(&snippet, &rect(dpi, 44, 502, CARD_W - 44, 526), f.small.as_ref(), MUTED, Align::Left);
+            let snippet: String = entry.final_text.chars().take(46).collect();
+            c.text(&snippet, &rect(dpi, 44, 502, 384, 526), f.small.as_ref(), MUTED, Align::Left);
         }
         None => {
+            c.text("No dictations yet", &rect(dpi, 44, 480, 384, 502), f.small_bold.as_ref(), TEXT, Align::Left);
             c.text(
-                "Nothing yet.",
-                &rect(dpi, 44, 478, CARD_W - 44, 504),
-                f.body.as_ref(),
-                TEXT,
-                Align::Left,
-            );
-            c.text(
-                &format!("Hold {} (or tap twice for Hands-Free) and speak.", view.chord),
-                &rect(dpi, 44, 502, CARD_W - 44, 526),
+                &format!("Languages: {}", view.language_line()),
+                &rect(dpi, 44, 502, 384, 526),
                 f.small.as_ref(),
                 MUTED,
                 Align::Left,
             );
         }
     }
+    let ai_line = if view.ai_polish.enabled {
+        format!("AI Polish: On ({})", view.ai_polish.model)
+    } else {
+        String::from("AI Polish: Off (100% offline)")
+    };
+    c.text(&ai_line, &rect(dpi, 44, 534, 384, 554), f.tiny.as_ref(), MUTED, Align::Left);
 
-    // Footer.
-    button(
-        c,
-        &rect(dpi, 24, 552, 134, 588),
-        "Settings…",
-        f.small_bold.as_ref(),
-        Kind::Quiet,
-        hover == Some(Zone::Settings),
-        dpi,
-    );
-    button(
-        c,
-        &rect(dpi, 142, 552, 240, 588),
-        "Copy Last",
-        f.small_bold.as_ref(),
-        Kind::Quiet,
-        hover == Some(Zone::CopyLast),
-        dpi,
-    );
-    button(
-        c,
-        &rect(dpi, 246, 552, 314, 588),
-        "Quit",
-        f.small.as_ref(),
-        Kind::Ghost,
-        hover == Some(Zone::Quit),
-        dpi,
-    );
+    // 7-Day Mini Bar Chart on the right side of the stats card
+    let max_val = view.weekly.daily_words.iter().copied().max().unwrap_or(0).max(1) as f64;
+    let bar_w = 18;
+    let gap = 10;
+    let base_y = 532;
+    let max_h = 92;
+    for i in 0..7 {
+        let bx = 404 + i as i32 * (bar_w + gap);
+        let frac = (view.weekly.daily_words[i] as f64 / max_val).clamp(0.0, 1.0);
+        let bh = (8.0 + frac * (max_h as f64 - 8.0)).round() as i32;
+        let col = if i == 6 { ACCENT } else { LINE };
+        c.round(&rect(dpi, bx, base_y - bh, bx + bar_w, base_y), px(4, dpi) as f32, Some(col), None);
+        let lbl = view.weekly.daily_labels[i].as_str();
+        c.text(
+            lbl,
+            &rect(dpi, bx, 538, bx + bar_w, 556),
+            f.tiny.as_ref(),
+            if i == 6 { TEXT } else { MUTED },
+            Align::Center,
+        );
+    }
+
+    // Footer actions
+    button(c, &rect(dpi, 24, 584, 132, 620), "Settings…", f.small_bold.as_ref(), Kind::Quiet, hover == Some(Zone::Settings), dpi);
+    button(c, &rect(dpi, 140, 584, 236, 620), "Copy Last", f.small_bold.as_ref(), Kind::Quiet, hover == Some(Zone::CopyLast), dpi);
+    button(c, &rect(dpi, 244, 584, 330, 620), "Updates", f.small.as_ref(), Kind::Quiet, hover == Some(Zone::CheckUpdates), dpi);
+    button(c, &rect(dpi, 338, 584, 400, 620), "Quit", f.small.as_ref(), Kind::Ghost, hover == Some(Zone::Quit), dpi);
     c.text(
         &format!("Shortcut  {}", view.chord),
-        &rect(dpi, 320, 552, CARD_W - 24, 588),
-        f.small.as_ref(),
+        &rect(dpi, 408, 584, CARD_W - 24, 620),
+        f.small_bold.as_ref(),
         MUTED,
         Align::Right,
     );
     c.text(
-        "Speech stays on this computer.",
-        &rect(dpi, 24, 598, CARD_W - 24, 618),
+        "Speech recognition runs 100% locally on your CPU · GPL-3.0",
+        &rect(dpi, 24, 632, CARD_W - 24, 654),
         f.tiny.as_ref(),
         MUTED,
         Align::Left,
@@ -1259,7 +1265,7 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
     let offset = m.scroll[Page::Log.index()];
 
     c.text(
-        "Click Copy on any dictation. Local disk history is opt-in.",
+        "Click Copy on any dictation. Persistent disk history is opt-in.",
         &rect(dpi, 24, 122, CARD_W - 24, 144),
         f.small.as_ref(),
         MUTED,
@@ -1274,32 +1280,32 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
             count_word(view.weekly.total_words, "word"),
             view.weekly.avg_wpm
         ),
-        &rect(dpi, 44, 160, 260, 184),
+        &rect(dpi, 44, 160, 340, 184),
         f.body_bold.as_ref(),
         TEXT,
         Align::Left,
     );
     c.text(
         if view.history_enabled {
-            "Saving history locally"
+            "Saving history locally (opt-in)"
         } else {
-            "Session only (off disk)"
+            "Session only (nothing saved to disk)"
         },
-        &rect(dpi, 44, 184, 280, 204),
+        &rect(dpi, 44, 184, 380, 204),
         f.small.as_ref(),
         MUTED,
         Align::Left,
     );
     switch(
         c,
-        &rect(dpi, 356, 166, 410, 192),
+        &rect(dpi, 436, 166, 490, 192),
         view.history_enabled,
         hover == Some(Zone::HistoryPersist),
         dpi,
     );
     button(
         c,
-        &rect(dpi, 424, 162, CARD_W - 36, 196),
+        &rect(dpi, 504, 162, CARD_W - 36, 196),
         "Clear",
         f.small_bold.as_ref(),
         Kind::Quiet,
@@ -1308,6 +1314,22 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
     );
 
     if view.history.is_empty() {
+        let empty = rect(dpi, 24, 224, CARD_W - 24, 310);
+        c.round(&empty, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+        c.text(
+            "No dictations yet",
+            &rect(dpi, 44, 244, CARD_W - 44, 268),
+            f.body_bold.as_ref(),
+            TEXT,
+            Align::Center,
+        );
+        c.text(
+            &format!("Hold {} (or tap twice for Hands-Free) and speak.", view.chord),
+            &rect(dpi, 44, 270, CARD_W - 44, 294),
+            f.small.as_ref(),
+            MUTED,
+            Align::Center,
+        );
         return;
     }
 
@@ -1320,25 +1342,32 @@ fn draw_log(m: &Model, c: &Canvas, view: &View) {
         }
         let box_ = rect(dpi, 24, top, CARD_W - 24, top + row_height(Page::Log));
         c.round(&box_, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+        c.circle(
+            px(SHADOW + 38, dpi),
+            px(SHADOW + top + 16, dpi),
+            px(3, dpi).max(2),
+            if entry.ok { GOOD } else { ACCENT },
+        );
         let meta = format!(
-            "{} · {} · {}{}",
+            "{} · {} · {} · {}{}",
             entry.app_name,
             history::format_hhmm(entry.ts),
             entry.lang,
+            entry.style.label(),
             if entry.ok { "" } else { " · Not typed" }
         );
-        c.text(&meta, &rect(dpi, 40, top + 6, CARD_W - 116, top + 26), f.tiny.as_ref(), MUTED, Align::Left);
-        let snippet: String = entry.final_text.chars().take(54).collect();
+        c.text(&meta, &rect(dpi, 48, top + 6, CARD_W - 116, top + 26), f.tiny.as_ref(), MUTED, Align::Left);
+        let snippet: String = entry.final_text.chars().take(66).collect();
         c.text(
             &snippet,
-            &rect(dpi, 40, top + 24, CARD_W - 116, top + 48),
+            &rect(dpi, 40, top + 26, CARD_W - 116, top + 50),
             f.body.as_ref(),
             TEXT,
             Align::Left,
         );
         button(
             c,
-            &rect(dpi, CARD_W - 24 - 78, top + 12, CARD_W - 24 - 14, top + 42),
+            &rect(dpi, CARD_W - 24 - 78, top + 13, CARD_W - 24 - 14, top + 43),
             "Copy",
             f.small_bold.as_ref(),
             Kind::Quiet,
@@ -1354,68 +1383,65 @@ fn draw_smart(m: &Model, c: &Canvas, view: &View) {
     let f = &m.fonts;
     let hover = m.hover;
 
-    // Master English Latinization switch
     let top_card = rect(dpi, 24, 122, CARD_W - 24, 182);
     c.round(&top_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
     c.text(
         "Convert English terms & names to Latin",
-        &rect(dpi, 40, 130, 440, 154),
+        &rect(dpi, 42, 130, 500, 154),
         f.body_bold.as_ref(),
         TEXT,
         Align::Left,
     );
     c.text(
-        "GitHub, GPT, Opus, Skill… (offline, zero latency)",
-        &rect(dpi, 40, 154, 440, 174),
+        "GitHub, GPT, Opus, Skill… (100% offline, zero latency)",
+        &rect(dpi, 42, 154, 500, 174),
         f.small.as_ref(),
         MUTED,
         Align::Left,
     );
     switch(
         c,
-        &rect(dpi, 458, 138, 512, 164),
+        &rect(dpi, 538, 138, 592, 164),
         view.latinize_english_terms,
         hover == Some(Zone::Latinize),
         dpi,
     );
 
-    // Toggleable built-in vocabulary packs
     for (i, pack) in VOCAB_PACKS.iter().enumerate() {
-        let y = 196 + i as i32 * 54;
-        let row = rect(dpi, 24, y, CARD_W - 24, y + 48);
+        let y = 196 + i as i32 * 56;
+        let row = rect(dpi, 24, y, CARD_W - 24, y + 50);
         c.round(&row, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
         c.text(
             &format!("{} ({} terms)", pack.name, pack.entries.len()),
-            &rect(dpi, 40, y + 6, 440, y + 26),
+            &rect(dpi, 42, y + 7, 510, y + 27),
             f.small_bold.as_ref(),
             TEXT,
             Align::Left,
         );
         c.text(
             pack.description,
-            &rect(dpi, 40, y + 25, 440, y + 43),
+            &rect(dpi, 42, y + 27, 510, y + 45),
             f.tiny.as_ref(),
             MUTED,
             Align::Left,
         );
         let on = view.enabled_vocab_packs.iter().any(|id| id == pack.id);
-        switch(c, &rect(dpi, 458, y + 10, 512, y + 36), on, hover == Some(Zone::VocabPack(i)), dpi);
+        switch(c, &rect(dpi, 538, y + 11, 592, y + 37), on, hover == Some(Zone::VocabPack(i)), dpi);
     }
 
-    // Style & Language lock row cards
-    let st_card = rect(dpi, 24, 422, CARD_W - 24, 478);
+    let st_card = rect(dpi, 24, 432, CARD_W - 24, 490);
     c.round(&st_card, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.text("Writing style", &rect(dpi, 40, 430, 340, 452), f.body_bold.as_ref(), TEXT, Align::Left);
+    c.text("Writing style", &rect(dpi, 42, 440, 420, 462), f.body_bold.as_ref(), TEXT, Align::Left);
     c.text(
-        "As spoken / Clean (offline ZWNJ + packs) / Formal",
-        &rect(dpi, 40, 452, 370, 472),
+        "As spoken / Clean (offline ZWNJ + packs) / Formal (AI when enabled)",
+        &rect(dpi, 42, 462, 440, 482),
         f.tiny.as_ref(),
         MUTED,
         Align::Left,
     );
     button(
         c,
-        &rect(dpi, 384, 434, CARD_W - 36, 468),
+        &rect(dpi, 456, 444, CARD_W - 36, 478),
         view.default_style.label(),
         f.small_bold.as_ref(),
         Kind::Quiet,
@@ -1423,12 +1449,12 @@ fn draw_smart(m: &Model, c: &Canvas, view: &View) {
         dpi,
     );
 
-    let lm_card = rect(dpi, 24, 486, CARD_W - 24, 542);
+    let lm_card = rect(dpi, 24, 502, CARD_W - 24, 560);
     c.round(&lm_card, px(12, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
-    c.text("Language mode", &rect(dpi, 40, 494, 340, 516), f.body_bold.as_ref(), TEXT, Align::Left);
+    c.text("Language mode", &rect(dpi, 42, 510, 420, 532), f.body_bold.as_ref(), TEXT, Align::Left);
     c.text(
         "Auto-detect via tinylid or lock to Persian / English",
-        &rect(dpi, 40, 516, 370, 536),
+        &rect(dpi, 42, 532, 440, 552),
         f.tiny.as_ref(),
         MUTED,
         Align::Left,
@@ -1440,12 +1466,162 @@ fn draw_smart(m: &Model, c: &Canvas, view: &View) {
     };
     button(
         c,
-        &rect(dpi, 384, 496, CARD_W - 36, 530),
+        &rect(dpi, 456, 514, CARD_W - 36, 548),
         lm_label,
         f.small_bold.as_ref(),
         Kind::Quiet,
         hover == Some(Zone::CycleLang),
         dpi,
+    );
+}
+
+fn draw_ai(m: &Model, c: &Canvas, view: &View) {
+    let dpi = m.dpi;
+    let f = &m.fonts;
+    let hover = m.hover;
+    let ai = &view.ai_polish;
+
+    // Top Enable card
+    let top_card = rect(dpi, 24, 122, CARD_W - 24, 192);
+    c.round(&top_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.circle(
+        px(SHADOW + 42, dpi),
+        px(SHADOW + 146, dpi),
+        px(5, dpi).max(3),
+        if ai.enabled { GOOD } else { MUTED },
+    );
+    c.text(
+        if ai.enabled {
+            "Custom AI Polish is Enabled"
+        } else {
+            "Optional Custom AI Polish (Off · 100% Offline)"
+        },
+        &rect(dpi, 56, 134, 510, 158),
+        f.body_bold.as_ref(),
+        TEXT,
+        Align::Left,
+    );
+    c.text(
+        "Connect any custom OpenAI-compatible Base URL + API Key, or local Ollama",
+        &rect(dpi, 42, 160, 515, 182),
+        f.small.as_ref(),
+        MUTED,
+        Align::Left,
+    );
+    switch(c, &rect(dpi, 538, 144, 592, 170), ai.enabled, hover == Some(Zone::AiToggle), dpi);
+
+    // Scope card
+    let scope_card = rect(dpi, 24, 204, CARD_W - 24, 264);
+    c.round(&scope_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.text(
+        "Also enhance Clean style",
+        &rect(dpi, 42, 212, 500, 234),
+        f.body_bold.as_ref(),
+        TEXT,
+        Align::Left,
+    );
+    c.text(
+        "When off, only Formal style calls your custom AI endpoint",
+        &rect(dpi, 42, 236, 510, 256),
+        f.small.as_ref(),
+        MUTED,
+        Align::Left,
+    );
+    switch(
+        c,
+        &rect(dpi, 538, 221, 592, 247),
+        ai.enhance_clean,
+        hover == Some(Zone::AiEnhanceClean),
+        dpi,
+    );
+
+    // Current Custom API configuration card
+    let cfg_card = rect(dpi, 24, 276, CARD_W - 24, 434);
+    c.round(&cfg_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.text(
+        "CUSTOM API ENDPOINT & CREDENTIALS",
+        &rect(dpi, 42, 286, 560, 304),
+        f.tiny.as_ref(),
+        ACCENT,
+        Align::Left,
+    );
+    let mode_txt = match ai.provider {
+        AiProvider::OpenAiCompat => "Custom OpenAI-Compatible API (HTTPS)",
+        AiProvider::Ollama => "Local Server (Ollama / LM Studio / 127.0.0.1)",
+    };
+    let ep_show: String = if ai.endpoint.trim().is_empty() {
+        String::from("(not set)")
+    } else {
+        ai.endpoint.chars().take(58).collect()
+    };
+    let model_show = if ai.model.trim().is_empty() { "(not set)" } else { ai.model.as_str() };
+    let (key_txt, key_col) = if view.ai_has_saved_key {
+        (String::from("Saved securely in Windows Credential Manager"), GOOD)
+    } else if !ai.api_key_env.trim().is_empty() {
+        (format!("Using environment variable: {}", ai.api_key_env), TEXT)
+    } else {
+        (String::from("Not set (optional for local Ollama)"), MUTED)
+    };
+
+    c.text("Mode", &rect(dpi, 42, 312, 130, 334), f.small_bold.as_ref(), MUTED, Align::Left);
+    c.text(mode_txt, &rect(dpi, 136, 312, CARD_W - 40, 334), f.small.as_ref(), TEXT, Align::Left);
+    c.text("Base URL", &rect(dpi, 42, 340, 130, 362), f.small_bold.as_ref(), MUTED, Align::Left);
+    c.text(&ep_show, &rect(dpi, 136, 340, CARD_W - 40, 362), f.small.as_ref(), TEXT, Align::Left);
+    c.text("Model", &rect(dpi, 42, 368, 130, 390), f.small_bold.as_ref(), MUTED, Align::Left);
+    c.text(model_show, &rect(dpi, 136, 368, CARD_W - 40, 390), f.small.as_ref(), TEXT, Align::Left);
+    c.text("API Key", &rect(dpi, 42, 396, 130, 418), f.small_bold.as_ref(), MUTED, Align::Left);
+    c.text(&key_txt, &rect(dpi, 136, 396, CARD_W - 40, 418), f.small.as_ref(), key_col, Align::Left);
+
+    // Buttons: Configure Custom API... + Test Connection
+    button(
+        c,
+        &rect(dpi, 24, 448, 236, 486),
+        "Configure Custom API…",
+        f.small_bold.as_ref(),
+        Kind::Primary,
+        hover == Some(Zone::AiConfigure),
+        dpi,
+    );
+    button(
+        c,
+        &rect(dpi, 248, 448, 404, 486),
+        "Test Connection",
+        f.small_bold.as_ref(),
+        Kind::Quiet,
+        hover == Some(Zone::AiTest),
+        dpi,
+    );
+
+    let status_txt = view
+        .ai_test_status
+        .as_deref()
+        .unwrap_or("Click Configure Custom API… to enter any Base URL, Model, and API Key.");
+    let status_col = if status_txt.starts_with("OK:") {
+        GOOD
+    } else if status_txt.starts_with("Error:") {
+        ACCENT
+    } else {
+        MUTED
+    };
+    c.text(status_txt, &rect(dpi, 24, 498, CARD_W - 24, 536), f.small.as_ref(), status_col, Align::Left);
+
+    // Privacy card
+    let priv_card = rect(dpi, 24, 548, CARD_W - 24, 646);
+    c.round(&priv_card, px(14, dpi) as f32, Some(CARD), Some((LINE, hair(dpi))));
+    c.text("PRIVACY & SECURITY", &rect(dpi, 42, 558, 300, 576), f.tiny.as_ref(), ACCENT, Align::Left);
+    c.text(
+        "Your API key is encrypted in Windows Credential Manager — never stored in config.json.",
+        &rect(dpi, 42, 580, CARD_W - 40, 600),
+        f.small.as_ref(),
+        TEXT,
+        Align::Left,
+    );
+    c.text(
+        "Strict 3.5 s timeout with automatic offline Clean fallback. Remote APIs require HTTPS.",
+        &rect(dpi, 42, 604, CARD_W - 40, 626),
+        f.small.as_ref(),
+        MUTED,
+        Align::Left,
     );
 }
 
@@ -1556,7 +1732,6 @@ fn draw_languages(m: &Model, c: &Canvas, view: &View) {
     c.unclip(saved);
 }
 
-/// A switch: the track, then the knob, which moves to the right when it is on.
 fn switch(c: &Canvas, rc: &RECT, on: bool, hover: bool, dpi: i32) {
     let radius = (rc.bottom - rc.top) as f32 / 2.0;
     let track = if on {
@@ -1603,7 +1778,6 @@ fn button(
     }
 }
 
-/// "12 words", "1 word", "0 words".
 fn count_word(count: usize, word: &str) -> String {
     if count == 1 {
         format!("1 {word}")

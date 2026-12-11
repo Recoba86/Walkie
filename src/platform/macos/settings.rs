@@ -235,6 +235,9 @@ define_class!(
                     delivery_mode,
                     sound_cues,
                     latinize_english_terms,
+                    ai_polish: None,
+                    ai_api_key_update: None,
+                    clear_ai_api_key: false,
                 }))));
                 state.window.orderOut(None);
             });

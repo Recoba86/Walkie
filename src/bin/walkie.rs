@@ -436,6 +436,7 @@ fn run() -> Result<(), String> {
         downloading: None,
         download_progress: None,
         history,
+        ai_test_status: None,
         session_seq: 0,
     };
     publish_app(
@@ -687,6 +688,16 @@ fn run() -> Result<(), String> {
                 }
                 Err(e) => tell(&format!("Could not check for updates.\n\n{e}"), true),
             },
+            Event::AiTested(res) => match res {
+                Ok(msg) => {
+                    app.ai_test_status = Some(format!("OK: {msg}"));
+                    publish_app(&pools, &app, "Ready", "AI endpoint connected", detector.is_some());
+                }
+                Err(e) => {
+                    app.ai_test_status = Some(format!("Error: {e}"));
+                    publish_app(&pools, &app, "Ready", "AI connection test failed", detector.is_some());
+                }
+            },
             Event::Cmd(cmd) => match cmd {
                 Cmd::Quit => break,
                 Cmd::OpenHome => home.show(),
@@ -707,6 +718,9 @@ fn run() -> Result<(), String> {
                         delivery_mode: app.cfg.delivery_mode,
                         sound_cues: app.cfg.sound_cues,
                         latinize_english_terms: app.cfg.latinize_english_terms,
+                        ai_polish: Some(app.cfg.ai_polish.clone()),
+                        ai_api_key_update: None,
+                        clear_ai_api_key: false,
                     };
                     let devices = capture::devices().unwrap_or_default();
                     match settings::open(app.tx.clone(), values, devices) {
@@ -790,14 +804,36 @@ fn run() -> Result<(), String> {
                         app.cfg.autostart = next.autostart;
                         app.persisted_cfg.autostart = next.autostart;
                     }
+                    if let Some(ai) = next.ai_polish.clone() {
+                        if ai.enabled {
+                            if let Err(e) = ai_polish::validate_endpoint(&ai) {
+                                tell(&format!("AI Polish endpoint not saved: {e}"), true);
+                            } else {
+                                app.cfg.ai_polish = ai.clone();
+                                app.persisted_cfg.ai_polish = ai;
+                            }
+                        } else {
+                            app.cfg.ai_polish = ai.clone();
+                            app.persisted_cfg.ai_polish = ai;
+                        }
+                    }
+                    if next.clear_ai_api_key {
+                        if let Err(e) = walkie::secret::clear_ai_api_key() {
+                            tell(&format!("Could not clear API key: {e}"), true);
+                        }
+                    } else if let Some(ref key) = next.ai_api_key_update
+                        && !key.trim().is_empty()
+                        && let Err(e) = walkie::secret::save_ai_api_key(key)
+                    {
+                        tell(&format!("API key not saved: {e}"), true);
+                    }
                     let _ = config::save(&app.persisted_cfg);
-                    publish(
+                    publish_app(
                         &pools,
-                        &app.cfg,
+                        &app,
                         "Ready",
                         "Settings saved",
                         detector.is_some(),
-                        app.download_progress.clone(),
                     );
                 }
                 Cmd::DownloadPack(file) => {
@@ -940,16 +976,46 @@ fn run() -> Result<(), String> {
                     app.persisted_cfg.hands_free_double_tap = on;
                     hotkey::set_hands_free(on);
                     let _ = config::save(&app.persisted_cfg);
+                    publish_app(&pools, &app, "Ready", "Hands-Free double-tap updated", detector.is_some());
                 }
                 Cmd::SetSoundCues(on) => {
                     app.cfg.sound_cues = on;
                     app.persisted_cfg.sound_cues = on;
                     let _ = config::save(&app.persisted_cfg);
+                    publish_app(&pools, &app, "Ready", "Sound cues updated", detector.is_some());
                 }
-                Cmd::SaveAiPolish(ai) => {
+                Cmd::SaveAiPolish { config: ai, api_key_update, clear_api_key } => {
+                    if ai.enabled
+                        && let Err(e) = ai_polish::validate_endpoint(&ai)
+                    {
+                        app.ai_test_status = Some(format!("Error: {e}"));
+                        publish_app(&pools, &app, "Ready", "Invalid AI endpoint", detector.is_some());
+                        tell(&format!("Invalid AI Polish endpoint.\n\n{e}"), true);
+                        continue;
+                    }
+                    if clear_api_key {
+                        let _ = walkie::secret::clear_ai_api_key();
+                    } else if let Some(ref key) = api_key_update
+                        && !key.trim().is_empty()
+                        && let Err(e) = walkie::secret::save_ai_api_key(key)
+                    {
+                        tell(&format!("Invalid API key.\n\n{e}"), true);
+                        continue;
+                    }
                     app.cfg.ai_polish = (*ai).clone();
                     app.persisted_cfg.ai_polish = *ai;
                     let _ = config::save(&app.persisted_cfg);
+                    app.ai_test_status = Some(String::from("Saved"));
+                    publish_app(&pools, &app, "Ready", "AI Polish settings saved", detector.is_some());
+                }
+                Cmd::TestAiPolish { config: ai, draft_api_key } => {
+                    app.ai_test_status = Some(String::from("Testing connection…"));
+                    publish_app(&pools, &app, "Ready", "Testing AI endpoint…", detector.is_some());
+                    let worker = app.tx.clone();
+                    let _ = thread::Builder::new().name(String::from("walkie-ai-test")).spawn(move || {
+                        let res = ai_polish::test_connection(&ai, draft_api_key.as_deref());
+                        let _ = worker.send(Event::AiTested(res));
+                    });
                 }
                 Cmd::CheckUpdates => {
                     let worker = app.tx.clone();
@@ -992,6 +1058,7 @@ struct App {
     downloading: Option<String>,
     download_progress: Option<(String, u64, u64)>,
     history: HistoryStore,
+    ai_test_status: Option<String>,
     session_seq: u64,
 }
 
@@ -1011,6 +1078,10 @@ fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: 
     let packs = app.cfg.enabled_vocab_packs.clone();
     let style = app.cfg.styles.get(walkie::polish::AppCategory::Other);
     let lang_mode = app.cfg.lang_mode.clone();
+    let hands_free = app.cfg.hands_free_double_tap;
+    let ai_polish = app.cfg.ai_polish.clone();
+    let ai_has_saved_key = walkie::secret::has_ai_api_key();
+    let ai_test_status = app.ai_test_status.clone();
     publish(pools, &app.cfg, status, detail, detecting, app.download_progress.clone());
     home::update(move |v| {
         v.history = entries;
@@ -1020,6 +1091,10 @@ fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: 
         v.enabled_vocab_packs = packs;
         v.default_style = style;
         v.lang_mode = lang_mode;
+        v.hands_free = hands_free;
+        v.ai_polish = ai_polish;
+        v.ai_has_saved_key = ai_has_saved_key;
+        v.ai_test_status = ai_test_status;
     });
 }
 

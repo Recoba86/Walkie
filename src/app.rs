@@ -40,6 +40,12 @@ pub struct Settings {
     pub delivery_mode: DeliveryMode,
     pub sound_cues: bool,
     pub latinize_english_terms: bool,
+    /// Optional Custom AI Polish settings (Windows Settings dialog applies these too).
+    pub ai_polish: Option<AiPolishConfig>,
+    /// Optional new API key entered in the Settings dialog (stored securely outside config.json;
+    /// `Some("")` means leave existing key unchanged unless `clear_ai_key` is true).
+    pub ai_api_key_update: Option<String>,
+    pub clear_ai_api_key: bool,
 }
 
 /// Something the user asked for in the window, the tray menu or the settings dialog.
@@ -87,7 +93,17 @@ pub enum Cmd {
     SetDeliveryMode(DeliveryMode),
     SetHandsFree(bool),
     SetSoundCues(bool),
-    SaveAiPolish(Box<AiPolishConfig>),
+    SaveAiPolish {
+        config: Box<AiPolishConfig>,
+        /// If `Some(non_empty)`, saves the key into the OS secure store.
+        api_key_update: Option<String>,
+        clear_api_key: bool,
+    },
+    TestAiPolish {
+        config: Box<AiPolishConfig>,
+        /// Optional unsaved draft API key to test before saving.
+        draft_api_key: Option<String>,
+    },
     CheckUpdates,
 }
 
@@ -130,6 +146,8 @@ pub struct View {
     pub snippets: Vec<SnippetRule>,
     pub styles: StyleMap,
     pub ai_polish: AiPolishConfig,
+    pub ai_has_saved_key: bool,
+    pub ai_test_status: Option<String>,
     pub lang_mode: String,
     pub theme: ThemeMode,
     pub delivery_mode: DeliveryMode,
@@ -157,6 +175,8 @@ pub enum Event {
     },
     /// Result of an on-demand GitHub Releases update check.
     UpdateChecked(Result<crate::update::UpdateCheck, String>),
+    /// Result of an interactive "Test Connection" check for Custom AI Polish.
+    AiTested(Result<String, String>),
 }
 
 impl From<Ptt> for Event {

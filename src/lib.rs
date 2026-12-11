@@ -32,6 +32,7 @@ pub mod ptt;
 pub mod report;
 pub mod resample;
 pub mod ring;
+pub mod secret;
 pub mod sysinfo;
 pub mod text;
 pub mod update;

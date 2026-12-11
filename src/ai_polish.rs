@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::polish::{AppCategory, WritingStyle};
 
 const AI_TIMEOUT: Duration = Duration::from_millis(3500);
+const TEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -39,11 +40,59 @@ pub enum AiProvider {
     OpenAiCompat,
 }
 
+pub struct AiPreset {
+    pub label: &'static str,
+    pub provider: AiProvider,
+    pub base_url: &'static str,
+    pub model: &'static str,
+}
+
+/// Optional quick-fill presets for the Custom AI Polish UI; users can freely
+/// edit or enter any custom OpenAI-compatible Base URL, Model, and API Key.
+pub const AI_PRESETS: &[AiPreset] = &[
+    AiPreset {
+        label: "OpenAI",
+        provider: AiProvider::OpenAiCompat,
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+    },
+    AiPreset {
+        label: "OpenRouter",
+        provider: AiProvider::OpenAiCompat,
+        base_url: "https://openrouter.ai/api/v1",
+        model: "openai/gpt-4o-mini",
+    },
+    AiPreset {
+        label: "DeepSeek",
+        provider: AiProvider::OpenAiCompat,
+        base_url: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+    },
+    AiPreset {
+        label: "Groq",
+        provider: AiProvider::OpenAiCompat,
+        base_url: "https://api.groq.com/openai/v1",
+        model: "llama-3.3-70b-versatile",
+    },
+    AiPreset {
+        label: "Ollama (Local)",
+        provider: AiProvider::Ollama,
+        base_url: "http://127.0.0.1:11434/v1",
+        model: "qwen2.5:3b",
+    },
+    AiPreset {
+        label: "LM Studio (Local)",
+        provider: AiProvider::Ollama,
+        base_url: "http://127.0.0.1:1234/v1",
+        model: "local-model",
+    },
+];
+
 impl AiProvider {
     pub fn label(self) -> &'static str {
         match self {
-            AiProvider::Ollama => "Local Ollama (loopback HTTP)",
-            AiProvider::OpenAiCompat => "OpenAI-compatible HTTPS API (BYOK)",
+            AiProvider::Ollama => "Local Server (Ollama / LM Studio / 127.0.0.1)",
+            AiProvider::OpenAiCompat => "Custom OpenAI-Compatible API (HTTPS)",
         }
     }
 }
@@ -110,11 +159,42 @@ fn is_forbidden_remote_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Normalize either a Base URL (`https://api.openai.com/v1`,
+/// `https://openrouter.ai/api/v1/`, `https://api.deepseek.com`,
+/// `http://127.0.0.1:11434`, `http://127.0.0.1:1234/v1`) or a full chat
+/// completions URL into the final `/chat/completions` URL.
+pub fn normalize_chat_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_owned();
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    let Some(rest) = after_scheme else {
+        return trimmed.to_owned();
+    };
+    if let Some(slash_idx) = rest.find('/') {
+        let path = &rest[slash_idx..];
+        if path.is_empty() || path == "/" {
+            format!("{trimmed}/v1/chat/completions")
+        } else {
+            format!("{trimmed}/chat/completions")
+        }
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
 /// Validate endpoint syntax and resolve DNS to enforce SSRF/loopback rules.
 pub fn validate_endpoint(cfg: &AiPolishConfig) -> Result<ValidatedEndpoint, String> {
-    let url = cfg.endpoint.trim();
+    let normalized = normalize_chat_url(&cfg.endpoint);
+    let url = normalized.as_str();
     if url.is_empty() {
-        return Err(String::from("AI endpoint URL is empty"));
+        return Err(String::from("AI Base URL is empty"));
     }
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -279,12 +359,67 @@ pub fn polish_bounded(
     }
 }
 
+fn sanitize_bearer(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn resolve_api_key(cfg: &AiPolishConfig) -> Option<String> {
+    // Prefer the user's directly saved key from the OS secure store (0600 file
+    // on macOS, Windows Credential Manager on Windows), falling back to an
+    // optional environment variable name.
+    if let Some(saved) = crate::secret::load_ai_api_key().and_then(|k| sanitize_bearer(&k)) {
+        return Some(saved);
+    }
     let var = cfg.api_key_env.trim().trim_start_matches('$');
     if var.is_empty() {
         return None;
     }
-    std::env::var(var).ok().filter(|v| !v.trim().is_empty())
+    std::env::var(var).ok().and_then(|v| sanitize_bearer(&v))
+}
+
+/// Interactive "Test Connection" helper called from the UI on a worker thread.
+/// Validates the custom Base URL, resolves DNS, sends a tiny `"سلام"` test
+/// prompt using `draft_api_key` (or the saved key / env var), and returns the
+/// measured latency + sample output.
+pub fn test_connection(
+    cfg: &AiPolishConfig,
+    draft_api_key: Option<&str>,
+) -> Result<String, String> {
+    if cfg.model.trim().is_empty() {
+        return Err(String::from("Please enter a model name first (e.g. gpt-4o-mini or qwen2.5:3b)"));
+    }
+    if let Some(raw) = draft_api_key
+        && !raw.trim().is_empty()
+        && sanitize_bearer(raw).is_none()
+    {
+        return Err(String::from("API key contains invalid control characters or newlines"));
+    }
+    let started = std::time::Instant::now();
+    let deadline = started + TEST_TIMEOUT;
+    let endpoint = validate_endpoint(cfg)?;
+    let bearer = draft_api_key
+        .and_then(sanitize_bearer)
+        .or_else(|| resolve_api_key(cfg));
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|d| *d >= Duration::from_millis(100))
+        .ok_or_else(|| String::from("Timed out resolving AI endpoint host"))?;
+    let reply = execute_request(
+        &endpoint,
+        cfg.model.trim(),
+        bearer.as_deref(),
+        "سلام",
+        WritingStyle::Clean,
+        AppCategory::Other,
+        remaining,
+    )?;
+    let ms = started.elapsed().as_millis();
+    let preview: String = reply.trim().chars().take(48).collect();
+    Ok(format!("Connected ({ms} ms) — «{preview}»"))
 }
 
 fn build_request_body(
@@ -455,7 +590,7 @@ fn post_json(
         return Err(String::from("WinHttpOpen failed for AI polish"));
     }
     let deadline = std::time::Instant::now() + remaining;
-    let total_ms = remaining.as_millis().min(3500) as i32;
+    let total_ms = remaining.as_millis().min(10_000) as i32;
     if total_ms < 40 {
         return Err(String::from("AI polish budget exhausted before WinHTTP send"));
     }
@@ -556,7 +691,7 @@ fn post_json(
         let Some(rem_read) = deadline.checked_duration_since(std::time::Instant::now()) else {
             return Err(String::from("AI response exceeded wall-clock deadline"));
         };
-        let rem_read_ms = rem_read.as_millis().min(3500) as i32;
+        let rem_read_ms = rem_read.as_millis().min(10_000) as i32;
         if rem_read_ms < 1 {
             return Err(String::from("AI response exceeded wall-clock deadline"));
         }
@@ -650,5 +785,37 @@ mod tests {
     fn parses_standard_chat_completion_response() {
         let sample = r#"{"choices":[{"message":{"content":"سلام آقای رضایی."}}]}"#.as_bytes();
         assert_eq!(parse_chat_completion(sample).unwrap(), "سلام آقای رضایی.");
+    }
+
+    #[test]
+    fn normalizes_base_urls_and_full_endpoints() {
+        assert_eq!(
+            normalize_chat_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_url("https://openrouter.ai/api/v1/"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_url("https://api.groq.com/openai/v1"),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_url("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_url("http://127.0.0.1:11434"),
+            "http://127.0.0.1:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_url("http://127.0.0.1:1234/v1"),
+            "http://127.0.0.1:1234/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_url("https://example.com/v1/chat/completions"),
+            "https://example.com/v1/chat/completions"
+        );
     }
 }

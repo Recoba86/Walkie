@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The settings window (§11.2): microphone, shortcut, live preview, autostart.
-//
-// It is a plain `CreateWindowExW` window with stock controls, not a dialog
-// resource: the project has no `.rc` build step, and four controls do not need
-// one. The window lives on its own thread with its own message pump, like the
-// tray, so the thread that decodes an utterance never waits for it. The choice
-// is sent back on the application channel as one `Cmd::ApplySettings`, which is
-// the same path a tray command takes — so nothing here touches the config, the
-// hook or the microphone directly.
-//
-// The shortcut is captured with a `WH_KEYBOARD_LL` hook installed for as long as
-// the capture runs, because key messages go to the focused control and a button
-// does not forward them. The hook swallows every key while the capture runs: the
-// captured chord must not also act in the window behind this one, `Enter` must not
-// press OK, and `Esc` must cancel the capture rather than close the window. While
-// the window is open the push-to-talk chord is also paused: typing in the device
-// list must not start a recording.
-//
-// "Nothing needs a command line" is the point of this file: every value the
-// config holds and the tray cannot change — device and shortcut — is set here.
+// The Windows settings window: microphone, shortcut, behavior, and optional
+// Custom AI Polish (custom OpenAI-compatible Base URL, Model, masked API Key
+// stored in Windows Credential Manager, quick presets, and Test Connection).
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -31,7 +14,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET,
-    DeleteObject, FW_NORMAL, GetDC, GetDeviceCaps, LOGPIXELSY, OUT_TT_PRECIS, ReleaseDC,
+    DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetDC, GetDeviceCaps, LOGPIXELSY, OUT_TT_PRECIS,
+    ReleaseDC,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -39,25 +23,29 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CallNextHookEx, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GWLP_USERDATA, IsDialogMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_MOUSE_LL,
-    LLKHF_LOWER_IL_INJECTED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SendMessageW, SetWindowLongPtrW, SetWindowTextW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_KEYDOWN, WM_KEYUP, WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, IsDialogMessageW,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_SETFONT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
+use crate::ai_polish::{self, AI_PRESETS, AiPolishConfig, AiProvider};
 use crate::app::{Cmd, Event, Settings};
 use crate::config::DeliveryMode;
 use crate::platform::hotkey::{self, Chord};
 use crate::platform::icon;
 
 const CLASS_NAME: &str = "Walkie.Settings";
-const TITLE: &str = "Walkie settings";
+const TITLE: &str = "Walkie Settings & Custom AI";
 
-/// Our message on the settings window: a chord was captured, or the capture was
-/// cancelled.
 const WM_CHORD: u32 = 0x8000 + 6;
+const WM_AI_TEST: u32 = 0x8000 + 7;
+
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const ES_PASSWORD: u32 = 0x0020;
 
 const ID_COMBO: usize = 101;
 const ID_CAPTURE: usize = 102;
@@ -67,18 +55,25 @@ const ID_HANDS_FREE: usize = 105;
 const ID_LATINIZE: usize = 106;
 const ID_SOUND: usize = 107;
 const ID_CLIPBOARD: usize = 108;
-/// `IDOK` and `IDCANCEL`: the ids the dialog manager sends for Enter and Esc, so
-/// both keys work without a dialog resource.
+
+const ID_AI_ENABLE: usize = 120;
+const ID_AI_CLEAN: usize = 121;
+const ID_AI_PROVIDER: usize = 122;
+const ID_AI_ENDPOINT: usize = 123;
+const ID_AI_MODEL: usize = 124;
+const ID_AI_KEY: usize = 125;
+const ID_AI_CLEAR_KEY: usize = 126;
+const ID_AI_ENV: usize = 127;
+const ID_AI_TEST: usize = 128;
+const ID_AI_PRESET_BASE: usize = 140;
+
 const ID_OK: usize = 1;
 const ID_CANCEL: usize = 2;
 
-/// `BM_GETCHECK` answers this when the box is ticked. windows-sys 0.61 does not
-/// export the `BST_*` group for this module, and the value is fixed by the header.
 const BST_CHECKED: usize = 1;
 
-/// Client size in device-independent pixels, scaled by the screen DPI.
-const CLIENT_W: i32 = 448;
-const CLIENT_H: i32 = 374;
+const CLIENT_W: i32 = 548;
+const CLIENT_H: i32 = 636;
 
 const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
@@ -94,35 +89,26 @@ const VK_LMENU: u16 = 0xA4;
 const VK_RMENU: u16 = 0xA5;
 
 const HINT_START: &str =
-    "The shortcut and the microphone apply from the next hold. Changes save at once.";
+    "Changes apply on the next dictation. API keys are saved in Windows Credential Manager (never config.json).";
 
-/// What the capture hook saw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Captured {
     Chord(Chord),
     Cancelled,
-    /// A key with no modifier: a bare key would dictate while the user types.
     NeedsModifier,
 }
 
 struct Capture {
-    /// The settings window to notify; 0 when no capture is running.
     hwnd: isize,
     hook: isize,
-    /// The mouse hook, for a shortcut on a side button.
     mouse: isize,
     result: Option<Captured>,
-    /// A right-side modifier that went down alone, for a modifier-only chord.
     lone: u16,
-    /// Another key or modifier was used, so `lone` was not alone after all.
     busy: bool,
-    /// Explicitly tracked modifiers (swallowed keys do not update `GetAsyncKeyState`).
     ctrl: bool,
     alt: bool,
     shift: bool,
     win: bool,
-    /// Keys/buttons whose press was swallowed by the capture hook; only those
-    /// releases are swallowed so previously held keys cannot stick down globally.
     swallowed: [bool; 256],
 }
 
@@ -153,7 +139,6 @@ impl Capture {
         }
     }
 
-    /// Process one keyboard event. Returns `(notify_window, swallow)`.
     fn on_key(&mut self, vk: u16, pressed: bool) -> (bool, bool) {
         let slot = (vk & 0xff) as usize;
         if pressed {
@@ -214,7 +199,6 @@ impl Capture {
         }
     }
 
-    /// Process one mouse button event. Returns `(notify_window, swallow)`.
     fn on_mouse(&mut self, vk: u16, pressed: bool) -> (bool, bool) {
         let slot = (vk & 0xff) as usize;
         if pressed {
@@ -223,7 +207,6 @@ impl Capture {
             }
             let any_mod = self.ctrl || self.alt || self.shift || self.win;
             if !any_mod && !hotkey::is_standalone_mouse(vk) {
-                // Never bind bare left/right click (clicking Cancel/Close must work).
                 return (false, false);
             }
             self.busy = true;
@@ -245,14 +228,20 @@ impl Capture {
     }
 }
 
+struct AiTestSlot {
+    hwnd: isize,
+    message: Option<String>,
+}
+
 static CAPTURE: Mutex<Capture> = Mutex::new(Capture::empty());
+static AI_TEST: Mutex<AiTestSlot> = Mutex::new(AiTestSlot { hwnd: 0, message: None });
 
 struct Model {
     hwnd: HWND,
     tx: Sender<Event>,
     dpi: i32,
     font: isize,
-    /// The shortcut in config form, e.g. `ctrl+alt+d`.
+    bold_font: isize,
     chord: String,
     devices: Vec<String>,
     capturing: bool,
@@ -264,24 +253,30 @@ struct Model {
     latinize: HWND,
     sound: HWND,
     clipboard: HWND,
+    ai_enable: HWND,
+    ai_clean: HWND,
+    ai_provider: HWND,
+    ai_endpoint: HWND,
+    ai_model: HWND,
+    ai_key: HWND,
+    ai_clear_key: HWND,
+    ai_env: HWND,
+    ai_status: HWND,
     hint: HWND,
     ok: HWND,
     cancel: HWND,
 }
 
-/// A settings window that runs on its own thread.
 pub struct SettingsWindow {
     hwnd: HWND,
     handle: Option<JoinHandle<()>>,
 }
 
 impl SettingsWindow {
-    /// Is it still on screen? A closed window ends its thread.
     pub fn is_open(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
-    /// Close it from the main loop, so quitting does not leave a window behind.
     pub fn close(mut self) {
         if self.is_open() {
             unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
@@ -296,7 +291,6 @@ fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Device-independent pixels to real pixels at the screen's own scale.
 fn px(value: i32, dpi: i32) -> i32 {
     ((value as f64) * (dpi as f64) / 96.0).round() as i32
 }
@@ -311,8 +305,19 @@ fn screen_dpi() -> i32 {
     if dpi <= 0 { 96 } else { dpi }
 }
 
-/// Open the window. Returns once it exists, so a failure is reported to the user
-/// instead of a click that does nothing.
+unsafe fn read_edit_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let got = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if got <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..got as usize])
+}
+
 pub fn open(
     tx: Sender<Event>,
     values: Settings,
@@ -340,8 +345,6 @@ fn run(
     devices: Vec<String>,
     ready: Sender<Result<isize, String>>,
 ) {
-    // A recording must not start while the user is typing in this window, and the
-    // chord pressed into the capture must not start one either.
     hotkey::set_paused(true);
     let dpi = screen_dpi();
 
@@ -356,22 +359,19 @@ fn run(
             hInstance: hinst,
             hIcon: icon::app_icon(),
             hCursor: std::ptr::null_mut(),
-            // The stock dialog face, one past the colour index.
             hbrBackground: (COLOR_BTNFACE + 1) as isize as *mut core::ffi::c_void,
             lpszMenuName: std::ptr::null(),
             lpszClassName: class.as_ptr(),
         };
         RegisterClassW(&wc);
 
-        // `WS_CLIPCHILDREN`: a repaint of the face must not paint over the controls.
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let mut frame = RECT { left: 0, top: 0, right: px(CLIENT_W, dpi), bottom: px(CLIENT_H, dpi) };
         AdjustWindowRectEx(&mut frame, style, 0, 0);
         let width = frame.right - frame.left;
         let height = frame.bottom - frame.top;
-        // Centred, a third of the way down: clear of the taskbar and of the caret.
         let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - height) / 3;
+        let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 3).max(20);
         let title = wide(TITLE);
         let hwnd = CreateWindowExW(
             0,
@@ -392,7 +392,6 @@ fn run(
             let _ = ready.send(Err(String::from("could not create the settings window")));
             return;
         }
-        // The caption and the taskbar button show the same logo as the file.
         icon::set_window_icon(hwnd);
 
         let face = wide("Segoe UI");
@@ -412,12 +411,29 @@ fn run(
             0,
             face.as_ptr(),
         );
+        let bold_font = CreateFontW(
+            -px(14, dpi),
+            0,
+            0,
+            0,
+            FW_SEMIBOLD as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            face.as_ptr(),
+        );
 
         let mut model = Box::new(Model {
             hwnd,
             tx,
             dpi,
             font: font as isize,
+            bold_font: bold_font as isize,
             chord: values.chord.clone(),
             devices,
             capturing: false,
@@ -429,13 +445,24 @@ fn run(
             latinize: std::ptr::null_mut(),
             sound: std::ptr::null_mut(),
             clipboard: std::ptr::null_mut(),
+            ai_enable: std::ptr::null_mut(),
+            ai_clean: std::ptr::null_mut(),
+            ai_provider: std::ptr::null_mut(),
+            ai_endpoint: std::ptr::null_mut(),
+            ai_model: std::ptr::null_mut(),
+            ai_key: std::ptr::null_mut(),
+            ai_clear_key: std::ptr::null_mut(),
+            ai_env: std::ptr::null_mut(),
+            ai_status: std::ptr::null_mut(),
             hint: std::ptr::null_mut(),
             ok: std::ptr::null_mut(),
             cancel: std::ptr::null_mut(),
         });
-        // Populate controls before publishing `GWLP_USERDATA` so synchronous
-        // child messages during `fill` cannot alias `&mut Model`.
         fill(&mut model, &values);
+        if let Ok(mut slot) = AI_TEST.lock() {
+            slot.hwnd = hwnd as isize;
+            slot.message = None;
+        }
         let raw = Box::into_raw(model);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
 
@@ -447,8 +474,6 @@ fn run(
             if got == 0 || got == -1 {
                 break;
             }
-            // Tab between controls and Enter for the default button, without a
-            // dialog resource: `IsDialogMessage` does both for a plain window.
             if IsDialogMessageW(hwnd, &msg) != 0 {
                 continue;
             }
@@ -459,124 +484,338 @@ fn run(
     hotkey::set_paused(false);
 }
 
-/// Create the controls and put the current values in them.
 unsafe fn fill(m: &mut Model, values: &Settings) {
     let dpi = m.dpi;
-    let width = px(420, dpi);
-    let left = px(14, dpi);
-    // Every control, labels included, gets the same font. A label left with the
-    // class font comes out bold and a size larger than the fields beside it.
-    let add = |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize| unsafe {
-        let ctl = add(m.hwnd, class, text, style, x, y, w, h, id);
-        if m.font != 0 {
-            SendMessageW(ctl, WM_SETFONT, m.font as usize, 1);
+    let left = px(16, dpi);
+    let width = px(CLIENT_W - 32, dpi);
+    let col_w = px((CLIENT_W - 44) / 2, dpi);
+    let col2_x = px(16 + (CLIENT_W - 44) / 2 + 12, dpi);
+
+    let add_ctl = |ex: u32, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize, bold: bool| unsafe {
+        let ctl = add_ex(m.hwnd, ex, class, text, style, x, y, w, h, id);
+        let f = if bold && m.bold_font != 0 { m.bold_font } else { m.font };
+        if f != 0 {
+            SendMessageW(ctl, WM_SETFONT, f as usize, 1);
         }
         ctl
     };
 
-    add("STATIC", "Microphone", 0, left, px(14, dpi), width, px(18, dpi), 0);
-    m.combo = add(
+    // Section 1: Input & Behavior
+    add_ctl(0, "STATIC", "Input, Shortcut & Behavior", 0, left, px(12, dpi), width, px(20, dpi), 0, true);
+    add_ctl(0, "STATIC", "Microphone", 0, left, px(36, dpi), px(220, dpi), px(18, dpi), 0, false);
+    m.combo = add_ctl(
+        0,
         "COMBOBOX",
         "",
         CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
         left,
-        px(34, dpi),
+        px(55, dpi),
         width,
         px(200, dpi),
         ID_COMBO,
+        false,
     );
-    add("STATIC", "Shortcut (hold to talk; tap twice for Hands-Free)", 0, left, px(72, dpi), width, px(18, dpi), 0);
-    m.capture = add("BUTTON", "", 0, left, px(92, dpi), width, px(28, dpi), ID_CAPTURE);
-    m.hands_free = add(
+    add_ctl(
+        0,
+        "STATIC",
+        "Shortcut (hold to talk; tap twice for Hands-Free)",
+        0,
+        left,
+        px(88, dpi),
+        width,
+        px(18, dpi),
+        0,
+        false,
+    );
+    m.capture = add_ctl(0, "BUTTON", "", WS_TABSTOP, left, px(108, dpi), width, px(28, dpi), ID_CAPTURE, false);
+
+    // 2-column checkbox grid
+    m.hands_free = add_ctl(
+        0,
         "BUTTON",
-        "Double-tap shortcut for Hands-Free mode (Esc cancels)",
+        "Double-tap Hands-Free (Esc cancels)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(130, dpi),
-        width,
+        px(146, dpi),
+        col_w,
         px(22, dpi),
         ID_HANDS_FREE,
+        false,
     );
-    m.latinize = add(
+    m.latinize = add_ctl(
+        0,
         "BUTTON",
-        "Convert English tech terms & names to Latin (GitHub, GPT, Skill…)",
+        "English tech terms -> Latin",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        left,
-        px(156, dpi),
-        width,
+        col2_x,
+        px(146, dpi),
+        col_w,
         px(22, dpi),
         ID_LATINIZE,
+        false,
     );
-    m.sound = add(
+    m.sound = add_ctl(
+        0,
         "BUTTON",
-        "Play subtle sound cues on start / finish / cancel",
+        "Subtle sound cues",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(182, dpi),
-        width,
+        px(172, dpi),
+        col_w,
         px(22, dpi),
         ID_SOUND,
+        false,
     );
-    m.clipboard = add(
+    m.clipboard = add_ctl(
+        0,
         "BUTTON",
-        "Paste via clipboard (plain-text safe; keeps rich clipboard)",
+        "Paste via clipboard (plain-text safe)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        left,
-        px(208, dpi),
-        width,
+        col2_x,
+        px(172, dpi),
+        col_w,
         px(22, dpi),
         ID_CLIPBOARD,
+        false,
     );
-    m.live = add(
+    m.live = add_ctl(
+        0,
         "BUTTON",
-        "Show the words while I speak (live preview)",
+        "Live preview while speaking",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
-        px(234, dpi),
-        width,
+        px(198, dpi),
+        col_w,
         px(22, dpi),
         ID_LIVE,
+        false,
     );
-    m.start = add(
+    m.start = add_ctl(
+        0,
         "BUTTON",
         "Start with Windows",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        col2_x,
+        px(198, dpi),
+        col_w,
+        px(22, dpi),
+        ID_START,
+        false,
+    );
+
+    // Section 2: Optional Custom AI Polish
+    add_ctl(
+        0,
+        "STATIC",
+        "Optional Custom AI Polish (Any OpenAI-Compatible Base URL + API Key)",
+        0,
+        left,
+        px(236, dpi),
+        width,
+        px(20, dpi),
+        0,
+        true,
+    );
+    m.ai_enable = add_ctl(
+        0,
+        "BUTTON",
+        "Enable AI Polish (3.5 s cap, silent offline fallback)",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         left,
         px(260, dpi),
         width,
         px(22, dpi),
-        ID_START,
+        ID_AI_ENABLE,
+        false,
     );
-    m.hint = add("STATIC", HINT_START, 0, left, px(292, dpi), width, px(34, dpi), 0);
-    m.ok = add(
+    m.ai_clean = add_ctl(
+        0,
         "BUTTON",
-        "OK",
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
-        px(CLIENT_W - 14 - 84, dpi),
-        px(334, dpi),
-        px(84, dpi),
-        px(26, dpi),
-        ID_OK,
+        "Also enhance Clean style (otherwise only Formal calls AI)",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        left,
+        px(284, dpi),
+        width,
+        px(22, dpi),
+        ID_AI_CLEAN,
+        false,
     );
-    m.cancel = add(
+
+    // Quick preset buttons row
+    let preset_gap = 6;
+    let total_w_dip = CLIENT_W - 32;
+    let p_count = AI_PRESETS.len() as i32;
+    let p_w = (total_w_dip - (p_count - 1) * preset_gap) / p_count;
+    for (i, preset) in AI_PRESETS.iter().enumerate() {
+        let x = px(16 + i as i32 * (p_w + preset_gap), dpi);
+        let short_lbl = match preset.label {
+            "Ollama (Local)" => "Ollama",
+            "LM Studio (Local)" => "LM Studio",
+            other => other,
+        };
+        add_ctl(
+            0,
+            "BUTTON",
+            short_lbl,
+            WS_TABSTOP,
+            x,
+            px(312, dpi),
+            px(p_w, dpi),
+            px(24, dpi),
+            ID_AI_PRESET_BASE + i,
+            false,
+        );
+    }
+
+    let lbl_w = px(92, dpi);
+    let fld_x = px(16 + 96, dpi);
+    let fld_w = px(CLIENT_W - 32 - 96, dpi);
+
+    add_ctl(0, "STATIC", "Connection:", 0, left, px(348, dpi), lbl_w, px(18, dpi), 0, false);
+    m.ai_provider = add_ctl(
+        0,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+        fld_x,
+        px(344, dpi),
+        fld_w,
+        px(120, dpi),
+        ID_AI_PROVIDER,
+        false,
+    );
+    add_ctl(0, "STATIC", "Base URL:", 0, left, px(378, dpi), lbl_w, px(18, dpi), 0, false);
+    m.ai_endpoint = add_ctl(
+        WS_EX_CLIENTEDGE,
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        fld_x,
+        px(374, dpi),
+        fld_w,
+        px(24, dpi),
+        ID_AI_ENDPOINT,
+        false,
+    );
+    add_ctl(0, "STATIC", "Model:", 0, left, px(408, dpi), lbl_w, px(18, dpi), 0, false);
+    m.ai_model = add_ctl(
+        WS_EX_CLIENTEDGE,
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        fld_x,
+        px(404, dpi),
+        fld_w,
+        px(24, dpi),
+        ID_AI_MODEL,
+        false,
+    );
+
+    let has_key = crate::secret::has_ai_api_key();
+    let key_label = if has_key { "API Key (saved):" } else { "API Key:" };
+    add_ctl(0, "STATIC", key_label, 0, left, px(438, dpi), lbl_w, px(18, dpi), 0, false);
+    m.ai_key = add_ctl(
+        WS_EX_CLIENTEDGE,
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+        fld_x,
+        px(434, dpi),
+        px(CLIENT_W - 32 - 96 - 110, dpi),
+        px(24, dpi),
+        ID_AI_KEY,
+        false,
+    );
+    m.ai_clear_key = add_ctl(
+        0,
+        "BUTTON",
+        "Clear saved",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        px(CLIENT_W - 16 - 102, dpi),
+        px(435, dpi),
+        px(102, dpi),
+        px(22, dpi),
+        ID_AI_CLEAR_KEY,
+        false,
+    );
+
+    add_ctl(0, "STATIC", "Env fallback:", 0, left, px(468, dpi), lbl_w, px(18, dpi), 0, false);
+    m.ai_env = add_ctl(
+        WS_EX_CLIENTEDGE,
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        fld_x,
+        px(464, dpi),
+        fld_w,
+        px(24, dpi),
+        ID_AI_ENV,
+        false,
+    );
+
+    add_ctl(
+        0,
+        "BUTTON",
+        "Test Connection",
+        WS_TABSTOP,
+        left,
+        px(498, dpi),
+        px(124, dpi),
+        px(26, dpi),
+        ID_AI_TEST,
+        false,
+    );
+    m.ai_status = add_ctl(
+        0,
+        "STATIC",
+        if has_key {
+            "API key is saved in Windows Credential Manager (leave blank to keep)."
+        } else {
+            "Enter any OpenAI-compatible Base URL, model, and API key, then Test."
+        },
+        0,
+        px(16 + 132, dpi),
+        px(500, dpi),
+        px(CLIENT_W - 32 - 132, dpi),
+        px(34, dpi),
+        0,
+        false,
+    );
+
+    // Footer hint + OK / Cancel
+    m.hint = add_ctl(0, "STATIC", HINT_START, 0, left, px(544, dpi), width, px(36, dpi), 0, false);
+    m.ok = add_ctl(
+        0,
+        "BUTTON",
+        "Save",
+        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+        px(CLIENT_W - 16 - 88, dpi),
+        px(592, dpi),
+        px(88, dpi),
+        px(28, dpi),
+        ID_OK,
+        false,
+    );
+    m.cancel = add_ctl(
+        0,
         "BUTTON",
         "Cancel",
         WS_TABSTOP,
-        px(CLIENT_W - 14 - 84 - 8 - 84, dpi),
-        px(334, dpi),
-        px(84, dpi),
-        px(26, dpi),
+        px(CLIENT_W - 16 - 88 - 8 - 88, dpi),
+        px(592, dpi),
+        px(88, dpi),
+        px(28, dpi),
         ID_CANCEL,
+        false,
     );
 
+    // Populate Microphone combo
     let none = wide("System default");
     unsafe { SendMessageW(m.combo, CB_ADDSTRING, 0, none.as_ptr() as isize) };
     for name in &m.devices {
         let text = wide(name);
         unsafe { SendMessageW(m.combo, CB_ADDSTRING, 0, text.as_ptr() as isize) };
     }
-    // A microphone named in the config but not plugged in now keeps its entry, so
-    // OK does not silently change it to the system default.
     if let Some(name) = values.device.as_ref()
         && !m.devices.iter().any(|n| n == name)
     {
@@ -591,6 +830,15 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         .map_or(0, |i| i as usize + 1);
     unsafe { SendMessageW(m.combo, CB_SETCURSEL, picked, 0) };
 
+    // Populate AI provider combo
+    let p_remote = wide(AiProvider::OpenAiCompat.label());
+    let p_local = wide(AiProvider::Ollama.label());
+    unsafe {
+        SendMessageW(m.ai_provider, CB_ADDSTRING, 0, p_remote.as_ptr() as isize);
+        SendMessageW(m.ai_provider, CB_ADDSTRING, 0, p_local.as_ptr() as isize);
+    }
+
+    let ai = values.ai_polish.clone().unwrap_or_default();
     let mark = |on: bool| if on { BST_CHECKED } else { 0 };
     unsafe {
         SendMessageW(m.hands_free, BM_SETCHECK, mark(values.hands_free_double_tap), 0);
@@ -605,11 +853,27 @@ unsafe fn fill(m: &mut Model, values: &Settings) {
         SendMessageW(m.live, BM_SETCHECK, mark(values.live), 0);
         SendMessageW(m.start, BM_SETCHECK, mark(values.autostart), 0);
         SetWindowTextW(m.capture, wide(&label_for(&m.chord)).as_ptr());
+
+        SendMessageW(m.ai_enable, BM_SETCHECK, mark(ai.enabled), 0);
+        SendMessageW(m.ai_clean, BM_SETCHECK, mark(ai.enhance_clean), 0);
+        SendMessageW(
+            m.ai_provider,
+            CB_SETCURSEL,
+            match ai.provider {
+                AiProvider::OpenAiCompat => 0,
+                AiProvider::Ollama => 1,
+            },
+            0,
+        );
+        SetWindowTextW(m.ai_endpoint, wide(&ai.endpoint).as_ptr());
+        SetWindowTextW(m.ai_model, wide(&ai.model).as_ptr());
+        SetWindowTextW(m.ai_env, wide(&ai.api_key_env).as_ptr());
     }
 }
 
-unsafe fn add(
+unsafe fn add_ex(
     parent: HWND,
+    ex: u32,
     class: &str,
     text: &str,
     style: u32,
@@ -623,7 +887,7 @@ unsafe fn add(
     let text = wide(text);
     unsafe {
         CreateWindowExW(
-            0,
+            ex,
             class.as_ptr(),
             text.as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
@@ -639,11 +903,26 @@ unsafe fn add(
     }
 }
 
-/// What the shortcut button says: the chord as it will be spoken, and that a click
-/// starts a new capture.
 fn label_for(chord: &str) -> String {
     let shown = Chord::parse(chord).map(|c| c.describe()).unwrap_or_else(|_| chord.to_owned());
     format!("{shown}   (click to change)")
+}
+
+unsafe fn read_ai_from_dialog(m: &Model) -> (AiPolishConfig, String, bool) {
+    let checked = |ctl: HWND| unsafe { SendMessageW(ctl, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
+    let prov_sel = unsafe { SendMessageW(m.ai_provider, CB_GETCURSEL, 0, 0) };
+    let provider = if prov_sel == 1 { AiProvider::Ollama } else { AiProvider::OpenAiCompat };
+    let cfg = AiPolishConfig {
+        enabled: checked(m.ai_enable),
+        provider,
+        endpoint: unsafe { read_edit_text(m.ai_endpoint) }.trim().to_owned(),
+        model: unsafe { read_edit_text(m.ai_model) }.trim().to_owned(),
+        api_key_env: unsafe { read_edit_text(m.ai_env) }.trim().to_owned(),
+        enhance_clean: checked(m.ai_clean),
+    };
+    let key = unsafe { read_edit_text(m.ai_key) };
+    let clear_key = checked(m.ai_clear_key);
+    (cfg, key, clear_key)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -653,12 +932,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if raw.is_null() {
                 return 0;
             }
-            // A combo box notifies with its own codes; only a click acts here.
             if ((wparam >> 16) & 0xffff) as u16 != 0 {
                 return 0;
             }
-            match (wparam & 0xffff) as usize {
+            let id = (wparam & 0xffff) as usize;
+            if id >= ID_AI_PRESET_BASE && id < ID_AI_PRESET_BASE + AI_PRESETS.len() {
+                let preset = &AI_PRESETS[id - ID_AI_PRESET_BASE];
+                let m = unsafe { &*raw };
+                unsafe {
+                    SendMessageW(
+                        m.ai_provider,
+                        CB_SETCURSEL,
+                        match preset.provider {
+                            AiProvider::OpenAiCompat => 0,
+                            AiProvider::Ollama => 1,
+                        },
+                        0,
+                    );
+                    SetWindowTextW(m.ai_endpoint, wide(preset.base_url).as_ptr());
+                    SetWindowTextW(m.ai_model, wide(preset.model).as_ptr());
+                    SetWindowTextW(
+                        m.ai_status,
+                        wide(&format!("Loaded {} template — paste API key or edit URL, then Test/Save.", preset.label))
+                            .as_ptr(),
+                    );
+                }
+                return 0;
+            }
+            match id {
                 ID_CAPTURE => unsafe { begin_capture(raw) },
+                ID_AI_TEST => unsafe { run_ai_test(hwnd, raw) },
                 ID_OK => unsafe { submit(hwnd, raw) },
                 ID_CANCEL => unsafe {
                     DestroyWindow(hwnd);
@@ -677,22 +980,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_AI_TEST => {
+            if raw.is_null() {
+                return 0;
+            }
+            let status_ctl = unsafe { (*raw).ai_status };
+            let text = AI_TEST.lock().ok().and_then(|mut s| s.message.take());
+            if let Some(msg_txt) = text {
+                unsafe { SetWindowTextW(status_ctl, wide(&msg_txt).as_ptr()) };
+            }
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {
-            // Never leave the hook installed or the chord paused behind a closed
-            // window: both would make the application look dead.
             unsafe { stop_capture() };
+            if let Ok(mut slot) = AI_TEST.lock()
+                && slot.hwnd == hwnd as isize
+            {
+                slot.hwnd = 0;
+                slot.message = None;
+            }
             hotkey::set_paused(false);
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if !raw.is_null() {
-                // Safe: this pointer came from `Box::into_raw` in `run`, and the
-                // window has no messages left that could use it.
                 let m = unsafe { Box::from_raw(raw) };
                 if m.font != 0 {
                     unsafe { DeleteObject(m.font as *mut core::ffi::c_void) };
+                }
+                if m.bold_font != 0 {
+                    unsafe { DeleteObject(m.bold_font as *mut core::ffi::c_void) };
                 }
             }
             unsafe { PostQuitMessage(0) };
@@ -702,11 +1021,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-unsafe fn submit(hwnd: HWND, raw: *mut Model) {
-    // Copy handles and values out of `Model` and drop the borrow *before*
-    // `SendMessageW` or `DestroyWindow` (which synchronously frees `raw` in `WM_DESTROY`).
-    let (combo, live_ctl, start_ctl, hf_ctl, lat_ctl, snd_ctl, clip_ctl, devices, chord, tx) = {
+unsafe fn run_ai_test(hwnd: HWND, raw: *mut Model) {
+    let (ai_cfg, draft_key, status_ctl) = {
         let m = unsafe { &*raw };
+        let (cfg, key, _) = unsafe { read_ai_from_dialog(m) };
+        (cfg, key, m.ai_status)
+    };
+    unsafe { SetWindowTextW(status_ctl, wide("Testing connection…").as_ptr()) };
+    let target_hwnd = hwnd as isize;
+    let draft_opt = if draft_key.trim().is_empty() { None } else { Some(draft_key) };
+    let _ = thread::Builder::new().name(String::from("walkie-ai-test-dlg")).spawn(move || {
+        let res = ai_polish::test_connection(&ai_cfg, draft_opt.as_deref());
+        let text = match res {
+            Ok(msg) => format!("OK: {msg}"),
+            Err(e) => format!("Error: {e}"),
+        };
+        if let Ok(mut slot) = AI_TEST.lock()
+            && slot.hwnd == target_hwnd
+        {
+            slot.message = Some(text);
+            unsafe { PostMessageW(target_hwnd as HWND, WM_AI_TEST, 0, 0) };
+        }
+    });
+}
+
+unsafe fn submit(hwnd: HWND, raw: *mut Model) {
+    let (
+        combo,
+        live_ctl,
+        start_ctl,
+        hf_ctl,
+        lat_ctl,
+        snd_ctl,
+        clip_ctl,
+        devices,
+        chord,
+        tx,
+        ai_cfg,
+        ai_key,
+        clear_key,
+    ) = {
+        let m = unsafe { &*raw };
+        let (ai_cfg, ai_key, clear_key) = unsafe { read_ai_from_dialog(m) };
         (
             m.combo,
             m.live,
@@ -718,12 +1074,16 @@ unsafe fn submit(hwnd: HWND, raw: *mut Model) {
             m.devices.clone(),
             m.chord.clone(),
             m.tx.clone(),
+            ai_cfg,
+            ai_key,
+            clear_key,
         )
     };
     let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
     let device = if sel <= 0 { None } else { devices.get(sel as usize - 1).cloned() };
     let checked =
         |ctl: HWND| unsafe { SendMessageW(ctl, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
+    let api_key_update = if ai_key.trim().is_empty() { None } else { Some(ai_key) };
     let next = Settings {
         device,
         chord,
@@ -737,6 +1097,9 @@ unsafe fn submit(hwnd: HWND, raw: *mut Model) {
         },
         sound_cues: checked(snd_ctl),
         latinize_english_terms: checked(lat_ctl),
+        ai_polish: Some(ai_cfg),
+        ai_api_key_update: api_key_update,
+        clear_ai_api_key: clear_key,
     };
     let _ = tx.send(Event::Cmd(Cmd::ApplySettings(Box::new(next))));
     unsafe { DestroyWindow(hwnd) };
@@ -762,15 +1125,12 @@ unsafe fn begin_capture(raw: *mut Model) {
     let init_alt = held(VK_MENU);
     let init_shift = held(VK_SHIFT);
     let init_win = held(VK_LWIN) || held(VK_RWIN);
-    // SAFETY: installed on this thread, which is the thread with the message pump.
     let hook =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL as i32, Some(capture_hook), std::ptr::null_mut(), 0) };
     if hook.is_null() {
         set_hint_hwnd(hint_ctl, "Could not read the keyboard — a security tool may block it.");
         return;
     }
-    // A side button on the mouse is a shortcut too, so the mouse is watched for as
-    // long as the capture runs.
     let mouse =
         unsafe { SetWindowsHookExW(WH_MOUSE_LL as i32, Some(capture_mouse_hook), std::ptr::null_mut(), 0) };
     {
@@ -823,7 +1183,7 @@ unsafe fn finish_capture(raw: *mut Model) {
                 let text = chord.describe().to_lowercase();
                 if Chord::parse(&text).is_ok() {
                     m.chord = text;
-                    Some("New shortcut ready. Click OK to keep it.")
+                    Some("New shortcut ready. Click Save to keep it.")
                 } else {
                     Some("That key is not supported. Use a letter, a number or an F-key.")
                 }
@@ -846,7 +1206,6 @@ fn set_hint_hwnd(hint: HWND, text: &str) {
     unsafe { SetWindowTextW(hint, wide(text).as_ptr()) };
 }
 
-/// Unhook and forget, without waiting for a result (the window is going away).
 unsafe fn stop_capture() {
     let mut cap = lock_capture();
     cap.result = None;
@@ -868,16 +1227,11 @@ unsafe fn stop_capture() {
     }
 }
 
-/// The capture hook: read the modifier state, build the chord, and wake the
-/// window. It runs on the settings thread, which installed it, and must stay
-/// cheap, so it allocates nothing and drops `CAPTURE` before any Win32 call.
 unsafe extern "system" fn capture_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let pass = |w: WPARAM, l: LPARAM| unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
     if code < 0 {
         return pass(wparam, lparam);
     }
-    // SAFETY: for WH_KEYBOARD_LL the system passes a KBDLLHOOKSTRUCT for the life
-    // of the callback; nothing stores this reference.
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
     if kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0 {
         return pass(wparam, lparam);
@@ -905,15 +1259,11 @@ unsafe extern "system" fn capture_hook(code: i32, wparam: WPARAM, lparam: LPARAM
     if swallow { 1 } else { pass(wparam, lparam) }
 }
 
-/// The capture's mouse hook: side/middle buttons or modified clicks become the
-/// trigger; bare left/right click is passed through so Cancel/Close still work.
 unsafe extern "system" fn capture_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let pass = |w: WPARAM, l: LPARAM| unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
     if code < 0 {
         return pass(wparam, lparam);
     }
-    // SAFETY: for WH_MOUSE_LL the system passes an MSLLHOOKSTRUCT for the life of
-    // the callback; nothing stores this reference.
     let mouse = unsafe { &*(lparam as *const hotkey::MouseHook) };
     if hotkey::mouse_injected(mouse.flags) {
         return pass(wparam, lparam);
@@ -945,9 +1295,6 @@ fn is_right_modifier(vk: u16) -> bool {
 mod tests {
     use super::*;
 
-    /// The controls are built by hand, so the build path itself is the risk: a
-    /// wrong style or a missing font handle would leave an empty window. Ignored
-    /// by default because it puts a real window on screen for a moment.
     #[test]
     #[ignore = "opens a real window; run with --ignored"]
     fn the_window_and_its_controls_can_be_created() {
@@ -961,6 +1308,9 @@ mod tests {
             delivery_mode: DeliveryMode::DirectType,
             sound_cues: true,
             latinize_english_terms: true,
+            ai_polish: Some(AiPolishConfig::default()),
+            ai_api_key_update: None,
+            clear_ai_api_key: false,
         };
         let devices = vec![String::from("Microphone (Test)"), String::from("Line in")];
         let window = open(tx, values, devices).expect("the window is created");
@@ -972,15 +1322,12 @@ mod tests {
     fn the_button_shows_the_chord_the_way_the_config_spells_it() {
         assert_eq!(label_for("ctrl+alt+d"), "Ctrl+Alt+D   (click to change)");
         assert_eq!(label_for("rightctrl"), "RightCtrl   (click to change)");
-        // A hand-edited config with a name this build does not know still shows
-        // something, and OK keeps it rather than guessing.
         assert_eq!(label_for("hyper+q"), "hyper+q   (click to change)");
     }
 
     #[test]
     fn capture_tracks_swallowed_modifiers_and_ignores_bare_left_click() {
         let mut cap = Capture::empty();
-        // Swallowed Ctrl+D must record Ctrl without relying on GetAsyncKeyState.
         assert_eq!(cap.on_key(VK_LCONTROL, true), (false, true));
         assert_eq!(cap.on_key(0x44, true), (true, true));
         assert_eq!(
@@ -995,11 +1342,9 @@ mod tests {
             }))
         );
 
-        // Bare left-click must neither bind Mouse1 nor swallow Cancel/Close clicks.
         let mut cap = Capture::empty();
         assert_eq!(cap.on_mouse(0x01, true), (false, false));
         assert_eq!(cap.result, None);
-        // Releasing a key that was never swallowed on down must not be swallowed.
         assert_eq!(cap.on_key(0x41, false), (false, false));
     }
 }
