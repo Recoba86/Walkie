@@ -59,6 +59,43 @@ impl ThemeMode {
     }
 }
 
+/// Brand Teal color matching `assets/tray/TrayIdle.png` (`#16AA99`).
+pub const WALKIE_TEAL_RGB: (u8, u8, u8) = (0x16, 0xAA, 0x99);
+
+/// Curated active tray icon color presets (`(label, config_value, swatch_rgb)`).
+/// `None` means dynamically follow the operating system's accent color.
+pub const ACTIVE_ICON_PRESETS: &[(&str, &str, Option<(u8, u8, u8)>)] = &[
+    ("System", "system", None),
+    ("Blue", "#2563EB", Some((0x25, 0x63, 0xEB))),
+    ("Emerald", "#10B981", Some((0x10, 0xB9, 0x81))),
+    ("Amber", "#F59E0B", Some((0xF5, 0x9E, 0x0B))),
+    ("Coral", "#EF4444", Some((0xEF, 0x44, 0x44))),
+    ("Purple", "#8B5CF6", Some((0x8B, 0x5C, 0xF6))),
+    ("White", "#F8FAFC", Some((0xF8, 0xFA, 0xFC))),
+];
+
+pub fn parse_hex_rgb(value: &str) -> Option<(u8, u8, u8)> {
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn normalize_active_icon_color(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        return String::from("system");
+    }
+    if let Some((r, g, b)) = parse_hex_rgb(trimmed) {
+        return format!("#{r:02X}{g:02X}{b:02X}");
+    }
+    String::from("system")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -93,6 +130,8 @@ pub struct Config {
     pub sound_cues: bool,
     /// Window theme (`system` | `light` | `dark`).
     pub theme: ThemeMode,
+    /// Tray / menu bar icon color while recording (`"system"` for OS accent, or `"#RRGGBB"`).
+    pub active_icon_color: String,
     /// `"auto"` (automatic via tinylid) or a specific installed language code (`"fa"`, `"en"`, ...).
     pub lang_mode: String,
     /// Master switch: convert known English tech terms & proper nouns into Latin script.
@@ -107,6 +146,7 @@ pub struct Config {
     pub styles: StyleMap,
     /// Strictly opt-in AI polish configuration (default OFF; env var key only).
     pub ai_polish: AiPolishConfig,
+    pub translation: crate::translation::TranslationConfig,
     /// Opt-in local disk history (`history.json` in non-roaming local app data).
     /// Defaults to `false` so upgrading users never silently persist transcripts.
     pub history_enabled: bool,
@@ -145,6 +185,7 @@ impl Default for Config {
             delivery_mode: DeliveryMode::DirectType,
             sound_cues: true,
             theme: ThemeMode::System,
+            active_icon_color: String::from("system"),
             lang_mode: String::from("auto"),
             latinize_english_terms: true,
             enabled_vocab_packs: polish::default_vocab_packs(),
@@ -152,6 +193,7 @@ impl Default for Config {
             snippets: Vec::new(),
             styles: StyleMap::default(),
             ai_polish: AiPolishConfig::default(),
+            translation: Default::default(),
             history_enabled: false,
             store_raw_text: false,
             history_retention_days: 30,
@@ -281,6 +323,7 @@ fn adopt_old_folder(path: &Path) {
 }
 
 fn sanitize(cfg: &mut Config) {
+    cfg.active_icon_color = normalize_active_icon_color(&cfg.active_icon_color);
     if cfg.beam == 0 {
         cfg.beam = 4;
     } else {
@@ -385,7 +428,10 @@ fn save_ai_with(
     update_key: impl FnOnce(&AiPolishConfig, Option<&str>, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let key = key.map(str::trim).filter(|key| !key.is_empty());
-    if (next.enabled && !clear) || key.is_some() || next.endpoint != current.ai_polish.endpoint
+    if current.translation.enabled && next.model.trim().is_empty() {
+        return Err("Translation needs a model".into());
+    }
+    if ((next.enabled || current.translation.enabled) && !clear) || key.is_some() || next.endpoint != current.ai_polish.endpoint
         || next.provider != current.ai_polish.provider
     {
         crate::ai_polish::validate_endpoint(&next)?;
@@ -561,5 +607,16 @@ mod tests {
         assert!(!loaded.first_run);
         assert_eq!(loaded.config.chord, "rightctrl");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_icon_color_normalizes_system_and_hex() {
+        assert_eq!(normalize_active_icon_color(""), "system");
+        assert_eq!(normalize_active_icon_color("SYSTEM"), "system");
+        assert_eq!(normalize_active_icon_color("invalid"), "system");
+        assert_eq!(normalize_active_icon_color("#2563eb"), "#2563EB");
+        assert_eq!(normalize_active_icon_color("10b981"), "#10B981");
+        assert_eq!(parse_hex_rgb("#16AA99"), Some((0x16, 0xAA, 0x99)));
+        assert_eq!(parse_hex_rgb("#12345"), None);
     }
 }

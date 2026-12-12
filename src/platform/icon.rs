@@ -12,19 +12,25 @@
 // in the project folder, compiled in, and turned into a Windows icon at the size
 // the notification area asks for once per state.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, ICON_BIG, ICON_SMALL, LoadIconW,
     SM_CXSMICON, SendMessageW, WM_SETICON,
 };
 
+use crate::config;
 use crate::platform::png;
+use crate::platform::surface::{Align, Canvas, Families};
 
 /// The icon id in `res/walkie.rc`.
 const ICON_ID: usize = 1;
@@ -53,22 +59,95 @@ pub(crate) fn set_window_icon(hwnd: HWND) {
 }
 
 static IDLE_ICON: OnceLock<isize> = OnceLock::new();
-static ACTIVE_ICON: OnceLock<isize> = OnceLock::new();
+static ACTIVE_COLOR: Mutex<String> = Mutex::new(String::new());
+static TINTED_ICONS: OnceLock<Mutex<HashMap<((u8, u8, u8), i32), isize>>> = OnceLock::new();
 
-/// The tray icon for the current state: the quiet mark while Walkie waits, the
-/// lit one while it listens or writes. Built once per state via `OnceLock` so
-/// concurrent callers never leak duplicate `HICON` handles.
+fn wide(text: &str) -> Vec<u16> {
+    OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Read the Windows Accent Color (`HKCU\Software\Microsoft\Windows\DWM\AccentColor`,
+/// stored as `0xAABBGGRR`) with clean fallback to Studio Blue if unavailable.
+pub fn system_accent_rgb() -> (u8, u8, u8) {
+    let subkey = wide("Software\\Microsoft\\Windows\\DWM");
+    let value = wide("AccentColor");
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status == 0 && data != 0 {
+        let r = (data & 0xFF) as u8;
+        let g = ((data >> 8) & 0xFF) as u8;
+        let b = ((data >> 16) & 0xFF) as u8;
+        return (r, g, b);
+    }
+    (0x25, 0x63, 0xEB)
+}
+
+pub fn set_active_color(color: &str) {
+    let norm = config::normalize_active_icon_color(color);
+    *ACTIVE_COLOR.lock().unwrap_or_else(|e| e.into_inner()) = norm;
+}
+
+pub fn resolved_active_rgb() -> (u8, u8, u8) {
+    let setting = ACTIVE_COLOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let norm = config::normalize_active_icon_color(&setting);
+    if norm == "system" {
+        system_accent_rgb()
+    } else {
+        config::parse_hex_rgb(&norm).unwrap_or_else(system_accent_rgb)
+    }
+}
+
+fn rgb_to_colorref((r, g, b): (u8, u8, u8)) -> u32 {
+    ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+}
+
+fn contrast_text_colorref((r, g, b): (u8, u8, u8)) -> u32 {
+    // Relative luminance approximation: dark ink on bright fills (e.g. White/Amber), white otherwise.
+    let lum = (r as u32) * 299 + (g as u32) * 587 + (b as u32) * 114;
+    if lum > 175_000 { 0x1B130E } else { 0xFFFFFF }
+}
+
+/// The tray icon for the current state: Walkie Teal while waiting, dynamically
+/// tinted with the OS accent or user-selected color while listening or writing.
 pub fn tray_icon(active: bool) -> HICON {
-    let slot = if active { &ACTIVE_ICON } else { &IDLE_ICON };
-    let raw = *slot.get_or_init(|| {
-        let image = if active { png::active() } else { png::idle() };
-        let built = image.and_then(|image| build(image, tray_size()));
-        match built {
-            Some(icon) => icon as isize,
-            None => app_icon() as isize,
+    if !active {
+        let raw = *IDLE_ICON.get_or_init(|| {
+            let built = png::idle().and_then(|image| build(image, tray_size()));
+            match built {
+                Some(icon) => icon as isize,
+                None => app_icon() as isize,
+            }
+        });
+        return raw as HICON;
+    }
+    let size = tray_size();
+    let rgb = resolved_active_rgb();
+    let cache = TINTED_ICONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&icon) = guard.get(&(rgb, size)) {
+        return icon as HICON;
+    }
+    let built = png::idle()
+        .and_then(|image| build_pixels(size, &image.scaled_tinted_bgra(size as usize, rgb)))
+        .or_else(|| png::active().and_then(|image| build(image, size)));
+    match built {
+        Some(icon) => {
+            guard.insert((rgb, size), icon as isize);
+            icon
         }
-    });
-    raw as HICON
+        None => app_icon(),
+    }
 }
 
 /// The size Windows draws a notification-area icon at: 16 px at 100 %, 20 or 24
@@ -88,6 +167,36 @@ fn build(image: &png::Rgba, size: i32) -> Option<HICON> {
         return None;
     }
     let pixels = image.scaled_bgra(size as usize);
+    build_pixels(size, &pixels)
+}
+
+pub(super) fn profile_icon(badge: &str, active: bool) -> Option<HICON> {
+    let size = tray_size();
+    let rgb = if active { resolved_active_rgb() } else { config::WALKIE_TEAL_RGB };
+    static PROFILE_ICONS: OnceLock<Mutex<HashMap<(String, (u8, u8, u8), i32), isize>>> = OnceLock::new();
+    let cache = PROFILE_ICONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (badge.to_owned(), rgb, size);
+    if let Some(icon) = cache.lock().unwrap_or_else(|error| error.into_inner()).get(&key) {
+        return Some(*icon as HICON);
+    }
+    let canvas = Canvas::new(size, size)?;
+    let bounds = RECT { left: 0, top: 0, right: size, bottom: size };
+    canvas.clear();
+    let fill = rgb_to_colorref(rgb);
+    let ink = contrast_text_colorref(rgb);
+    canvas.round(&bounds, size as f32 * 0.24, Some(fill), None);
+    let families = Families::new()?;
+    let scale = match badge.len() { 1 => 0.79, 2 => 0.59, _ => 0.41 };
+    let font = families.font(size as f32 * scale, true, false)?;
+    let text = RECT { left: -size / 2, right: size + size / 2, ..bounds };
+    canvas.text(badge, &text, Some(&font), ink, Align::Center);
+    let icon = build_pixels(size, &canvas.into_bgra())?;
+    cache.lock().unwrap_or_else(|error| error.into_inner()).insert(key, icon as isize);
+    Some(icon)
+}
+
+fn build_pixels(size: i32, pixels: &[u8]) -> Option<HICON> {
+    if pixels.len() != size as usize * size as usize * 4 { return None; }
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -149,12 +258,12 @@ mod tests {
     #[test]
     #[ignore = "creates real Windows icons; run with --ignored"]
     fn both_tray_images_become_icons() {
-        for active in [false, true] {
-            let icon = tray_icon(active);
-            assert!(!icon.is_null(), "no icon for active = {active}");
-        }
+        let idle = tray_icon(false);
+        let active = tray_icon(true);
+        assert!(!idle.is_null(), "no icon for active = false");
+        assert!(!active.is_null(), "no icon for active = true");
         // The two states must be different pictures, or the tray would never show
         // that Walkie is working.
-        assert_ne!(IDLE_ICON.get().copied(), ACTIVE_ICON.get().copied());
+        assert_ne!(idle, active);
     }
 }

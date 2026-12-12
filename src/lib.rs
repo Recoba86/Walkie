@@ -35,6 +35,7 @@ pub mod ring;
 pub mod secret;
 pub mod sysinfo;
 pub mod text;
+pub mod translation;
 pub mod update;
 pub mod wav;
 

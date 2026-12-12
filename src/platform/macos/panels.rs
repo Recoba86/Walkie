@@ -63,11 +63,12 @@ pub fn set_hands_free(locked: bool) {
 /// Update compact language badge (`AUTO`, `FA`, `EN`, ...) on the pill.
 pub fn set_lang_badge(code: &str) {
     if let Ok(mut g) = LANG_BADGE.lock() {
-        *g = code.to_ascii_uppercase();
+        *g = crate::translation::compact_badge(code);
     }
 }
 
 struct PillIvars {
+    notice: RefCell<Option<(String, std::time::Instant)>>,
     phase: Cell<f64>,
     smooth: Cell<f64>,
 }
@@ -101,6 +102,10 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, radius - 0.5, radius - 0.5);
             border_path.setLineWidth(1.0);
             border_path.stroke();
+            if let Some((label, _)) = &*self.ivars().notice.borrow() {
+                draw_pill_label(label, 26.0, bounds);
+                return;
+            }
 
             // Subtle 1px top specular highlight (#FFFFFF @ 8%).
             NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setFill();
@@ -156,7 +161,7 @@ define_class!(
                 .unwrap_or_default();
             let mut label_x = 64.0;
             if !badge.is_empty() {
-                let chip_w = (16.0 + badge.chars().count() as f64 * 6.8).clamp(32.0, 56.0);
+                let chip_w = (16.0 + badge.chars().count() as f64 * 7.2).clamp(32.0, 118.0);
                 let chip_h = 20.0;
                 let chip_rc = NSRect::new(
                     NSPoint::new(label_x, (bounds.size.height - chip_h) * 0.5),
@@ -173,6 +178,8 @@ define_class!(
                 } else {
                     format!("Hands-free · {words}w · Esc")
                 }
+            } else if badge.chars().count() > 5 && words > 0 {
+                format!("Listening · {words}w")
             } else if words == 0 {
                 String::from("Listening…")
             } else if words == 1 {
@@ -244,6 +251,7 @@ fn draw_pill_label(text: &str, x: f64, bounds: NSRect) {
 impl PillView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(PillIvars {
+            notice: RefCell::default(),
             phase: Cell::new(0.0),
             smooth: Cell::new(0.0),
         });
@@ -374,7 +382,7 @@ pub fn init(mtm: MainThreadMarker) {
     label.setBezeled(false);
     label.setDrawsBackground(false);
     label.setMaximumNumberOfLines(2);
-    label.setLineBreakMode(NSLineBreakMode::ByTruncatingHead);
+    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     label.setFont(Some(&NSFont::systemFontOfSize(15.5)));
     label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.96, 0.98, 1.0)));
     preview_bg.addSubview(&label);
@@ -392,14 +400,23 @@ pub fn init(mtm: MainThreadMarker) {
 }
 
 pub fn show_pill() {
+    show(None);
+}
+
+pub fn show_profile(label: String) {
+    show(Some(label));
+}
+
+fn show(notice: Option<String>) {
     LEVEL_BITS.store(0, Ordering::Relaxed);
     WORDS.store(0, Ordering::Relaxed);
     HANDS_FREE.store(false, Ordering::Relaxed);
-    DispatchQueue::main().exec_async(|| {
+    DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else { return };
         PANELS.with(|cell| {
             let mut guard = cell.borrow_mut();
             let Some(state) = guard.as_mut() else { return };
+            *state.pill_view.ivars().notice.borrow_mut() = notice.map(|text| (text, std::time::Instant::now()));
 
             let vis = active_screen_visible_frame(mtm);
             let x = vis.origin.x + (vis.size.width - PILL_W) * 0.5;
@@ -414,8 +431,15 @@ pub fn show_pill() {
             if state.pill_timer.is_none() {
                 let block = RcBlock::new(|_timer: std::ptr::NonNull<NSTimer>| {
                     PANELS.with(|c| {
-                        if let Some(s) = c.borrow().as_ref() {
-                            s.pill_view.setNeedsDisplay(true);
+                        if let Some(state) = c.borrow_mut().as_mut() {
+                            let expired = state.pill_view.ivars().notice.borrow().as_ref()
+                                .is_some_and(|(_, start)| start.elapsed().as_millis() >= 1500);
+                            if expired {
+                                if let Some(timer) = state.pill_timer.take() { timer.invalidate(); }
+                                state.pill.orderOut(None);
+                            } else {
+                                state.pill_view.setNeedsDisplay(true);
+                            }
                         }
                     });
                 });
@@ -439,9 +463,31 @@ pub fn hide_pill() {
             if let Some(timer) = state.pill_timer.take() {
                 timer.invalidate();
             }
+            state.pill_view.ivars().notice.borrow_mut().take();
             state.pill.orderOut(None);
         });
     });
+}
+
+/// Keep the newest words when live preview text exceeds two comfortable lines
+/// so multi-line RTL/LTR wrapping never clips the start with broken bidi order.
+fn preview_tail(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut len = 0usize;
+    for &w in words.iter().rev() {
+        let add = w.chars().count() + usize::from(!kept.is_empty());
+        if !kept.is_empty() && len + add > max_chars {
+            break;
+        }
+        kept.push(w);
+        len += add;
+    }
+    kept.reverse();
+    format!("…{}", kept.join(" "))
 }
 
 /// Show live committed+partial speech preview above the pill with native
@@ -452,6 +498,7 @@ pub fn show_preview(text: String) {
         hide_preview();
         return;
     }
+    let shown = preview_tail(&trimmed, 128);
     DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else { return };
         PANELS.with(|cell| {
@@ -467,16 +514,16 @@ pub fn show_preview(text: String) {
                 NSWritingDirection::LeftToRight
             });
             para.setAlignment(align);
-            para.setLineSpacing(2.0);
-            para.setLineBreakMode(NSLineBreakMode::ByTruncatingHead);
+            para.setLineSpacing(2.5);
+            para.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
 
-            let font = if crate::polish::has_persian(&trimmed) {
+            let font = if crate::polish::has_persian(&shown) {
                 crate::platform::macos::persian_font(16.0)
             } else {
                 NSFont::systemFontOfSize(16.0)
             };
             let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.97, 0.98, 1.0);
-            let ns_text = NSString::from_str(&trimmed);
+            let ns_text = NSString::from_str(&shown);
             state.preview_label.setAlignment(align);
             unsafe {
                 let keys = [
@@ -532,4 +579,19 @@ pub fn teardown() {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_tail_keeps_newest_persian_words_in_logical_order() {
+        let short = "منظورم یه همچین چیزیه، باگ می‌گیره، می‌بینه چی میگن؟";
+        assert_eq!(preview_tail(short, 128), short);
+        let long = format!("{short} {short} پایان جمله");
+        let trimmed = preview_tail(&long, 40);
+        assert!(trimmed.starts_with('…'));
+        assert!(trimmed.ends_with("پایان جمله"));
+    }
 }

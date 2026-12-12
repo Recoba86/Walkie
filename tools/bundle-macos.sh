@@ -62,13 +62,28 @@ cp "$MODELS_DIR/en-fa.tzf"       "$APP/Contents/Resources/models/"
 cp "$MODELS_DIR/silero_vad.onnx" "$APP/Contents/Resources/models/"
 cp "$MODELS_DIR/tinylid.bin"     "$APP/Contents/Resources/models/"
 
-# Generate Walkie.icns from assets/tray/TrayIdle.png (center-cropped to square so it never stretches).
+# Generate Walkie.icns from assets/tray/TrayIdle.png (padded to square around the visible mark so it never clips or stretches).
 TMP_ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_ICON_DIR"' EXIT
 ICON_SQ="$TMP_ICON_DIR/square.png"
 ICONSET="$TMP_ICON_DIR/Walkie.iconset"
 mkdir -p "$ICONSET"
-sips -c 1024 1024 "$ROOT/assets/tray/TrayIdle.png" --out "$ICON_SQ" >/dev/null
+if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
+    python3 - "$ROOT/assets/tray/TrayIdle.png" "$ICON_SQ" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGBA")
+bbox = im.getbbox() or (0, 0, im.width, im.height)
+crop = im.crop(bbox)
+side = int(round(max(crop.width, crop.height) / 0.84))
+sq = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+sq.paste(crop, ((side - crop.width) // 2, (side - crop.height) // 2), crop)
+sq.resize((1024, 1024), Image.Resampling.LANCZOS).save(sys.argv[2])
+PY
+else
+    sips -p 1536 1536 "$ROOT/assets/tray/TrayIdle.png" --out "$ICON_SQ" >/dev/null
+    sips -z 1024 1024 "$ICON_SQ" --out "$ICON_SQ" >/dev/null
+fi
 for sz in 16 32 128 256 512; do
     sz2=$((sz * 2))
     sips -z "$sz"  "$sz"  "$ICON_SQ" --out "$ICONSET/icon_${sz}x${sz}.png"     >/dev/null

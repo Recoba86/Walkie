@@ -9,7 +9,6 @@ pub mod http;
 pub mod inject;
 pub mod panels;
 pub mod permissions;
-pub mod settings;
 pub mod sound;
 pub mod tray;
 
@@ -74,7 +73,8 @@ pub fn persian_font(size: f64) -> Retained<NSFont> {
 }
 
 use crate::ai_polish;
-use crate::app::{Cmd, Event, LogRow, Ptt, Settings, View};
+use crate::translation;
+use crate::app::{Cmd, Event, LogRow, Ptt, View};
 use crate::capture;
 use crate::config::{self, Config};
 use crate::history::HistoryStore;
@@ -512,7 +512,7 @@ pub fn run_app() -> ExitCode {
 
     let tip = format!("Walkie — hold {}", chord.describe());
     if !args.no_tray {
-        tray::init(mtm, tx.clone(), &tip, live, autostart::is_enabled());
+        tray::init(mtm, tx.clone(), &tip, live, autostart::is_enabled(), &cfg.active_icon_color);
     }
     panels::init(mtm);
 
@@ -524,7 +524,6 @@ pub fn run_app() -> ExitCode {
             tray::teardown();
             panels::teardown();
             home::teardown();
-            settings::teardown();
             DispatchQueue::main().exec_async(|| {
                 if let Some(mtm) = MainThreadMarker::new() {
                     NSApplication::sharedApplication(mtm).terminate(None);
@@ -554,6 +553,7 @@ struct CoreApp {
     update_status: Option<String>,
     ai_test_status: Option<String>,
     session_seq: u64,
+    devices: Vec<String>,
 }
 
 fn lang_lock_from_mode(mode: &str) -> Option<String> {
@@ -582,13 +582,7 @@ fn run_core_loop(
         let relay_tx = tx.clone();
         let _ = thread::Builder::new()
             .name(String::from("walkie-hook-relay"))
-            .spawn(move || {
-                for ptt in hook_rx {
-                    if relay_tx.send(Event::Ptt(ptt)).is_err() {
-                        break;
-                    }
-                }
-            });
+            .spawn(move || translation::relay(hook_rx, relay_tx));
     }
 
     let mut hook: Option<Hook> = try_start_hook(chord, cfg.hands_free_double_tap, &hook_tx);
@@ -638,7 +632,9 @@ fn run_core_loop(
         update_status: None,
         ai_test_status: None,
         session_seq: 0,
+        devices: Vec::new(),
     };
+    spawn_device_refresh(&app.tx);
 
     let initial_status = if hook.is_some() { "Ready" } else { "Permissions needed" };
     let initial_detail = if hook.is_some() {
@@ -649,8 +645,8 @@ fn run_core_loop(
     publish(&pools, &app, initial_status, &initial_detail, detector.is_some());
 
     if !args.background {
-        if !app.persisted_cfg.onboarding_done {
-            open_settings_window(&app, true);
+        if !app.persisted_cfg.onboarding_done || hook.is_none() {
+            home::open_tab(app.tx.clone(), home::TAB_SETTINGS);
         } else {
             home::show(app.tx.clone());
         }
@@ -665,9 +661,13 @@ fn run_core_loop(
             }
         };
     }
-    let mut queued: Vec<Event> = Vec::new();
+    let mut translations = translation::Pipeline::default();
+    if let Err(error) = translation::configure(&mut app.cfg) {
+        show_alert("Translation profiles", &error, true);
+    }
+    let mut queued = std::collections::VecDeque::new();
     loop {
-        let event = match queued.pop() {
+        let event = match queued.pop_front() {
             Some(e) => e,
             None => {
                 if hook.is_none() {
@@ -678,7 +678,7 @@ fn run_core_loop(
                                 try_start_hook(app.chord, app.cfg.hands_free_double_tap, &hook_tx)
                             {
                                 hook = Some(h);
-                                settings::refresh_permissions();
+                                home::refresh_permissions();
                                 publish(
                                     &pools,
                                     &app,
@@ -701,9 +701,48 @@ fn run_core_loop(
         };
 
         match event {
+            Event::Translated(generation, result) => {
+                if let Some(outcome) = translations.finish(generation, result, &app.cfg, &mut app.history, &app.tx) {
+                    panels::hide_preview();
+                    let (status, detail, cue) = match outcome {
+                        Ok(detail) => ("Ready", detail, Cue::Stop),
+                        Err(error) => ("Translation stopped", error, Cue::Cancel),
+                    };
+                    sound::play(cue, app.cfg.sound_cues);
+                    publish(&pools, &app, status, &detail, detector.is_some());
+                    if let Some(error) = app.history.take_error() { show_alert("Translation profiles", &error, true); }
+                    if args.once { break; }
+                }
+            }
+            Event::ExpireTranslation(generation) => translations.expire(generation),
+            Event::Ptt(Ptt::Cancel) if translations.busy() => {
+                translations.reset();
+                panels::hide_preview();
+                publish(&pools, &app, "Ready", "Translation cancelled", detector.is_some());
+                if args.once { break; }
+            }
             Event::Ptt(Ptt::Up(_) | Ptt::Cancel | Ptt::PendingGap(_) | Ptt::HandsFree) => continue,
+            Event::Ptt(Ptt::Switch(request)) | Event::SelectProfile(request) => {
+                match translation::switch(request, &mut app.cfg, &mut app.persisted_cfg) {
+                    Ok(true) => {
+                        let label = app.cfg.translation.label();
+                        panels::show_profile(label.clone());
+                        if !translations.busy() { publish(&pools, &app, "Ready", &label, detector.is_some()); }
+                    }
+                    result => {
+                        panels::hide_pill();
+                        if !translations.busy() { publish(&pools, &app, "Ready", "Profile not changed", detector.is_some()); }
+                        if let Err(error) = result { show_alert("Profile not changed", &error, true); }
+                    }
+                }
+            }
+            Event::Ptt(Ptt::BlockedSelector | Ptt::Prefix) => continue,
             Event::Ptt(Ptt::Down) => {
+                if translations.busy() { panels::hide_preview(); }
+                translations.reset();
+                let selected = app.cfg.translation.recording();
                 if permissions::microphone_status() != permissions::MicStatus::Authorized {
+                    if let Some(selection) = selected { selection.session.retire(); }
                     publish(
                         &pools,
                         &app,
@@ -711,7 +750,7 @@ fn run_core_loop(
                         "Grant Microphone permission in Settings to dictate.",
                         detector.is_some(),
                     );
-                    open_settings_window(&app, !app.persisted_cfg.onboarding_done);
+                    home::open_tab(app.tx.clone(), home::TAB_SETTINGS);
                     continue;
                 }
 
@@ -732,7 +771,7 @@ fn run_core_loop(
                 } else {
                     String::from("AUTO")
                 };
-                panels::set_lang_badge(&badge_owned);
+                panels::set_lang_badge(&selected.map_or(badge_owned, |_| app.cfg.translation.badge()));
                 panels::show_pill();
                 tray::set_active(true);
                 sound::play(Cue::Start, app.cfg.sound_cues);
@@ -744,9 +783,13 @@ fn run_core_loop(
                     detector.is_some(),
                 );
 
+                if let Some(profile) = selected.and_then(|selection| app.cfg.translation.profiles.get(selection.index)) {
+                    publish(&pools, &app, "Listening…", &format!("{} → {}", profile.name, profile.target), detector.is_some());
+                }
                 let mut deferred: Vec<Event> = Vec::new();
                 let mut quit_requested = false;
                 let sound_enabled = app.cfg.sound_cues;
+                let mut switching = None;
                 let utterance = ptt::record(
                     &mut pools,
                     &app.ptt_cfg,
@@ -761,6 +804,10 @@ fn run_core_loop(
                             }
                             Ok(Event::Ptt(Ptt::Up(at))) => return ptt::Signal::Stop(at),
                             Ok(Event::Ptt(Ptt::Cancel)) => return ptt::Signal::Cancel,
+                            Ok(Event::Ptt(Ptt::Switch(request))) => {
+                                switching = Some(request);
+                                return ptt::Signal::Cancel;
+                            }
                             Ok(Event::Ptt(Ptt::Down)) => {}
                             Ok(Event::Cmd(Cmd::Quit)) => {
                                 quit_requested = true;
@@ -775,7 +822,7 @@ fn run_core_loop(
                         }
                     },
                     |text| {
-                        panels::show_preview(text.to_owned());
+                        panels::show_preview(if selected.is_some() { format!("Source · {text}") } else { text.to_owned() });
                         panels::set_words(text.split_whitespace().count());
                     },
                     |peak| {
@@ -783,14 +830,33 @@ fn run_core_loop(
                     },
                 );
 
-                panels::hide_pill();
+                if switching.is_none() { panels::hide_pill(); }
                 panels::hide_preview();
                 tray::set_active(false);
+
+                if let Some(request) = switching {
+                    if let Some(selection) = selected { selection.session.retire(); }
+                    queued.extend(deferred);
+                    queued.push_back(Event::Ptt(Ptt::Switch(request)));
+                    continue;
+                }
 
                 if quit_requested {
                     break;
                 }
 
+                if let Ok(result) = &utterance
+                    && (selected.is_none() && result.end != End::Cancelled
+                        || !args.dry_run && result.end == End::Released && !result.text.trim().is_empty())
+                    && app.cfg.start_pack.as_deref() != Some(result.pack.as_str())
+                {
+                    app.cfg.start_pack = Some(result.pack.clone());
+                    app.persisted_cfg.start_pack = app.cfg.start_pack.clone();
+                    app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
+                    if let Err(error) = config::save(&app.persisted_cfg) {
+                        show_alert("Settings not saved", &error, true);
+                    }
+                }
                 match utterance {
                     Ok(u) if u.end == End::Cancelled => {
                         sound::play(Cue::Cancel, app.cfg.sound_cues);
@@ -802,17 +868,22 @@ fn run_core_loop(
                             detector.is_some(),
                         );
                     }
+                    Ok(utterance) if selected.is_some() => {
+                        if utterance.end != End::Released { hotkey::notify_session_ended(); }
+                        match translations.start(selected.unwrap(), utterance, target, &app.cfg, &app.tx, args.dry_run) {
+                            Ok(()) => {
+                                panels::show_preview("Translating… · Esc to cancel".into());
+                                publish(&pools, &app, "Translating…", "Esc to cancel", detector.is_some());
+                            }
+                            Err(error) => {
+                                sound::play(Cue::Cancel, app.cfg.sound_cues);
+                                publish(&pools, &app, "Translation stopped", &error, detector.is_some());
+                            }
+                        }
+                    }
                     Ok(u) => {
                         if matches!(u.end, End::Capped | End::DeviceLost) {
                             hotkey::notify_session_ended();
-                        }
-                        if app.cfg.start_pack.as_deref() != Some(u.pack.as_str()) {
-                            app.cfg.start_pack = Some(u.pack.clone());
-                            app.persisted_cfg.start_pack = Some(u.pack.clone());
-                            app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
-                            if let Err(error) = config::save(&app.persisted_cfg) {
-                                show_alert("Settings not saved", &error, true);
-                            }
                         }
                         let (detail, typed, final_text, style, ai_note) =
                             process_and_deliver(&u, session_id, &target, args.dry_run, &app.cfg);
@@ -824,8 +895,7 @@ fn run_core_loop(
                         }
 
                         // Persist only non-empty, non-dry-run, non-protected utterances.
-                        let is_protected = detail.contains("Secure Event Input");
-                        if !args.dry_run && !is_protected && !final_text.trim().is_empty() {
+                        if !args.dry_run && !final_text.trim().is_empty() && target.allows_history() {
                             let note = if let Some(n) = ai_note {
                                 n
                             } else if !typed {
@@ -864,8 +934,9 @@ fn run_core_loop(
                     }
                 }
 
-                queued.extend(deferred.into_iter().rev());
-                if args.once {
+                if !translations.busy() && let Some(selection) = selected { selection.session.retire(); }
+                queued.extend(deferred);
+                if args.once && !translations.busy() {
                     break;
                 }
             }
@@ -934,18 +1005,47 @@ fn run_core_loop(
                     publish(&pools, &app, "Ready", "AI connection test failed", detector.is_some());
                 }
             },
+            Event::DevicesLoaded(devices) => {
+                app.devices = devices;
+                publish(&pools, &app, if hook.is_some() { "Ready" } else { "Permissions needed" }, &format!("Hold {} and speak", app.chord.describe()), detector.is_some());
+            }
             Event::Cmd(cmd) => match cmd {
+                Cmd::RetryTranslation => {
+                    match translations.retry(&app.cfg, &app.tx) {
+                        Ok(()) => {
+                            panels::show_preview("Translating… · Esc to cancel".into());
+                            publish(&pools, &app, "Translating…", "Esc to cancel", detector.is_some());
+                        }
+                        Err(error) => publish(&pools, &app, "Could not retry", &error, detector.is_some()),
+                    }
+                }
+                Cmd::SaveTranslations(id, next) => {
+                    let result = translation::save(next, &mut app.cfg, &mut app.persisted_cfg);
+                    home::profiles_saved(id, result.clone());
+                    match result {
+                        Ok(()) => {
+                            if translations.busy() { panels::hide_preview(); }
+                            translations.reset();
+                            publish(&pools, &app, "Ready", "Translation profiles saved", detector.is_some());
+                        }
+                        Err(error) => publish(&pools, &app, "Not saved", &error, detector.is_some()),
+                    }
+                }
                 Cmd::Quit => break,
                 Cmd::OpenHome => home::show(app.tx.clone()),
-                Cmd::OpenHistory => home::open_tab(app.tx.clone(), 1),
-                Cmd::OpenLanguages => home::open_tab(app.tx.clone(), 4),
-                Cmd::OpenSettings => open_settings_window(&app, false),
-                Cmd::OpenAiSettings => home::open_tab(app.tx.clone(), 3),
+                Cmd::OpenHistory => home::open_tab(app.tx.clone(), home::TAB_HISTORY),
+                Cmd::OpenLanguages => home::open_tab(app.tx.clone(), home::TAB_LANGUAGES),
+                Cmd::OpenSettings => {
+                    spawn_device_refresh(&app.tx);
+                    home::open_tab(app.tx.clone(), home::TAB_SETTINGS);
+                }
+                Cmd::OpenAiSettings => home::open_ai_subtab(app.tx.clone(), 0),
+                Cmd::OpenTranslations => home::open_ai_subtab(app.tx.clone(), 1),
                 Cmd::RecheckPermissions => {
                     if hook.is_none() {
                         hook = try_start_hook(app.chord, app.cfg.hands_free_double_tap, &hook_tx);
                     }
-                    settings::refresh_permissions();
+                    home::refresh_permissions();
                     let status = if hook.is_some() { "Ready" } else { "Permissions needed" };
                     let detail = if hook.is_some() {
                         format!("Hold {} and speak", app.chord.describe())
@@ -1082,6 +1182,74 @@ fn run_core_loop(
                     persist_settings!();
                     publish(&pools, &app, "Ready", &format!("Theme: {}", theme.label()), detector.is_some());
                 }
+                Cmd::SetActiveIconColor(color) => {
+                    let norm = config::normalize_active_icon_color(&color);
+                    app.cfg.active_icon_color = norm.clone();
+                    app.persisted_cfg.active_icon_color = norm.clone();
+                    tray::set_active_color(&norm);
+                    persist_settings!();
+                    let label = config::ACTIVE_ICON_PRESETS
+                        .iter()
+                        .find(|(_, v, _)| v.eq_ignore_ascii_case(&norm))
+                        .map(|(l, _, _)| *l)
+                        .unwrap_or(&norm);
+                    publish(
+                        &pools,
+                        &app,
+                        "Ready",
+                        &format!("Active icon color: {label}"),
+                        detector.is_some(),
+                    );
+                }
+                Cmd::SetMicrophone(device) => {
+                    let candidate = Config { device: device.clone(), ..app.persisted_cfg.clone() };
+                    if let Err(error) = config::save(&candidate) {
+                        show_alert("Microphone not saved", &error, true);
+                        publish(&pools, &app, "Not saved", &error, detector.is_some());
+                        continue;
+                    }
+                    app.persisted_cfg = candidate;
+                    app.cfg.device = device.clone();
+                    app.ptt_cfg.device = device;
+                    publish(&pools, &app, "Ready", "Microphone saved", detector.is_some());
+                }
+                Cmd::SetShortcutAndDevice { chord: next_chord, device: next_device } => {
+                    match Chord::parse(&next_chord).and_then(|parsed| {
+                        if parsed != app.chord {
+                            app.cfg.translation.bindings(&next_chord)?;
+                        }
+                        Ok(parsed)
+                    }) {
+                        Ok(parsed) => {
+                            let changed = parsed != app.chord;
+                            let saved = parsed.config_string();
+                            let candidate = app.persisted_cfg.with_shortcut(saved.clone(), next_device.clone());
+                            if let Err(error) = config::save(&candidate) {
+                                show_alert("Shortcut not saved", &error, true);
+                                continue;
+                            }
+                            app.persisted_cfg = candidate;
+                            hotkey::set_chord(parsed);
+                            app.chord = parsed;
+                            app.cfg.chord = saved;
+                            if changed && let Err(error) = translation::configure(&mut app.cfg) {
+                                show_alert("Translation profiles", &error, true);
+                            }
+                            app.cfg.device = next_device.clone();
+                            app.ptt_cfg.device = next_device;
+                            tray::set_tooltip(format!("Walkie — hold {}", parsed.describe()));
+                            let detail = if hook.is_some() {
+                                format!("Hold {} and speak", app.chord.describe())
+                            } else {
+                                String::from("Grant Accessibility in Settings to arm your global shortcut")
+                            };
+                            publish(&pools, &app, if hook.is_some() { "Ready" } else { "Permissions needed" }, &detail, detector.is_some());
+                        }
+                        Err(e) => {
+                            show_alert("Shortcut not saved", &e, true);
+                        }
+                    }
+                }
                 Cmd::SetDeliveryMode(mode) => {
                     app.cfg.delivery_mode = mode;
                     app.persisted_cfg.delivery_mode = mode;
@@ -1111,6 +1279,8 @@ fn run_core_loop(
                         continue;
                     }
                     app.cfg.ai_polish = app.persisted_cfg.ai_polish.clone();
+                    if translations.busy() { panels::hide_preview(); }
+                    translations.reset();
                     app.ai_test_status = Some(if clear_api_key {
                         String::from("✓ Saved (API key cleared)")
                     } else if api_key_update.as_deref().is_some_and(|k| !k.trim().is_empty()) {
@@ -1174,13 +1344,20 @@ fn run_core_loop(
                     publish(&pools, &app, "Ready", "Login setting updated", detector.is_some());
                 }
                 Cmd::ApplySettings(next) => {
-                    match Chord::parse(&next.chord) {
+                    match Chord::parse(&next.chord).and_then(|parsed| {
+                        if parsed != app.chord { app.cfg.translation.bindings(&next.chord)?; }
+                        Ok(parsed)
+                    }) {
                         Ok(parsed) => {
+                            let changed = parsed != app.chord;
                             hotkey::set_chord(parsed);
                             app.chord = parsed;
                             let saved = parsed.config_string();
                             app.cfg.chord = saved.clone();
                             app.persisted_cfg.chord = saved;
+                            if changed && let Err(error) = translation::configure(&mut app.cfg) {
+                                show_alert("Translation profiles", &error, true);
+                            }
                             app.persisted_cfg.onboarding_done = true;
                             tray::set_tooltip(format!("Walkie — hold {}", parsed.describe()));
                         }
@@ -1290,20 +1467,13 @@ fn try_start_hook(chord: Chord, hands_free: bool, tx: &Sender<Ptt>) -> Option<Ho
     hotkey::spawn(chord, hands_free, tx.clone()).ok()
 }
 
-fn open_settings_window(app: &CoreApp, onboarding: bool) {
-    let values = Settings {
-        device: app.cfg.device.clone(),
-        chord: app.cfg.chord.clone(),
-        live: app.live,
-        autostart: autostart::is_enabled(),
-        hands_free_double_tap: app.cfg.hands_free_double_tap,
-        delivery_mode: app.cfg.delivery_mode,
-        sound_cues: app.cfg.sound_cues,
-        latinize_english_terms: app.cfg.latinize_english_terms,
-        ai_polish: None,
-    };
-    let devices = capture::devices().unwrap_or_default();
-    settings::open(app.tx.clone(), values, devices, onboarding);
+fn spawn_device_refresh(tx: &Sender<Event>) {
+    let worker = tx.clone();
+    let _ = thread::Builder::new().name(String::from("walkie-devices")).spawn(move || {
+        if let Ok(list) = capture::devices() {
+            let _ = worker.send(Event::DevicesLoaded(list));
+        }
+    });
 }
 
 fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: bool) {
@@ -1321,7 +1491,7 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
             ok: e.ok,
         })
         .collect();
-    let devices = capture::devices().unwrap_or_default();
+    let devices = app.devices.clone();
     let view = View {
         status: status.to_owned(),
         detail: detail.to_owned(),
@@ -1344,11 +1514,14 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
         custom_vocab: app.cfg.custom_vocab.clone(),
         snippets: app.cfg.snippets.clone(),
         styles: app.cfg.styles.clone(),
+        translation: app.cfg.translation.clone(),
+        translation_enabled: app.cfg.translation.enabled,
         ai_polish: app.cfg.ai_polish.clone(),
         ai_has_saved_key: crate::secret::has_ai_api_key(&app.cfg.ai_polish),
         ai_test_status: app.ai_test_status.clone(),
         lang_mode: app.cfg.lang_mode.clone(),
         theme: app.cfg.theme,
+        active_icon_color: app.cfg.active_icon_color.clone(),
         delivery_mode: app.cfg.delivery_mode,
         hands_free_double_tap: app.cfg.hands_free_double_tap,
         sound_cues: app.cfg.sound_cues,
@@ -1393,14 +1566,26 @@ fn process_and_deliver(
     let final_clean = if !dry_run && ai_polish::should_run(&cfg.ai_polish, style) {
         if let Err(reason) = inject::validate_target(target, 0) {
             return (
-                format!("{} — could not type: {reason} (saved in History for Copy)", langs::label(&u.lang)),
+                format!("{} — could not type: {reason}", langs::label(&u.lang)),
                 false,
                 offline,
                 style,
                 Some(reason),
             );
         }
-        match ai_polish::polish_bounded(session_id, &offline, style, target.category, &cfg.ai_polish) {
+        let ai_opts = PolishOptions {
+            latinize_english_terms: false,
+            ..opts
+        };
+        let ai_input = polish::apply_offline(&u.text, &ai_opts);
+        match ai_polish::polish_bounded(
+            session_id,
+            &ai_input,
+            style,
+            target.category,
+            cfg.latinize_english_terms,
+            &cfg.ai_polish,
+        ) {
             Ok(polished) => polished,
             Err(reason) => {
                 ai_note = Some(reason);
@@ -1435,7 +1620,7 @@ fn process_and_deliver(
             )
         }
         Err(e) => (
-            format!("{} — could not type: {e} (saved in History for Copy)", langs::label(&u.lang)),
+            format!("{} — could not type: {e}", langs::label(&u.lang)),
             false,
             final_clean,
             style,

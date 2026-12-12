@@ -69,13 +69,13 @@ xattr -cr /Applications/Walkie.app
 </details>
 
 <details dir="rtl">
-<summary><strong>ویرایشگر اختیاری هوش مصنوعی (Custom API / Ollama)</strong></summary>
-
-**ارتقا به نسخهٔ ۰٫۲٫۵:** اگر قبلاً کلید API ذخیره کرده‌اید، آن را یک بار دیگر برای سرویس و آدرس موردنظر وارد کنید. واکی دیگر کلید ذخیره‌شده را برای سرویس یا آدرس دیگری نمی‌فرستد.
+<summary><strong>ویرایش و ترجمهٔ زنده با هوش مصنوعی (اختیاری · Custom API / Ollama)</strong></summary>
 
 به‌صورت پیش‌فرض **کاملاً خاموش** است و موتور آفلاین <code dir="ltr">Clean</code> بدون اینترنت نیم‌فاصله‌ها و اصطلاحات فنی (<code dir="ltr">GitHub</code>، <code dir="ltr">Opus</code>، <code dir="ltr">PR</code> و…) را اصلاح می‌کند.
 
-در صورت نیاز به بازنویسی رسمی (<code dir="ltr">Formal</code>)، از تب **AI Polish** می‌توانید هر **Base URL** سازگار با OpenAI (مثل OpenAI، OpenRouter، DeepSeek، Groq یا سرور محلی **Ollama / LM Studio**) را وصل کنید و با **Test Connection** تست بگیرید. کلید API هرگز در <code dir="ltr">config.json</code> ذخیره نمی‌شود و سقف انتظار هر درخواست ۳٫۵ ثانیه با بازگشت خودکار به خروجی آفلاین است.
+- **اتصال و بازنویسی (<code dir="ltr">AI & Translate → Provider & Polish</code>):** آدرس سرویس (OpenAI-compatible یا Ollama) و مدل را وارد و با **Test Connection** بررسی کنید. کلید API به‌صورت جداگانه برای هر سرویس و آدرس در فایل امن (<code dir="ltr">0600</code>) خارج از <code dir="ltr">config.json</code> ذخیره می‌شود. وقتی AI Polish روشن است، مدل مستقیماً اصطلاحات فنی انگلیسی را لاتین می‌کند و پک‌های ثابت فقط برای حالت آفلاین یا پشتیبان (بیش از ۸ ثانیه یا خطا) به کار می‌روند.
+- **ترجمهٔ زنده (<code dir="ltr">AI & Translate → Translation</code>):** مستقل از بازنویسی عادی است. پس از فعال‌سازی و **Save Profiles**، در مک <code dir="ltr">Fn+B</code> و در ویندوز <code dir="ltr">Ctrl+Alt+B</code> بزنید تا بین <code dir="ltr">DICT</code> (دیکتهٔ عادی) و پروفایل‌های <code dir="ltr">EN</code>، <code dir="ltr">PRO</code>، <code dir="ltr">DEV</code>، <code dir="ltr">AI</code>، <code dir="ltr">S</code> یا پروفایل‌های سفارشی (<code dir="ltr">C1</code>) جابه‌جا شوید. سپس مثل همیشه کلید دیکته (<code dir="ltr">Fn</code>) را نگه دارید؛ فقط متن برای اصلاح و ترجمه فرستاده می‌شود (نه صدا) و نتیجهٔ نهایی تایپ می‌شود.
+- **ایمنی و بازیابی:** با <code dir="ltr">Esc</code> درج متن لغو می‌شود؛ در فیلدهای رمز/محافظت‌شده متنی ارسال یا در تاریخچه ذخیره نمی‌شود. در صورت خطای سرویس، تا ۶۰ ثانیه می‌توانید از منوی برنامه **Retry Translation** را بزنید یا نتیجه را از **History** کپی کنید.
 
 </details>
 
@@ -106,7 +106,7 @@ xattr -cr /Applications/Walkie.app
 bash tools/fetch-models.sh
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
 cargo test --release --lib
-VERSION=v0.2.5 bash tools/bundle-macos.sh
+VERSION=v0.3.0 bash tools/bundle-macos.sh
 ```
 
 </div>

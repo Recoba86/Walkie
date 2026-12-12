@@ -14,6 +14,7 @@
 // - Full History split-pane inspector, Smart Text sub-tabs (Per-App Styles,
 //   Vocabulary & Packs, Voice Snippets), AI Polish, Languages, and Settings.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -32,19 +33,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics, HTCAPTION,
     IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
     SM_CYSCREEN, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_POPUP,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
 };
 
 use crate::ai_polish::{AiPolishConfig, AiProvider};
 use crate::app::{Cmd, Event, SmartRule};
-use crate::config::{DeliveryMode, ThemeMode};
+use crate::config::{self, DeliveryMode, ThemeMode};
 use crate::history::{self, HistoryEntry, WeeklyStats};
 use crate::langs;
+use crate::platform::hotkey::Chord;
 use crate::platform::icon;
 use crate::platform::surface::{Align, Canvas, Families, Font, fade};
 use crate::polish::{AppCategory, SnippetRule, StyleMap, VOCAB_PACKS, VocabRule, WritingStyle};
+use crate::translation::{self, TranslationConfig};
 
 const CLASS_NAME: &str = "Walkie.Home";
 
@@ -54,6 +57,17 @@ const WM_HOME_QUIT: u32 = WM_APP + 2;
 const WM_HOME_OPEN: u32 = WM_APP + 3;
 const WM_HOME_SHOW: u32 = WM_APP + 4;
 const WM_HOME_HIDE: u32 = WM_APP + 5;
+const WM_HOME_PROF_ASYNC: u32 = WM_APP + 6;
+
+const WIN_SHORTCUT_PRESETS: &[(&str, &str)] = &[
+    ("Ctrl+Alt+D", "ctrl+alt+d"),
+    ("Fn", "fn"),
+    ("RightCtrl", "rightctrl"),
+    ("RightAlt", "rightalt"),
+    ("F9", "f9"),
+    ("Mouse4", "mouse4"),
+    ("Mouse5", "mouse5"),
+];
 
 const CARD_W: i32 = 960;
 const CARD_H: i32 = 656;
@@ -177,6 +191,9 @@ pub struct View {
     pub sound_cues: bool,
     pub delivery_mode: DeliveryMode,
     pub theme: ThemeMode,
+    pub active_icon_color: String,
+    pub device: Option<String>,
+    pub devices: Vec<String>,
     pub autostart: bool,
     pub detecting: bool,
     pub installed: Vec<String>,
@@ -196,6 +213,8 @@ pub struct View {
     pub default_style: WritingStyle,
     pub lang_mode: String,
     pub ai_polish: AiPolishConfig,
+    pub translation: TranslationConfig,
+    pub translation_enabled: bool,
     pub ai_has_saved_key: bool,
     pub ai_test_status: Option<String>,
     pub update_status: Option<String>,
@@ -221,6 +240,9 @@ impl Default for View {
             sound_cues: true,
             delivery_mode: DeliveryMode::DirectType,
             theme: ThemeMode::System,
+            active_icon_color: String::from("system"),
+            device: None,
+            devices: Vec::new(),
             autostart: false,
             detecting: false,
             installed: Vec::new(),
@@ -240,6 +262,8 @@ impl Default for View {
             default_style: WritingStyle::Clean,
             lang_mode: String::from("auto"),
             ai_polish: AiPolishConfig::default(),
+            translation: TranslationConfig::default(),
+            translation_enabled: false,
             ai_has_saved_key: false,
             ai_test_status: None,
             update_status: None,
@@ -276,6 +300,34 @@ impl View {
 
 static VIEW: OnceLock<Mutex<View>> = OnceLock::new();
 static HWND_SLOT: AtomicIsize = AtomicIsize::new(0);
+static PROF_ASYNC: Mutex<VecDeque<ProfAsync>> = Mutex::new(VecDeque::new());
+
+enum ProfAsync {
+    Saved { id: u64, result: Result<(), String> },
+    Tested { rev: u64, result: Result<String, String> },
+}
+
+pub fn profiles_saved(id: u64, result: Result<(), String>) {
+    post_profile_result(ProfAsync::Saved { id, result });
+}
+
+fn post_profile_result(result: ProfAsync) {
+    PROF_ASYNC.lock().unwrap_or_else(|error| error.into_inner()).push_back(result);
+    let hwnd = HWND_SLOT.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd as HWND, WM_HOME_PROF_ASYNC, 0, 0) };
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sample_completion_cannot_overwrite_save_acknowledgement() {
+    profiles_saved(42, Ok(()));
+    post_profile_result(ProfAsync::Tested { rev: 7, result: Ok("The test failed.".into()) });
+    let mut results = PROF_ASYNC.lock().unwrap();
+    assert!(matches!(results.pop_front(), Some(ProfAsync::Saved { id: 42, result: Ok(()) })));
+    assert!(matches!(results.pop_front(), Some(ProfAsync::Tested { rev: 7, result: Ok(_) })));
+}
 
 fn view_slot() -> &'static Mutex<View> {
     VIEW.get_or_init(|| Mutex::new(View::default()))
@@ -319,6 +371,20 @@ pub fn open_history() {
     let hwnd = HWND_SLOT.load(Ordering::Relaxed);
     if hwnd != 0 {
         unsafe { PostMessageW(hwnd as HWND, WM_HOME_OPEN, Page::History.index(), 0) };
+    }
+}
+
+pub fn open_profiles() {
+    let hwnd = HWND_SLOT.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd as HWND, WM_HOME_OPEN, Page::Ai.index(), 1) };
+    }
+}
+
+pub fn open_settings() {
+    let hwnd = HWND_SLOT.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd as HWND, WM_HOME_OPEN, Page::Settings.index(), 0) };
     }
 }
 
@@ -431,11 +497,21 @@ impl Page {
             Page::Studio => "Studio",
             Page::History => "History",
             Page::Smart => "Smart Text",
-            Page::Ai => "AI Polish",
+            Page::Ai => "AI & Translate",
             Page::Languages => "Languages",
             Page::Settings => "Settings",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditField {
+    SetChord,
+    ProfCycle,
+    ProfName,
+    ProfTarget,
+    ProfShortcut,
+    ProfInstruction,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -468,16 +544,37 @@ enum Zone {
     AddRule(SmartRule),
     RemoveVocab(usize),
     RemoveSnippet(usize),
-    // AI Polish
+    // AI & Translate (2 subtabs: Provider & Polish | Translation)
+    AiSubtab(usize),
     AiConfigure,
     AiTest,
     AiToggle,
     AiEnhanceClean,
+    // Profiles (inline)
+    ProfEnable,
+    ProfRemember,
+    ProfCycleTimeout,
+    ProfSelectPrev,
+    ProfSelectNext,
+    ProfMoveUp,
+    ProfMoveDown,
+    ProfAdd,
+    ProfReset,
+    ProfActive,
+    ProfInCycle,
+    ProfClearShortcut,
+    ProfTest,
+    ProfSave,
+    Edit(EditField),
     // Languages
     CycleLangMode,
     DownloadPack(usize),
     RemovePack(usize),
-    // Settings
+    // Settings (inline)
+    SetPresetCycle,
+    SetApplyShortcut,
+    SetMicCycle,
+    SetIconColor(usize),
     Autostart,
     DeliveryMode(usize),
     Theme(usize),
@@ -499,6 +596,7 @@ struct Model {
     fonts: Fonts,
     page: Page,
     smart_subtab: usize,
+    ai_subtab: usize,
     hist_category: usize,
     selected_history_id: Option<u64>,
     scroll_history: i32,
@@ -508,6 +606,18 @@ struct Model {
     hover: Option<Zone>,
     pressed: Option<Zone>,
     tracking: bool,
+    // Inline editing & profile draft state
+    focus: Option<EditField>,
+    chord_draft: String,
+    chord_loaded: Option<String>,
+    chord_hint: Option<String>,
+    prof_draft: Option<TranslationConfig>,
+    prof_index: usize,
+    prof_dirty: bool,
+    prof_saving: Option<(u64, TranslationConfig)>,
+    prof_test_rev: u64,
+    prof_status: String,
+    prof_status_ok: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -557,8 +667,8 @@ fn rect(dpi: i32, l: i32, t: i32, r: i32, b: i32) -> RECT {
 }
 
 fn nav_tab_rect(dpi: i32, page: Page) -> RECT {
-    let x = 186 + page.index() as i32 * 88;
-    rect(dpi, x, 0, x + 84, HEADER_H)
+    let x = 180 + page.index() as i32 * 91;
+    rect(dpi, x, 0, x + 88, HEADER_H)
 }
 
 fn seg_item_rect(dpi: i32, l: i32, t: i32, w: i32, h: i32, count: usize, idx: usize) -> RECT {
@@ -749,8 +859,8 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                             rect(dpi, cx + col_w - 58, cy + 18, cx + col_w - 16, cy + 40),
                         ));
                     }
-                    out.push((Zone::AddRule(SmartRule::Vocabulary), rect(dpi, x0 + pw - 106, sy + 216, x0 + pw, sy + 244)));
-                    let list_top = sy + 248;
+                    out.push((Zone::AddRule(SmartRule::Vocabulary), rect(dpi, x0 + pw - 106, sy + 236, x0 + pw, sy + 264)));
+                    let list_top = sy + 268;
                     let list_bot = y0 + ph;
                     for i in 0..view.custom_vocab.len() {
                         let ry = list_top - m.scroll_vocab + (i as i32) * 40;
@@ -781,10 +891,43 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
             }
         }
         Page::Ai => {
-            out.push((Zone::AiConfigure, rect(dpi, x0 + 16, y0 + 292, x0 + 228, y0 + 324)));
-            out.push((Zone::AiTest, rect(dpi, x0 + 238, y0 + 292, x0 + 392, y0 + 324)));
-            out.push((Zone::AiToggle, rect(dpi, x0 + pw - 58, y0 + 372, x0 + pw - 16, y0 + 394)));
-            out.push((Zone::AiEnhanceClean, rect(dpi, x0 + pw - 58, y0 + 412, x0 + pw - 16, y0 + 434)));
+            for i in 0..2 {
+                out.push((Zone::AiSubtab(i), seg_item_rect(dpi, x0 + 212, y0, 296, 30, 2, i)));
+            }
+            let sy = y0 + 38;
+            if m.ai_subtab == 0 {
+                out.push((Zone::AiConfigure, rect(dpi, x0 + 16, sy + 256, x0 + 228, sy + 288)));
+                out.push((Zone::AiTest, rect(dpi, x0 + 238, sy + 256, x0 + 392, sy + 288)));
+                out.push((Zone::AiToggle, rect(dpi, x0 + pw - 58, sy + 354, x0 + pw - 16, sy + 376)));
+                out.push((Zone::AiEnhanceClean, rect(dpi, x0 + pw - 58, sy + 386, x0 + pw - 16, sy + 408)));
+                out.push((Zone::Latinize, rect(dpi, x0 + pw - 58, sy + 418, x0 + pw - 16, sy + 440)));
+            } else {
+                out.push((Zone::ProfTest, rect(dpi, x0 + pw - 264, sy, x0 + pw - 140, sy + 28)));
+                out.push((Zone::ProfSave, rect(dpi, x0 + pw - 130, sy, x0 + pw, sy + 28)));
+                let c1 = sy + 38;
+                out.push((Zone::ProfEnable, rect(dpi, x0 + 394, c1 + 34, x0 + 436, c1 + 56)));
+                out.push((Zone::ProfRemember, rect(dpi, x0 + pw - 58, c1 + 34, x0 + pw - 16, c1 + 56)));
+                out.push((Zone::Edit(EditField::ProfCycle), rect(dpi, x0 + 124, c1 + 70, x0 + 266, c1 + 96)));
+                out.push((Zone::ProfCycleTimeout, rect(dpi, x0 + 350, c1 + 70, x0 + 434, c1 + 96)));
+                let lw = 348;
+                let rx = x0 + lw + 14;
+                let rw = pw - lw - 14;
+                let mid = sy + 156;
+                out.push((Zone::ProfSelectPrev, rect(dpi, x0 + 16, mid + 32, x0 + 52, mid + 58)));
+                out.push((Zone::ProfSelectNext, rect(dpi, x0 + lw - 52, mid + 32, x0 + lw - 16, mid + 58)));
+                let hw = (lw - 42) / 2;
+                out.push((Zone::ProfMoveUp, rect(dpi, x0 + 16, mid + 68, x0 + 16 + hw, mid + 94)));
+                out.push((Zone::ProfMoveDown, rect(dpi, x0 + 26 + hw, mid + 68, x0 + lw - 16, mid + 94)));
+                out.push((Zone::ProfAdd, rect(dpi, x0 + 16, mid + 102, x0 + 16 + hw, mid + 128)));
+                out.push((Zone::ProfReset, rect(dpi, x0 + 26 + hw, mid + 102, x0 + lw - 16, mid + 128)));
+                out.push((Zone::ProfActive, rect(dpi, rx + 216, mid + 34, rx + 258, mid + 56)));
+                out.push((Zone::ProfInCycle, rect(dpi, rx + rw - 58, mid + 34, rx + rw - 16, mid + 56)));
+                out.push((Zone::Edit(EditField::ProfName), rect(dpi, rx + 130, mid + 72, rx + rw - 16, mid + 98)));
+                out.push((Zone::Edit(EditField::ProfTarget), rect(dpi, rx + 130, mid + 106, rx + rw - 16, mid + 132)));
+                out.push((Zone::Edit(EditField::ProfShortcut), rect(dpi, rx + 130, mid + 140, rx + rw - 94, mid + 166)));
+                out.push((Zone::ProfClearShortcut, rect(dpi, rx + rw - 86, mid + 140, rx + rw - 16, mid + 166)));
+                out.push((Zone::Edit(EditField::ProfInstruction), rect(dpi, rx + 130, mid + 174, rx + rw - 16, mid + 276)));
+            }
         }
         Page::Languages => {
             out.push((Zone::CycleLangMode, rect(dpi, x0 + pw - 236, y0, x0 + pw, y0 + 30)));
@@ -818,29 +961,41 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
         }
         Page::Settings => {
             out.push((Zone::Quit, rect(dpi, x0 + pw - 108, y0, x0 + pw, y0 + 28)));
-            // Card 1: Shortcut & Mic
-            out.push((Zone::OpenSettingsDlg, rect(dpi, x0 + pw - 246, y0 + 78, x0 + pw - 16, y0 + 110)));
+            // Card 1: Shortcut & Mic (inline!)
+            let c1 = y0 + 38;
+            out.push((Zone::Edit(EditField::SetChord), rect(dpi, x0 + 124, c1 + 36, x0 + 332, c1 + 64)));
+            out.push((Zone::SetPresetCycle, rect(dpi, x0 + 340, c1 + 36, x0 + 454, c1 + 64)));
+            out.push((Zone::SetApplyShortcut, rect(dpi, x0 + 462, c1 + 36, x0 + 542, c1 + 64)));
+            out.push((Zone::SetMicCycle, rect(dpi, x0 + 646, c1 + 36, x0 + pw - 16, c1 + 64)));
             // Card 2: Dictation & Delivery
-            let c2 = y0 + 138;
-            out.push((Zone::HandsFree, rect(dpi, x0 + pw - 58, c2 + 44, x0 + pw - 16, c2 + 66)));
-            out.push((Zone::SoundCues, rect(dpi, x0 + pw - 58, c2 + 80, x0 + pw - 16, c2 + 102)));
-            out.push((Zone::Live, rect(dpi, x0 + pw - 58, c2 + 116, x0 + pw - 16, c2 + 138)));
+            let c2 = y0 + 140;
+            out.push((Zone::HandsFree, rect(dpi, x0 + pw - 58, c2 + 40, x0 + pw - 16, c2 + 62)));
+            out.push((Zone::SoundCues, rect(dpi, x0 + pw - 58, c2 + 74, x0 + pw - 16, c2 + 96)));
+            out.push((Zone::Live, rect(dpi, x0 + pw - 58, c2 + 108, x0 + pw - 16, c2 + 130)));
             for i in 0..2 {
                 out.push((
                     Zone::DeliveryMode(i),
-                    seg_item_rect(dpi, x0 + pw - 336, c2 + 150, 320, 30, 2, i),
+                    seg_item_rect(dpi, x0 + pw - 336, c2 + 142, 320, 28, 2, i),
                 ));
             }
-            // Card 3: Appearance & Updates
-            let c3 = y0 + 342;
-            out.push((Zone::Autostart, rect(dpi, x0 + pw - 58, c3 + 44, x0 + pw - 16, c3 + 66)));
+            // Card 3: Appearance, Active Tray Icon Color & Updates
+            let c3 = y0 + 330;
+            out.push((Zone::Autostart, rect(dpi, x0 + pw - 58, c3 + 38, x0 + pw - 16, c3 + 60)));
             for i in 0..3 {
                 out.push((
                     Zone::Theme(i),
-                    seg_item_rect(dpi, x0 + pw - 276, c3 + 80, 260, 30, 3, i),
+                    seg_item_rect(dpi, x0 + pw - 276, c3 + 72, 260, 28, 3, i),
                 ));
             }
-            out.push((Zone::CheckUpdates, rect(dpi, x0 + 16, c3 + 124, x0 + 172, c3 + 154)));
+            let sw_count = config::ACTIVE_ICON_PRESETS.len() as i32;
+            let sw_gap = 6;
+            let sw_start = 186;
+            let sw_w = (pw - sw_start - 16 - (sw_count - 1) * sw_gap) / sw_count;
+            for i in 0..config::ACTIVE_ICON_PRESETS.len() {
+                let sx = x0 + sw_start + (i as i32) * (sw_w + sw_gap);
+                out.push((Zone::SetIconColor(i), rect(dpi, sx, c3 + 112, sx + sw_w, c3 + 140)));
+            }
+            out.push((Zone::CheckUpdates, rect(dpi, x0 + 16, c3 + 154, x0 + 172, c3 + 182)));
         }
     }
     out
@@ -926,6 +1081,7 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
             fonts: Fonts::new(&families, dpi),
             page: Page::Studio,
             smart_subtab: 0,
+            ai_subtab: 0,
             hist_category: 0,
             selected_history_id: None,
             scroll_history: 0,
@@ -935,6 +1091,17 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
             hover: None,
             pressed: None,
             tracking: false,
+            focus: None,
+            chord_draft: String::new(),
+            chord_loaded: None,
+            chord_hint: None,
+            prof_draft: None,
+            prof_index: 0,
+            prof_dirty: false,
+            prof_saving: None,
+            prof_test_rev: 0,
+            prof_status: String::from("Click any field to edit inline, then Save Profiles."),
+            prof_status_ok: None,
         });
         let raw = Box::into_raw(model);
         windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -997,6 +1164,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let m = unsafe { &mut *raw };
                 let limit = {
                     let view = lock_view();
+                    sync_model_from_view(m, &view);
                     max_scroll_for(m, &view)
                 };
                 match m.page {
@@ -1010,6 +1178,102 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             unsafe { redraw(hwnd) };
+            0
+        }
+        WM_HOME_PROF_ASYNC => {
+            if !raw.is_null() {
+                let m = unsafe { &mut *raw };
+                let results = std::mem::take(&mut *PROF_ASYNC.lock().unwrap_or_else(|error| error.into_inner()));
+                for msg_item in results {
+                    match msg_item {
+                        ProfAsync::Saved { id, result } => {
+                            if matches!(&m.prof_saving, Some((pending, _)) if *pending == id) {
+                                let (_, snapshot) = m.prof_saving.take().unwrap();
+                                match result {
+                                    Err(error) => {
+                                        m.prof_status = error;
+                                        m.prof_status_ok = Some(false);
+                                    }
+                                    Ok(()) if m.prof_draft.as_ref() == Some(&snapshot) => {
+                                        m.prof_dirty = false;
+                                        m.prof_status = String::from("✓ Translation profiles saved.");
+                                        m.prof_status_ok = Some(true);
+                                    }
+                                    Ok(()) => {
+                                        m.prof_status = String::from("Saved. Newer edits have not been saved.");
+                                        m.prof_status_ok = None;
+                                    }
+                                }
+                            }
+                        }
+                        ProfAsync::Tested { rev, result } => {
+                            if m.prof_test_rev == rev {
+                                m.prof_status_ok = Some(result.is_ok());
+                                m.prof_status = result.unwrap_or_else(|error| error);
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe { redraw(hwnd) };
+            0
+        }
+        WM_KEYDOWN => {
+            if !raw.is_null() {
+                let m = unsafe { &mut *raw };
+                let vk = wparam as u32;
+                if let Some(field) = m.focus {
+                    let changed = match vk {
+                        0x1B => { m.focus = None; true } // VK_ESCAPE
+                        0x0D => { // VK_RETURN
+                            if field == EditField::SetChord {
+                                apply_win_shortcut(m);
+                            }
+                            m.focus = None;
+                            true
+                        }
+                        0x08 => { // VK_BACK
+                            if let Some(target) = active_field_mut(m, field) {
+                                target.pop();
+                                if field != EditField::SetChord {
+                                    profile_edited(m);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if changed {
+                        unsafe { redraw(hwnd) };
+                    }
+                }
+            }
+            0
+        }
+        WM_CHAR => {
+            if !raw.is_null() {
+                let m = unsafe { &mut *raw };
+                if let Some(field) = m.focus
+                    && let Some(ch) = char::from_u32(wparam as u32)
+                    && !ch.is_control()
+                {
+                    let max_len = match field {
+                        EditField::ProfInstruction => 600,
+                        _ => 64,
+                    };
+                    if let Some(target) = active_field_mut(m, field)
+                        && target.chars().count() < max_len
+                    {
+                        target.push(ch);
+                        if field != EditField::SetChord {
+                            profile_edited(m);
+                        }
+                        unsafe { redraw(hwnd) };
+                    }
+                }
+            }
             0
         }
         WM_HOME_QUIT => {
@@ -1031,7 +1295,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_HOME_OPEN => {
             if !raw.is_null() {
-                unsafe { (*raw).page = Page::from_index(wparam) };
+                let m = unsafe { &mut *raw };
+                m.page = Page::from_index(wparam);
+                if m.page == Page::Ai {
+                    m.ai_subtab = (lparam as usize).min(1);
+                }
+                m.focus = None;
+                let view = lock_view();
+                sync_model_from_view(m, &view);
+                drop(view);
                 unsafe {
                     redraw(hwnd);
                     ShowWindow(hwnd, SW_SHOW);
@@ -1115,7 +1387,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return 0;
             }
             if hit.is_some() {
-                unsafe { SetCapture(hwnd) };
+                unsafe {
+                    SetFocus(hwnd);
+                    SetCapture(hwnd);
+                }
+            } else if !raw.is_null() {
+                unsafe { (*raw).focus = None };
             }
             unsafe { redraw(hwnd) };
             0
@@ -1221,17 +1498,125 @@ fn scroll_next(current: i32, wheel_delta: i32, limit: i32) -> i32 {
     (current - wheel_delta * WHEEL_STEP_DIP / 120).clamp(0, limit)
 }
 
+fn sync_model_from_view(m: &mut Model, view: &View) {
+    if crate::app::shortcut_changed(&mut m.chord_loaded, &view.chord) {
+        m.chord_draft = view.chord.clone();
+        m.chord_hint = None;
+    }
+    if !m.prof_dirty && m.prof_saving.is_none() {
+        let mut cfg = view.translation.clone();
+        if cfg.profiles.is_empty() {
+            cfg.profiles = TranslationConfig::default().profiles;
+        }
+        m.prof_index = m.prof_index.min(cfg.profiles.len().saturating_sub(1));
+        m.prof_draft = Some(cfg);
+    }
+}
+
+fn ensure_prof_draft(m: &mut Model) -> &mut TranslationConfig {
+    if m.prof_draft.is_none() {
+        let mut cfg = lock_view().translation.clone();
+        if cfg.profiles.is_empty() {
+            cfg.profiles = TranslationConfig::default().profiles;
+        }
+        m.prof_index = m.prof_index.min(cfg.profiles.len().saturating_sub(1));
+        m.prof_draft = Some(cfg);
+    }
+    m.prof_draft.as_mut().unwrap()
+}
+
+fn profile_edited(model: &mut Model) {
+    model.prof_dirty = true;
+    model.prof_test_rev = model.prof_test_rev.wrapping_add(1);
+    model.prof_status = String::from("Unsaved changes — click Save Profiles.");
+    model.prof_status_ok = None;
+}
+
+fn active_field_mut(m: &mut Model, field: EditField) -> Option<&mut String> {
+    if field == EditField::SetChord {
+        return Some(&mut m.chord_draft);
+    }
+    let idx = m.prof_index;
+    let cfg = ensure_prof_draft(m);
+    let clamped = idx.min(cfg.profiles.len().saturating_sub(1));
+    match field {
+        EditField::SetChord => None,
+        EditField::ProfCycle => Some(&mut cfg.cycle_shortcut),
+        EditField::ProfName => cfg.profiles.get_mut(clamped).map(|p| &mut p.name),
+        EditField::ProfTarget => cfg.profiles.get_mut(clamped).map(|p| &mut p.target),
+        EditField::ProfShortcut => cfg.profiles.get_mut(clamped).map(|p| &mut p.shortcut),
+        EditField::ProfInstruction => cfg.profiles.get_mut(clamped).map(|p| &mut p.instruction),
+    }
+}
+
+fn apply_win_shortcut(m: &mut Model) {
+    let text = m.chord_draft.trim().to_owned();
+    let device = lock_view().device.clone();
+    match Chord::parse(&text) {
+        Ok(parsed) => {
+            m.chord_draft = parsed.describe();
+            m.chord_hint = Some(format!("Requested shortcut: {}", parsed.describe()));
+            let _ = m.tx.send(Event::Cmd(Cmd::SetShortcutAndDevice {
+                chord: parsed.describe().to_lowercase(),
+                device,
+            }));
+        }
+        Err(e) => {
+            m.chord_hint = Some(e);
+        }
+    }
+}
+
+fn badge_for_profile(cfg: &TranslationConfig, index: usize) -> String {
+    let mut temp = cfg.clone();
+    temp.enabled = true;
+    if let Some(p) = temp.profiles.get_mut(index) {
+        p.enabled = true;
+        temp.active_id = Some(p.id.clone());
+    }
+    temp.badge()
+}
+
+fn rgb_cr((r, g, b): (u8, u8, u8)) -> u32 {
+    ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+}
+
 fn act(m: &mut Model, zone: Zone) -> bool {
     let send = |cmd: Cmd| {
         let _ = m.tx.send(Event::Cmd(cmd));
     };
+    if !matches!(zone, Zone::Edit(_)) {
+        m.focus = None;
+    }
     match zone {
         Zone::Close => return true,
-        Zone::Tab(page) => m.page = page,
+        Zone::Tab(page) => {
+            m.page = page;
+            let view = lock_view();
+            sync_model_from_view(m, &view);
+        }
         Zone::OpenHistoryTab => m.page = Page::History,
-        Zone::OpenAiTab => m.page = Page::Ai,
-        Zone::OpenSettingsDlg => send(Cmd::OpenSettings),
+        Zone::OpenAiTab => {
+            m.page = Page::Ai;
+            m.ai_subtab = 0;
+        }
+        Zone::AiSubtab(idx) => {
+            m.ai_subtab = idx.min(1);
+            let view = lock_view();
+            sync_model_from_view(m, &view);
+        }
+        Zone::OpenSettingsDlg => {
+            m.page = Page::Settings;
+            let view = lock_view();
+            sync_model_from_view(m, &view);
+        }
         Zone::AiConfigure => send(Cmd::OpenAiSettings),
+        Zone::Edit(field) => {
+            let view = lock_view();
+            sync_model_from_view(m, &view);
+            drop(view);
+            m.focus = Some(field);
+        }
         Zone::CopyLast => send(Cmd::CopyLast),
         Zone::Live => send(Cmd::ToggleLive),
         Zone::HandsFree => {
@@ -1379,6 +1764,157 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             };
             send(Cmd::SetTheme(theme));
         }
+        Zone::SetPresetCycle => {
+            let cur = m.chord_draft.trim().to_ascii_lowercase();
+            let pos = WIN_SHORTCUT_PRESETS
+                .iter()
+                .position(|(label, cfg)| label.eq_ignore_ascii_case(&cur) || cfg.eq_ignore_ascii_case(&cur));
+            let next = match pos {
+                Some(i) => (i + 1) % WIN_SHORTCUT_PRESETS.len(),
+                None => 0,
+            };
+            let (label, _) = WIN_SHORTCUT_PRESETS[next];
+            m.chord_draft = label.to_owned();
+            m.chord_hint = Some(format!("Selected {label} — click Apply to activate."));
+        }
+        Zone::SetApplyShortcut => apply_win_shortcut(m),
+        Zone::SetMicCycle => {
+            let view = lock_view().clone();
+            let mut choices: Vec<Option<String>> = vec![None];
+            for dev in &view.devices {
+                choices.push(Some(dev.clone()));
+            }
+            let pos = choices.iter().position(|d| *d == view.device).unwrap_or(0);
+            let next_dev = choices[(pos + 1) % choices.len()].clone();
+            send(Cmd::SetMicrophone(next_dev));
+        }
+        Zone::SetIconColor(idx) => {
+            if let Some((_, val, _)) = config::ACTIVE_ICON_PRESETS.get(idx) {
+                send(Cmd::SetActiveIconColor((*val).to_owned()));
+            }
+        }
+        Zone::ProfEnable => {
+            let cfg = ensure_prof_draft(m);
+            cfg.enabled = !cfg.enabled;
+            profile_edited(m);
+        }
+        Zone::ProfRemember => {
+            let cfg = ensure_prof_draft(m);
+            cfg.remember = !cfg.remember;
+            profile_edited(m);
+        }
+        Zone::ProfCycleTimeout => {
+            let cfg = ensure_prof_draft(m);
+            cfg.timeout_secs = match cfg.timeout_secs {
+                0..=10 => 15,
+                11..=15 => 30,
+                16..=30 => 60,
+                _ => 10,
+            };
+            profile_edited(m);
+        }
+        Zone::ProfSelectPrev | Zone::ProfSelectNext => {
+            let len = ensure_prof_draft(m).profiles.len().max(1);
+            let offset = if zone == Zone::ProfSelectPrev { len - 1 } else { 1 };
+            m.prof_index = (m.prof_index + offset) % len;
+            m.prof_test_rev = m.prof_test_rev.wrapping_add(1);
+            m.prof_status = String::from("Test Sample uses the saved provider. Nothing is pasted or saved to history.");
+            m.prof_status_ok = None;
+        }
+        Zone::ProfMoveUp => {
+            let idx = m.prof_index;
+            let next = ensure_prof_draft(m).move_profile(idx, -1);
+            m.prof_index = next;
+            profile_edited(m);
+        }
+        Zone::ProfMoveDown => {
+            let idx = m.prof_index;
+            let next = ensure_prof_draft(m).move_profile(idx, 1);
+            m.prof_index = next;
+            profile_edited(m);
+        }
+        Zone::ProfAdd => {
+            let next = ensure_prof_draft(m).add();
+            m.prof_index = next;
+            profile_edited(m);
+            m.prof_status = String::from("New profile added — click a field to edit, then Save.");
+            m.prof_status_ok = None;
+        }
+        Zone::ProfReset => {
+            let idx = m.prof_index;
+            let next = ensure_prof_draft(m).reset_or_delete(idx);
+            m.prof_index = next;
+            profile_edited(m);
+        }
+        Zone::ProfActive => {
+            let idx = m.prof_index;
+            let cfg = ensure_prof_draft(m);
+            if let Some(p) = cfg.profiles.get_mut(idx) {
+                p.enabled = !p.enabled;
+                profile_edited(m);
+            }
+        }
+        Zone::ProfInCycle => {
+            let idx = m.prof_index;
+            let cfg = ensure_prof_draft(m);
+            if let Some(p) = cfg.profiles.get_mut(idx) {
+                p.in_cycle = !p.in_cycle;
+                profile_edited(m);
+            }
+        }
+        Zone::ProfClearShortcut => {
+            let idx = m.prof_index;
+            let cfg = ensure_prof_draft(m);
+            if let Some(p) = cfg.profiles.get_mut(idx) {
+                p.shortcut.clear();
+                profile_edited(m);
+            }
+        }
+        Zone::ProfTest => {
+            m.prof_test_rev = m.prof_test_rev.wrapping_add(1);
+            let (primary, provider) = {
+                let v = lock_view();
+                (v.chord.clone(), v.ai_polish.clone())
+            };
+            let idx = m.prof_index;
+            let cfg = ensure_prof_draft(m).clone();
+            if let Err(err) = cfg.validated_bindings(&primary) {
+                m.prof_status = err;
+                m.prof_status_ok = Some(false);
+            } else if let Some(profile) = cfg.profiles.get(idx).cloned() {
+                let rev = m.prof_test_rev;
+                let secs = cfg.timeout_secs;
+                m.prof_status = String::from("Translating a sample…");
+                m.prof_status_ok = None;
+                std::thread::spawn(move || {
+                    let result = translation::test_profile(&provider, &profile, secs);
+                    post_profile_result(ProfAsync::Tested { rev, result });
+                });
+            }
+        }
+        Zone::ProfSave => {
+            if m.prof_saving.is_none() {
+                m.prof_test_rev = m.prof_test_rev.wrapping_add(1);
+                let primary = lock_view().chord.clone();
+                let cfg = ensure_prof_draft(m).clone();
+                if let Err(err) = cfg.validated_bindings(&primary) {
+                    m.prof_status = err;
+                    m.prof_status_ok = Some(false);
+                } else {
+                    match cfg.submit(&m.tx) {
+                        Ok(id) => {
+                            m.prof_saving = Some((id, cfg));
+                            m.prof_status = String::from("Saving…");
+                            m.prof_status_ok = None;
+                        }
+                        Err(err) => {
+                            m.prof_status = err;
+                            m.prof_status_ok = Some(false);
+                        }
+                    }
+                }
+            }
+        }
         Zone::CheckUpdates => send(Cmd::CheckUpdates),
         Zone::Quit => send(Cmd::Quit),
     }
@@ -1412,20 +1948,18 @@ unsafe fn redraw(hwnd: HWND) {
 }
 
 fn draw_brand_mark(c: &Canvas, dpi: i32, l: i32, t: i32) {
-    // Deep ink rounded square with 5 acoustic signal bars (center bar Studio Teal).
+    // Deep ink rounded square with Walkie Teal waveform + cursor mark matching assets/tray/TrayIdle.png.
     let box_rc = rect(dpi, l, t, l + 30, t + 30);
-    c.round(&box_rc, px(8, dpi) as f32, Some(0x0025_1912), None);
-    const BARS: [i32; 5] = [6, 12, 17, 11, 6];
-    let bw = 2;
-    let gap = 3;
-    let total = 5 * bw + 4 * gap;
-    let sx = l + (30 - total) / 2;
+    c.round(&box_rc, px(8, dpi) as f32, Some(0x001B_130E), None);
+    let teal = rgb_cr(config::WALKIE_TEAL_RGB);
     let cy = t + 15;
-    for (i, h) in BARS.iter().enumerate() {
-        let bx = sx + i as i32 * (bw + gap);
-        let col = if i == 2 { 0x00BF_D42D } else { 0x00FA_F7F4 };
-        c.round(&rect(dpi, bx, cy - h / 2, bx + bw + 1, cy + h / 2), px(1, dpi) as f32, Some(col), None);
-    }
+    c.round(&rect(dpi, l + 5, cy - 4, l + 9, cy + 5), px(2, dpi) as f32, Some(teal), None);
+    c.round(&rect(dpi, l + 11, cy - 8, l + 15, cy + 9), px(2, dpi) as f32, Some(teal), None);
+    c.round(&rect(dpi, l + 17, cy - 5, l + 21, cy + 6), px(2, dpi) as f32, Some(teal), None);
+    // Caret I-beam
+    c.round(&rect(dpi, l + 23, cy - 8, l + 27, cy - 6), px(1, dpi) as f32, Some(teal), None);
+    c.round(&rect(dpi, l + 24, cy - 8, l + 26, cy + 9), px(1, dpi) as f32, Some(teal), None);
+    c.round(&rect(dpi, l + 23, cy + 7, l + 27, cy + 9), px(1, dpi) as f32, Some(teal), None);
 }
 
 fn draw_surface_card(c: &Canvas, p: &Palette, dpi: i32, l: i32, t: i32, r: i32, b: i32) {
@@ -1670,9 +2204,9 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
         let rc = nav_tab_rect(dpi, page);
         let sel = m.page == page;
         let hov = m.hover == Some(Zone::Tab(page));
+        let x = 180 + page.index() as i32 * 91;
         if hov && !sel {
-            let x = 186 + page.index() as i32 * 88;
-            c.round(&rect(dpi, x + 2, 11, x + 82, HEADER_H - 11), px(7, dpi) as f32, Some(p.surface_inset), None);
+            c.round(&rect(dpi, x + 2, 11, x + 86, HEADER_H - 11), px(7, dpi) as f32, Some(p.surface_inset), None);
         }
         c.text(
             page.title(),
@@ -1682,9 +2216,8 @@ fn draw(m: &Model, c: &Canvas, view: &View) {
             Align::Center,
         );
         if sel {
-            let x = 186 + page.index() as i32 * 88;
             c.round(
-                &rect(dpi, x + 14, HEADER_H - 3, x + 70, HEADER_H),
+                &rect(dpi, x + 14, HEADER_H - 3, x + 74, HEADER_H),
                 px(1, dpi) as f32,
                 Some(p.accent_fill),
                 None,
@@ -2009,7 +2542,7 @@ fn draw_smart(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     match m.smart_subtab {
         0 => {
             c.text(
-                "Walkie detects the active app category automatically. Clean works 100% offline; Formal uses optional AI Polish when enabled.",
+                "Walkie detects the app category. AI Polish is optional for Formal and Clean. As Spoken skips polishing.",
                 &rect(dpi, x0, sy, x0 + pw, sy + 20),
                 f.small.as_ref(),
                 p.text_secondary,
@@ -2058,17 +2591,17 @@ fn draw_smart(m: &Model, c: &Canvas, p: &Palette, view: &View) {
             let sum = if view.ai_polish.enabled {
                 format!("Active: {} — Formal{} dictations use your custom AI endpoint.", view.ai_polish.model, if view.ai_polish.enhance_clean { " & Clean" } else { "" })
             } else {
-                String::from("Currently Off (100% offline). Connect any custom OpenAI-compatible API or local Ollama.")
+                String::from("Ordinary polish is off. Translation Profiles use their own switch.")
             };
             c.text_wrap(&sum, &rect(dpi, ex_x + 16, sy + 338, ex_x + ex_w - 16, sy + 378), f.small.as_ref(), p.text_secondary, Align::Left);
-            draw_button(c, p, dpi, ex_x + 16, sy + 382, ex_x + ex_w - 16, sy + 412, "Open AI Polish Settings →", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::OpenAiTab));
+            draw_button(c, p, dpi, ex_x + 16, sy + 382, ex_x + ex_w - 16, sy + 412, "Open AI & Translate →", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::OpenAiTab));
         }
         1 => {
             draw_surface_card(c, p, dpi, x0, sy, x0 + pw, sy + 46);
-            c.text("Convert English tech terms & proper nouns to Latin script (GitHub, GPT, Opus, Skill…)", &rect(dpi, x0 + 16, sy + 12, x0 + pw - 70, sy + 34), f.body.as_ref(), p.text_primary, Align::Left);
+            c.text("Convert English tech terms & proper nouns to Latin script (AI handles this when enabled; offline packs otherwise)", &rect(dpi, x0 + 16, sy + 12, x0 + pw - 70, sy + 34), f.body.as_ref(), p.text_primary, Align::Left);
             draw_switch(c, p, dpi, x0 + pw - 58, sy + 12, view.latinize_english_terms, m.hover == Some(Zone::Latinize), true);
 
-            c.text("BUILT-IN VOCABULARY PACKS", &rect(dpi, x0, sy + 60, x0 + 360, sy + 76), f.overline.as_ref(), p.accent_text, Align::Left);
+            c.text("BUILT-IN VOCABULARY PACKS (OFFLINE & AI FALLBACK)", &rect(dpi, x0, sy + 60, x0 + 460, sy + 76), f.overline.as_ref(), p.accent_text, Align::Left);
             let col_w = (pw - 14) / 2;
             for (i, pack) in VOCAB_PACKS.iter().enumerate() {
                 let col = (i % 2) as i32;
@@ -2082,9 +2615,12 @@ fn draw_smart(m: &Model, c: &Canvas, p: &Palette, view: &View) {
                 draw_switch(c, p, dpi, cx + col_w - 58, cy + 18, on, m.hover == Some(Zone::VocabPack(i)), view.latinize_english_terms);
             }
 
-            c.text("CUSTOM VOCABULARY", &rect(dpi, x0, sy + 222, x0 + 460, sy + 238), f.overline.as_ref(), p.accent_text, Align::Left);
-            draw_button(c, p, dpi, x0 + pw - 106, sy + 216, x0 + pw, sy + 244, "+ Add rule", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::AddRule(SmartRule::Vocabulary)));
-            let list_top = sy + 248;
+            let packs_note = view.ai_polish.vocabulary_note(view.latinize_english_terms);
+            c.text(packs_note, &rect(dpi, x0, sy + 215, x0 + pw, sy + 233), f.tiny.as_ref(), p.text_secondary, Align::Left);
+
+            c.text("CUSTOM VOCABULARY (CLEAN & FORMAL · OFFLINE AND BEFORE AI)", &rect(dpi, x0, sy + 242, x0 + 520, sy + 258), f.overline.as_ref(), p.accent_text, Align::Left);
+            draw_button(c, p, dpi, x0 + pw - 106, sy + 236, x0 + pw, sy + 264, "+ Add rule", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::AddRule(SmartRule::Vocabulary)));
+            let list_top = sy + 268;
             let list_bot = y0 + CONTENT_H;
             draw_surface_card(c, p, dpi, x0, list_top, x0 + pw, list_bot);
             if view.custom_vocab.is_empty() {
@@ -2142,27 +2678,46 @@ fn draw_ai(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     let pw = CONTENT_W;
     let ai = &view.ai_polish;
 
-    c.text("Custom AI Polish", &rect(dpi, x0, y0, x0 + 320, y0 + 28), f.title.as_ref(), p.text_primary, Align::Left);
-    if ai.enabled {
+    c.text("AI & Translate", &rect(dpi, x0, y0, x0 + 204, y0 + 28), f.title.as_ref(), p.text_primary, Align::Left);
+    draw_segmented(
+        c,
+        p,
+        f,
+        dpi,
+        x0 + 212,
+        y0,
+        296,
+        30,
+        &["Provider & Polish", "Translation"],
+        m.ai_subtab.min(1),
+    );
+    if ai.enabled || view.translation_enabled {
         let lbl = match ai.provider {
             AiProvider::OpenAiCompat => "Active · Custom API",
             AiProvider::Ollama => "Active · Local Server",
         };
-        draw_status_pill(c, p, f, dpi, x0 + pw - 196, y0 + 1, x0 + pw, y0 + 27, lbl, p.ready_dot, p.ready_text, false);
+        draw_status_pill(c, p, f, dpi, x0 + pw - 216, y0 + 2, x0 + pw, y0 + 28, lbl, p.ready_dot, p.ready_text, false);
     } else {
-        draw_status_pill(c, p, f, dpi, x0 + pw - 196, y0 + 1, x0 + pw, y0 + 27, "Off · 100% Offline", p.text_tertiary, p.text_secondary, true);
+        draw_status_pill(c, p, f, dpi, x0 + pw - 216, y0 + 2, x0 + pw, y0 + 28, "Off · 100% Offline", p.text_tertiary, p.text_secondary, true);
     }
+
+    let sy = y0 + 38;
+    if m.ai_subtab == 1 {
+        draw_profiles_subpane(m, c, p, view, sy);
+        return;
+    }
+
     c.text(
-        "Optionally polish dictations using any custom OpenAI-compatible Base URL + API Key, or a local Ollama / LM Studio server.",
-        &rect(dpi, x0, y0 + 34, x0 + pw, y0 + 52),
+        "Connect one AI provider for both Polish and Translation. Polish fixes punctuation, tone & English tech terms in your spoken language (DICT).",
+        &rect(dpi, x0, sy, x0 + pw, sy + 18),
         f.small.as_ref(),
         p.text_secondary,
         Align::Left,
     );
 
     // Card 1: Connection & Credentials
-    draw_surface_card(c, p, dpi, x0, y0 + 62, x0 + pw, y0 + 342);
-    c.text("CONNECTION & CREDENTIALS", &rect(dpi, x0 + 16, y0 + 76, x0 + 360, y0 + 92), f.overline.as_ref(), p.accent_text, Align::Left);
+    draw_surface_card(c, p, dpi, x0, sy + 26, x0 + pw, sy + 306);
+    c.text("CONNECTION & CREDENTIALS", &rect(dpi, x0 + 16, sy + 40, x0 + 360, sy + 56), f.overline.as_ref(), p.accent_text, Align::Left);
 
     let mode_txt = match ai.provider {
         AiProvider::OpenAiCompat => "Custom OpenAI-Compatible API (HTTPS)",
@@ -2183,19 +2738,19 @@ fn draw_ai(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     };
 
     let info_rows = [
-        ("Connection", mode_txt, p.text_primary, 108),
-        ("Base URL", ep_show.as_str(), p.text_primary, 146),
-        ("Model", model_show, p.text_primary, 184),
-        ("API Key", key_txt.as_str(), key_col, 222),
+        ("Connection", mode_txt, p.text_primary, 72),
+        ("Base URL", ep_show.as_str(), p.text_primary, 110),
+        ("Model", model_show, p.text_primary, 148),
+        ("API Key", key_txt.as_str(), key_col, 186),
     ];
     for (k, val, col, dy) in info_rows {
-        c.text(k, &rect(dpi, x0 + 16, y0 + dy, x0 + 132, y0 + dy + 24), f.small_bold.as_ref(), p.text_secondary, Align::Left);
-        c.round(&rect(dpi, x0 + 138, y0 + dy - 3, x0 + pw - 16, y0 + dy + 25), px(7, dpi) as f32, Some(p.surface_inset), None);
-        c.text(val, &rect(dpi, x0 + 148, y0 + dy - 3, x0 + pw - 26, y0 + dy + 25), f.small.as_ref(), col, Align::Left);
+        c.text(k, &rect(dpi, x0 + 16, sy + dy, x0 + 132, sy + dy + 24), f.small_bold.as_ref(), p.text_secondary, Align::Left);
+        c.round(&rect(dpi, x0 + 138, sy + dy - 3, x0 + pw - 16, sy + dy + 25), px(7, dpi) as f32, Some(p.surface_inset), None);
+        c.text(val, &rect(dpi, x0 + 148, sy + dy - 3, x0 + pw - 26, sy + dy + 25), f.small.as_ref(), col, Align::Left);
     }
 
-    draw_button(c, p, dpi, x0 + 16, y0 + 292, x0 + 228, y0 + 324, "Configure Custom API…", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::AiConfigure));
-    draw_button(c, p, dpi, x0 + 238, y0 + 292, x0 + 392, y0 + 324, "Test Connection", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::AiTest));
+    draw_button(c, p, dpi, x0 + 16, sy + 256, x0 + 228, sy + 288, "Configure Custom API…", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::AiConfigure));
+    draw_button(c, p, dpi, x0 + 238, sy + 256, x0 + 392, sy + 288, "Test Connection", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::AiTest));
     let status_txt = view
         .ai_test_status
         .as_deref()
@@ -2207,18 +2762,21 @@ fn draw_ai(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     } else {
         p.text_secondary
     };
-    c.text(status_txt, &rect(dpi, x0 + 408, y0 + 292, x0 + pw - 16, y0 + 324), f.small.as_ref(), status_col, Align::Left);
+    c.text(status_txt, &rect(dpi, x0 + 408, sy + 256, x0 + pw - 16, sy + 288), f.small.as_ref(), status_col, Align::Left);
 
-    // Card 2: Behavior & Privacy
-    draw_surface_card(c, p, dpi, x0, y0 + 356, x0 + pw, y0 + 516);
-    c.round(&rect(dpi, x0 + 16, y0 + 448, x0 + pw - 16, y0 + 449), 0.0, Some(p.hairline), None);
-    c.text("Enable optional AI Polish (3.5 s cap, automatic offline Clean fallback)", &rect(dpi, x0 + 16, y0 + 372, x0 + pw - 74, y0 + 394), f.body.as_ref(), p.text_primary, Align::Left);
-    draw_switch(c, p, dpi, x0 + pw - 58, y0 + 372, ai.enabled, m.hover == Some(Zone::AiToggle), true);
-    c.text("Also enhance Clean style with AI (otherwise only Formal calls AI)", &rect(dpi, x0 + 16, y0 + 412, x0 + pw - 74, y0 + 434), f.body.as_ref(), p.text_primary, Align::Left);
-    draw_switch(c, p, dpi, x0 + pw - 58, y0 + 412, ai.enhance_clean, m.hover == Some(Zone::AiEnhanceClean), true);
+    // Card 2: Dictation Polish (same language) & Privacy
+    draw_surface_card(c, p, dpi, x0, sy + 318, x0 + pw, sy + 522);
+    c.round(&rect(dpi, x0 + 16, sy + 450, x0 + pw - 16, sy + 451), 0.0, Some(p.hairline), None);
+    c.text("DICTATION POLISH (SAME LANGUAGE · DICT MODE)", &rect(dpi, x0 + 16, sy + 330, x0 + 400, sy + 346), f.overline.as_ref(), p.accent_text, Align::Left);
+    c.text("Enable optional AI Polish on ordinary dictation (8 s cap, automatic offline Clean fallback)", &rect(dpi, x0 + 16, sy + 354, x0 + pw - 74, sy + 376), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, sy + 354, ai.enabled, m.hover == Some(Zone::AiToggle), true);
+    c.text("Also enhance Clean style with AI (otherwise only Formal calls AI)", &rect(dpi, x0 + 16, sy + 386, x0 + pw - 74, sy + 408), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, sy + 386, ai.enhance_clean, m.hover == Some(Zone::AiEnhanceClean), true);
+    c.text("Write English technical terms & proper nouns in Latin script (synced with Smart Text)", &rect(dpi, x0 + 16, sy + 418, x0 + pw - 74, sy + 440), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, sy + 418, view.latinize_english_terms, m.hover == Some(Zone::Latinize), true);
     c.text_wrap(
-        "Privacy & Security: AI Polish is off by default. Your API key is encrypted in Windows Credential Manager — never stored in config.json. Remote endpoints enforce HTTPS with no redirects and strict 3.5 s timeout.",
-        &rect(dpi, x0 + 16, y0 + 458, x0 + pw - 16, y0 + 506),
+        "Polish and Translation share this saved provider, with separate switches and timeouts. Only text is sent; API keys stay in Windows Credential Manager, never in config.json.",
+        &rect(dpi, x0 + 16, sy + 460, x0 + pw - 16, sy + 512),
         f.small.as_ref(),
         p.text_secondary,
         Align::Left,
@@ -2303,6 +2861,162 @@ fn draw_languages(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     c.unclip(saved);
 }
 
+fn draw_input_box(
+    c: &Canvas,
+    p: &Palette,
+    f: &Fonts,
+    dpi: i32,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    multiline: bool,
+) {
+    let rc = rect(dpi, l, t, r, b);
+    let border = if focused {
+        Some((p.accent_fill, hair(dpi) * 1.6))
+    } else {
+        Some((p.hairline, hair(dpi)))
+    };
+    c.round(&rc, px(7, dpi) as f32, Some(p.surface_inset), border);
+    let inner = rect(dpi, l + 8, t + 3, r - 8, b - 3);
+    let shown = if focused {
+        format!("{value}|")
+    } else if value.is_empty() {
+        placeholder.to_owned()
+    } else {
+        value.to_owned()
+    };
+    let col = if value.is_empty() && !focused { p.text_tertiary } else { p.text_primary };
+    if multiline {
+        c.text_wrap(&shown, &inner, f.small.as_ref(), col, Align::Left);
+    } else {
+        c.text(&shown, &inner, f.small.as_ref(), col, Align::Left);
+    }
+}
+
+fn draw_profiles_subpane(m: &Model, c: &Canvas, p: &Palette, view: &View, sy: i32) {
+    let dpi = m.dpi;
+    let f = &m.fonts;
+    let x0 = PAD_X;
+    let pw = CONTENT_W;
+    let bot = CONTENT_Y + CONTENT_H;
+
+    let cfg = m.prof_draft.as_ref().unwrap_or(&view.translation);
+    let idx = m.prof_index.min(cfg.profiles.len().saturating_sub(1));
+    let tip_txt = view.translation.switch_hint(&view.chord);
+
+    let intro = format!(
+        "Translate speech into another language or style using your saved provider. {tip_txt}"
+    );
+    c.text_wrap(&intro, &rect(dpi, x0, sy, x0 + pw - 278, sy + 30), f.tiny.as_ref(), p.text_secondary, Align::Left);
+    draw_button(c, p, dpi, x0 + pw - 264, sy, x0 + pw - 140, sy + 28, "Test Sample", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfTest));
+    draw_button(c, p, dpi, x0 + pw - 130, sy, x0 + pw, sy + 28, "Save Profiles", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::ProfSave));
+
+    // Card 1: Switching & Cycle
+    let c1 = sy + 38;
+    draw_surface_card(c, p, dpi, x0, c1, x0 + pw, c1 + 108);
+    c.round(&rect(dpi, x0 + 16, c1 + 61, x0 + pw - 16, c1 + 62), 0.0, Some(p.hairline), None);
+    c.text("SWITCHING & CYCLE", &rect(dpi, x0 + 16, c1 + 10, x0 + 260, c1 + 26), f.overline.as_ref(), p.accent_text, Align::Left);
+    c.text("Enable profile switching & translation", &rect(dpi, x0 + 16, c1 + 34, x0 + 384, c1 + 56), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + 394, c1 + 34, cfg.enabled, m.hover == Some(Zone::ProfEnable), true);
+    c.text("Remember active profile on restart", &rect(dpi, x0 + 468, c1 + 34, x0 + pw - 68, c1 + 56), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, c1 + 34, cfg.remember, m.hover == Some(Zone::ProfRemember), true);
+
+    c.text("Switch shortcut", &rect(dpi, x0 + 16, c1 + 72, x0 + 120, c1 + 94), f.small_bold.as_ref(), p.text_primary, Align::Left);
+    draw_input_box(c, p, f, dpi, x0 + 124, c1 + 70, x0 + 266, c1 + 96, &cfg.cycle_shortcut, "Optional", m.focus == Some(EditField::ProfCycle), false);
+    c.text("Timeout", &rect(dpi, x0 + 284, c1 + 72, x0 + 346, c1 + 94), f.small_bold.as_ref(), p.text_primary, Align::Left);
+    draw_button(c, p, dpi, x0 + 350, c1 + 70, x0 + 434, c1 + 96, &format!("{} s ▾", cfg.timeout_secs), f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfCycleTimeout));
+    let prov_summary = format!("Shared provider · {}", view.ai_polish.model);
+    c.text(&prov_summary, &rect(dpi, x0 + 450, c1 + 72, x0 + pw - 16, c1 + 94), f.small.as_ref(), p.text_secondary, Align::Left);
+
+    // Bottom split
+    let lw = 348;
+    let rx = x0 + lw + 14;
+    let rw = pw - lw - 14;
+    let mid = sy + 156;
+
+    // Card 2A: Profile Order & Selection
+    draw_surface_card(c, p, dpi, x0, mid, x0 + lw, mid + 162);
+    c.text("PROFILES & CYCLE ORDER", &rect(dpi, x0 + 16, mid + 10, x0 + lw - 16, mid + 26), f.overline.as_ref(), p.accent_text, Align::Left);
+    draw_button(c, p, dpi, x0 + 16, mid + 32, x0 + 52, mid + 58, "‹", f.body_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfSelectPrev));
+    draw_button(c, p, dpi, x0 + lw - 52, mid + 32, x0 + lw - 16, mid + 58, "›", f.body_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfSelectNext));
+    let sel_title = cfg
+        .profiles
+        .get(idx)
+        .map(|prof| format!("{}. {} [{}]", idx + 1, prof.name, badge_for_profile(cfg, idx)))
+        .unwrap_or_else(|| String::from("No profiles"));
+    c.round(&rect(dpi, x0 + 58, mid + 32, x0 + lw - 58, mid + 58), px(7, dpi) as f32, Some(p.surface_inset), None);
+    c.text(&sel_title, &rect(dpi, x0 + 64, mid + 32, x0 + lw - 64, mid + 58), f.small_bold.as_ref(), p.text_primary, Align::Center);
+
+    let hw = (lw - 42) / 2;
+    draw_button(c, p, dpi, x0 + 16, mid + 68, x0 + 16 + hw, mid + 94, "Move Up", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfMoveUp));
+    draw_button(c, p, dpi, x0 + 26 + hw, mid + 68, x0 + lw - 16, mid + 94, "Move Down", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfMoveDown));
+    draw_button(c, p, dpi, x0 + 16, mid + 102, x0 + 16 + hw, mid + 128, "+ Add Profile", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfAdd));
+    let reset_lbl = if cfg.profiles.is_empty() { "Reset" } else { cfg.reset_label(idx) };
+    draw_button(c, p, dpi, x0 + 26 + hw, mid + 102, x0 + lw - 16, mid + 128, reset_lbl, f.small_bold.as_ref(), Kind::DangerGhost, m.hover == Some(Zone::ProfReset));
+    c.text("Cycle order sets your switch sequence.", &rect(dpi, x0 + 16, mid + 136, x0 + lw - 16, mid + 154), f.tiny.as_ref(), p.text_secondary, Align::Left);
+
+    // Card 2B: Tray Badge Guide
+    let guide_y = mid + 172;
+    draw_surface_card(c, p, dpi, x0, guide_y, x0 + lw, bot);
+    c.round(&rect(dpi, x0 + 16, guide_y + 154, x0 + lw - 16, guide_y + 155), 0.0, Some(p.hairline), None);
+    c.text("TRAY BADGE GUIDE", &rect(dpi, x0 + 16, guide_y + 10, x0 + lw - 16, guide_y + 26), f.overline.as_ref(), p.accent_text, Align::Left);
+    let guide_rows: &[(&str, &str)] = &[
+        ("DICT", "Normal dictation (Walkie Teal icon)"),
+        ("EN", "Natural everyday English"),
+        ("PRO", "Polite & professional business"),
+        ("DEV", "Technical & developer terms"),
+        ("AI", "Clean structured AI prompt"),
+        ("S", "Short & direct summary"),
+        ("C1", "Custom user profile"),
+    ];
+    for (i, (code, desc)) in guide_rows.iter().enumerate() {
+        let ry = guide_y + 29 + (i as i32) * 17;
+        c.text(code, &rect(dpi, x0 + 16, ry, x0 + 62, ry + 15), f.small_bold.as_ref(), p.accent_text, Align::Left);
+        c.text(desc, &rect(dpi, x0 + 66, ry, x0 + lw - 16, ry + 15), f.tiny.as_ref(), p.text_primary, Align::Left);
+    }
+    c.text_wrap(&tip_txt, &rect(dpi, x0 + 16, guide_y + 160, x0 + lw - 16, bot - 6), f.tiny.as_ref(), p.text_secondary, Align::Left);
+
+    // Card 2C: Edit Selected Profile
+    draw_surface_card(c, p, dpi, rx, mid, rx + rw, bot);
+    c.round(&rect(dpi, rx + 16, mid + 62, rx + rw - 16, mid + 63), 0.0, Some(p.hairline), None);
+    c.round(&rect(dpi, rx + 16, mid + 288, rx + rw - 16, mid + 289), 0.0, Some(p.hairline), None);
+    c.text("EDIT SELECTED PROFILE", &rect(dpi, rx + 16, mid + 10, rx + 260, mid + 26), f.overline.as_ref(), p.accent_text, Align::Left);
+    let badge_lbl = format!("Tray badge: {}", badge_for_profile(cfg, idx));
+    c.text(&badge_lbl, &rect(dpi, rx + rw - 170, mid + 10, rx + rw - 16, mid + 26), f.small_bold.as_ref(), p.text_secondary, Align::Right);
+
+    if let Some(prof) = cfg.profiles.get(idx) {
+        c.text("Profile enabled", &rect(dpi, rx + 16, mid + 34, rx + 206, mid + 56), f.body.as_ref(), p.text_primary, Align::Left);
+        draw_switch(c, p, dpi, rx + 216, mid + 34, prof.enabled, m.hover == Some(Zone::ProfActive), true);
+        c.text("Include in cycle", &rect(dpi, rx + 284, mid + 34, rx + rw - 68, mid + 56), f.body.as_ref(), p.text_primary, Align::Left);
+        draw_switch(c, p, dpi, rx + rw - 58, mid + 34, prof.in_cycle, m.hover == Some(Zone::ProfInCycle), true);
+
+        c.text("Profile name", &rect(dpi, rx + 16, mid + 74, rx + 124, mid + 96), f.small_bold.as_ref(), p.text_primary, Align::Left);
+        draw_input_box(c, p, f, dpi, rx + 130, mid + 72, rx + rw - 16, mid + 98, &prof.name, "Name…", m.focus == Some(EditField::ProfName), false);
+
+        c.text("Target language", &rect(dpi, rx + 16, mid + 108, rx + 124, mid + 130), f.small_bold.as_ref(), p.text_primary, Align::Left);
+        draw_input_box(c, p, f, dpi, rx + 130, mid + 106, rx + rw - 16, mid + 132, &prof.target, "English", m.focus == Some(EditField::ProfTarget), false);
+
+        c.text("Direct shortcut", &rect(dpi, rx + 16, mid + 142, rx + 124, mid + 164), f.small_bold.as_ref(), p.text_primary, Align::Left);
+        draw_input_box(c, p, f, dpi, rx + 130, mid + 140, rx + rw - 94, mid + 166, &prof.shortcut, "Optional (e.g. Ctrl+Alt+I)", m.focus == Some(EditField::ProfShortcut), false);
+        draw_button(c, p, dpi, rx + rw - 86, mid + 140, rx + rw - 16, mid + 166, "Clear", f.small_bold.as_ref(), Kind::DangerGhost, m.hover == Some(Zone::ProfClearShortcut));
+
+        c.text("Instruction", &rect(dpi, rx + 16, mid + 176, rx + 124, mid + 198), f.small_bold.as_ref(), p.text_primary, Align::Left);
+        draw_input_box(c, p, f, dpi, rx + 130, mid + 174, rx + rw - 16, mid + 276, &prof.instruction, "Describe translation tone & rules…", m.focus == Some(EditField::ProfInstruction), true);
+    }
+
+    let st_col = match m.prof_status_ok {
+        Some(true) => p.ready_text,
+        Some(false) => p.danger,
+        None => p.text_secondary,
+    };
+    c.text_wrap(&m.prof_status, &rect(dpi, rx + 16, mid + 298, rx + rw - 16, bot - 8), f.small.as_ref(), st_col, Align::Left);
+}
+
 fn draw_settings(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     let dpi = m.dpi;
     let f = &m.fonts;
@@ -2313,35 +3027,45 @@ fn draw_settings(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     c.text("Settings", &rect(dpi, x0, y0, x0 + 260, y0 + 28), f.title.as_ref(), p.text_primary, Align::Left);
     draw_button(c, p, dpi, x0 + pw - 108, y0, x0 + pw, y0 + 28, "Quit Walkie", f.small_bold.as_ref(), Kind::DangerGhost, m.hover == Some(Zone::Quit));
 
-    // Card 1: Shortcut & Microphone
-    draw_surface_card(c, p, dpi, x0, y0 + 42, x0 + pw, y0 + 124);
-    c.text("SHORTCUT & MICROPHONE", &rect(dpi, x0 + 16, y0 + 56, x0 + 300, y0 + 72), f.overline.as_ref(), p.accent_text, Align::Left);
-    c.text(&format!("Current shortcut: {}", view.chord), &rect(dpi, x0 + 16, y0 + 82, x0 + 520, y0 + 106), f.heading.as_ref(), p.text_primary, Align::Left);
-    draw_button(c, p, dpi, x0 + pw - 246, y0 + 78, x0 + pw - 16, y0 + 110, "Change Shortcut & Mic…", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::OpenSettingsDlg));
+    // Card 1: Shortcut & Microphone (inline!)
+    let c1 = y0 + 38;
+    draw_surface_card(c, p, dpi, x0, c1, x0 + pw, c1 + 92);
+    c.text("SHORTCUT & MICROPHONE", &rect(dpi, x0 + 16, c1 + 12, x0 + 300, c1 + 28), f.overline.as_ref(), p.accent_text, Align::Left);
+    c.text("Hold-to-Talk", &rect(dpi, x0 + 16, c1 + 38, x0 + 120, c1 + 62), f.small_bold.as_ref(), p.text_primary, Align::Left);
+    let chord_val = if m.chord_loaded.is_some() { m.chord_draft.as_str() } else { view.chord.as_str() };
+    draw_input_box(c, p, f, dpi, x0 + 124, c1 + 36, x0 + 332, c1 + 64, chord_val, "Ctrl+Alt+D", m.focus == Some(EditField::SetChord), false);
+    draw_button(c, p, dpi, x0 + 340, c1 + 36, x0 + 454, c1 + 64, "Preset ▾", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::SetPresetCycle));
+    draw_button(c, p, dpi, x0 + 462, c1 + 36, x0 + 542, c1 + 64, "Apply", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::SetApplyShortcut));
+    c.text("Microphone", &rect(dpi, x0 + 558, c1 + 38, x0 + 642, c1 + 62), f.small_bold.as_ref(), p.text_primary, Align::Left);
+    let mic_lbl = view.device.as_deref().unwrap_or("System Default");
+    let mic_btn_txt = format!("{} ▾", if mic_lbl.chars().count() > 22 { format!("{}…", mic_lbl.chars().take(21).collect::<String>()) } else { mic_lbl.to_owned() });
+    draw_button(c, p, dpi, x0 + 646, c1 + 36, x0 + pw - 16, c1 + 64, &mic_btn_txt, f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::SetMicCycle));
+    let hint_txt = m.chord_hint.as_deref().unwrap_or("Click the shortcut box to type, cycle Preset ▾, then click Apply.");
+    c.text(hint_txt, &rect(dpi, x0 + 16, c1 + 70, x0 + pw - 16, c1 + 86), f.tiny.as_ref(), p.text_secondary, Align::Left);
 
     // Card 2: Dictation & Delivery
-    let c2 = y0 + 138;
-    draw_surface_card(c, p, dpi, x0, c2, x0 + pw, c2 + 190);
-    c.round(&rect(dpi, x0 + 16, c2 + 74, x0 + pw - 16, c2 + 75), 0.0, Some(p.hairline), None);
-    c.round(&rect(dpi, x0 + 16, c2 + 110, x0 + pw - 16, c2 + 111), 0.0, Some(p.hairline), None);
-    c.round(&rect(dpi, x0 + 16, c2 + 144, x0 + pw - 16, c2 + 145), 0.0, Some(p.hairline), None);
-    c.text("DICTATION & DELIVERY", &rect(dpi, x0 + 16, c2 + 14, x0 + 300, c2 + 30), f.overline.as_ref(), p.accent_text, Align::Left);
-    c.text("Double-tap shortcut to latch Hands-Free mode (Esc cancels)", &rect(dpi, x0 + 16, c2 + 44, x0 + pw - 74, c2 + 66), f.body.as_ref(), p.text_primary, Align::Left);
-    draw_switch(c, p, dpi, x0 + pw - 58, c2 + 44, view.hands_free, m.hover == Some(Zone::HandsFree), true);
-    c.text("Play subtle sound cues on start / hands-free / finish / cancel", &rect(dpi, x0 + 16, c2 + 80, x0 + pw - 74, c2 + 102), f.body.as_ref(), p.text_primary, Align::Left);
-    draw_switch(c, p, dpi, x0 + pw - 58, c2 + 80, view.sound_cues, m.hover == Some(Zone::SoundCues), true);
-    c.text("Show live preview card while speaking", &rect(dpi, x0 + 16, c2 + 116, x0 + pw - 74, c2 + 138), f.body.as_ref(), p.text_primary, Align::Left);
-    draw_switch(c, p, dpi, x0 + pw - 58, c2 + 116, view.live, m.hover == Some(Zone::Live), true);
-    c.text("Text delivery", &rect(dpi, x0 + 16, c2 + 154, x0 + 220, c2 + 176), f.body_bold.as_ref(), p.text_primary, Align::Left);
+    let c2 = y0 + 140;
+    draw_surface_card(c, p, dpi, x0, c2, x0 + pw, c2 + 180);
+    c.round(&rect(dpi, x0 + 16, c2 + 68, x0 + pw - 16, c2 + 69), 0.0, Some(p.hairline), None);
+    c.round(&rect(dpi, x0 + 16, c2 + 102, x0 + pw - 16, c2 + 103), 0.0, Some(p.hairline), None);
+    c.round(&rect(dpi, x0 + 16, c2 + 136, x0 + pw - 16, c2 + 137), 0.0, Some(p.hairline), None);
+    c.text("DICTATION & DELIVERY", &rect(dpi, x0 + 16, c2 + 12, x0 + 300, c2 + 28), f.overline.as_ref(), p.accent_text, Align::Left);
+    c.text("Double-tap shortcut to latch Hands-Free mode (Esc cancels)", &rect(dpi, x0 + 16, c2 + 40, x0 + pw - 74, c2 + 62), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, c2 + 40, view.hands_free, m.hover == Some(Zone::HandsFree), true);
+    c.text("Play subtle sound cues on start / hands-free / finish / cancel", &rect(dpi, x0 + 16, c2 + 74, x0 + pw - 74, c2 + 96), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, c2 + 74, view.sound_cues, m.hover == Some(Zone::SoundCues), true);
+    c.text("Show live preview card while speaking", &rect(dpi, x0 + 16, c2 + 108, x0 + pw - 74, c2 + 130), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, c2 + 108, view.live, m.hover == Some(Zone::Live), true);
+    c.text("Text delivery", &rect(dpi, x0 + 16, c2 + 144, x0 + 220, c2 + 168), f.body_bold.as_ref(), p.text_primary, Align::Left);
     draw_segmented(
         c,
         p,
         f,
         dpi,
         x0 + pw - 336,
-        c2 + 150,
+        c2 + 142,
         320,
-        30,
+        28,
         &["Direct Type", "Clipboard Paste"],
         match view.delivery_mode {
             DeliveryMode::DirectType => 0,
@@ -2349,24 +3073,25 @@ fn draw_settings(m: &Model, c: &Canvas, p: &Palette, view: &View) {
         },
     );
 
-    // Card 3: Appearance & Updates
-    let c3 = y0 + 342;
-    draw_surface_card(c, p, dpi, x0, c3, x0 + pw, c3 + 168);
-    c.round(&rect(dpi, x0 + 16, c3 + 74, x0 + pw - 16, c3 + 75), 0.0, Some(p.hairline), None);
-    c.round(&rect(dpi, x0 + 16, c3 + 116, x0 + pw - 16, c3 + 117), 0.0, Some(p.hairline), None);
-    c.text("APPEARANCE & UPDATES", &rect(dpi, x0 + 16, c3 + 14, x0 + 300, c3 + 30), f.overline.as_ref(), p.accent_text, Align::Left);
-    c.text("Start Walkie with Windows", &rect(dpi, x0 + 16, c3 + 44, x0 + pw - 74, c3 + 66), f.body.as_ref(), p.text_primary, Align::Left);
-    draw_switch(c, p, dpi, x0 + pw - 58, c3 + 44, view.autostart, m.hover == Some(Zone::Autostart), true);
-    c.text("Appearance", &rect(dpi, x0 + 16, c3 + 84, x0 + 220, c3 + 106), f.body_bold.as_ref(), p.text_primary, Align::Left);
+    // Card 3: Appearance, Active Tray Icon Color & Updates
+    let c3 = y0 + 330;
+    draw_surface_card(c, p, dpi, x0, c3, x0 + pw, c3 + 194);
+    c.round(&rect(dpi, x0 + 16, c3 + 66, x0 + pw - 16, c3 + 67), 0.0, Some(p.hairline), None);
+    c.round(&rect(dpi, x0 + 16, c3 + 106, x0 + pw - 16, c3 + 107), 0.0, Some(p.hairline), None);
+    c.round(&rect(dpi, x0 + 16, c3 + 146, x0 + pw - 16, c3 + 147), 0.0, Some(p.hairline), None);
+    c.text("APPEARANCE, TRAY ICON & UPDATES", &rect(dpi, x0 + 16, c3 + 12, x0 + 360, c3 + 28), f.overline.as_ref(), p.accent_text, Align::Left);
+    c.text("Start Walkie with Windows", &rect(dpi, x0 + 16, c3 + 38, x0 + pw - 74, c3 + 60), f.body.as_ref(), p.text_primary, Align::Left);
+    draw_switch(c, p, dpi, x0 + pw - 58, c3 + 38, view.autostart, m.hover == Some(Zone::Autostart), true);
+    c.text("Appearance", &rect(dpi, x0 + 16, c3 + 74, x0 + 220, c3 + 98), f.body_bold.as_ref(), p.text_primary, Align::Left);
     draw_segmented(
         c,
         p,
         f,
         dpi,
         x0 + pw - 276,
-        c3 + 80,
+        c3 + 72,
         260,
-        30,
+        28,
         &["System", "Light", "Dark"],
         match view.theme {
             ThemeMode::System => 0,
@@ -2374,10 +3099,37 @@ fn draw_settings(m: &Model, c: &Canvas, p: &Palette, view: &View) {
             ThemeMode::Dark => 2,
         },
     );
-    draw_button(c, p, dpi, x0 + 16, c3 + 124, x0 + 172, c3 + 154, "Check for Updates", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::CheckUpdates));
+    c.text("Active icon color", &rect(dpi, x0 + 16, c3 + 114, x0 + 180, c3 + 138), f.body_bold.as_ref(), p.text_primary, Align::Left);
+    let norm_color = config::normalize_active_icon_color(&view.active_icon_color);
+    let sw_count = config::ACTIVE_ICON_PRESETS.len() as i32;
+    let sw_gap = 6;
+    let sw_start = 186;
+    let sw_w = (pw - sw_start - 16 - (sw_count - 1) * sw_gap) / sw_count;
+    for (i, (label, preset_val, rgb)) in config::ACTIVE_ICON_PRESETS.iter().enumerate() {
+        let sx = x0 + sw_start + (i as i32) * (sw_w + sw_gap);
+        let sel = norm_color.eq_ignore_ascii_case(preset_val);
+        let hov = m.hover == Some(Zone::SetIconColor(i));
+        let rc = rect(dpi, sx, c3 + 112, sx + sw_w, c3 + 140);
+        if sel {
+            c.round_tinted(&rc, px(8, dpi) as f32, Some(fade(p.accent_fill, 42)), Some((p.accent_fill, hair(dpi) * 1.5)));
+        } else {
+            let bg = if hov { p.surface_hover } else { p.surface_inset };
+            c.round(&rc, px(8, dpi) as f32, Some(bg), Some((p.hairline, hair(dpi))));
+        }
+        let dot_rgb = rgb.unwrap_or_else(icon::system_accent_rgb);
+        c.circle(px(SHADOW + sx + 14, dpi), px(SHADOW + c3 + 126, dpi), px(5, dpi).max(4), rgb_cr(dot_rgb));
+        c.text(
+            label,
+            &rect(dpi, sx + 24, c3 + 112, sx + sw_w - 4, c3 + 140),
+            if sel { f.small_bold.as_ref() } else { f.tiny.as_ref() },
+            if sel { p.accent_text } else { p.text_primary },
+            Align::Left,
+        );
+    }
+    draw_button(c, p, dpi, x0 + 16, c3 + 154, x0 + 172, c3 + 182, "Check for Updates", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::CheckUpdates));
     let upd_txt = view
         .update_status
         .as_deref()
         .unwrap_or(concat!("Installed version: v", env!("CARGO_PKG_VERSION"), " · 100% Offline Speech · GPL-3.0"));
-    c.text(upd_txt, &rect(dpi, x0 + 186, c3 + 128, x0 + pw - 16, c3 + 150), f.small.as_ref(), p.text_secondary, Align::Left);
+    c.text(upd_txt, &rect(dpi, x0 + 186, c3 + 158, x0 + pw - 16, c3 + 180), f.small.as_ref(), p.text_secondary, Align::Left);
 }

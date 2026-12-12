@@ -54,6 +54,8 @@ pub enum GestureAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
+    PendingFinish,
+    Selecting,
     Holding { started_at: Instant },
     PendingSecondTap { released_at: Instant },
     HandsFree,
@@ -100,14 +102,38 @@ impl GestureReducer {
     pub fn is_active(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Holding { .. } | Phase::PendingSecondTap { .. } | Phase::HandsFree
+            Phase::Holding { .. } | Phase::PendingFinish | Phase::PendingSecondTap { .. } | Phase::HandsFree
         )
     }
 
     /// True ONLY while the user must keep physically holding the shortcut keys
     /// (used by watchdogs so `HandsFree` is never cancelled on key release).
     pub fn is_holding(&self) -> bool {
-        matches!(self.phase, Phase::Holding { .. })
+        matches!(self.phase, Phase::Holding { .. } | Phase::PendingFinish)
+    }
+
+    pub fn select_mode(&mut self, shares_prefix: bool) -> bool {
+        match self.phase {
+            Phase::Idle | Phase::Selecting => {}
+            Phase::Holding { .. } if shares_prefix => {}
+            Phase::HandsFree if shares_prefix && self.await_latch_release => {}
+            Phase::PendingFinish if shares_prefix => {
+                self.phase = Phase::HandsFree;
+                return false;
+            }
+            _ => return false,
+        }
+        self.await_latch_release = false;
+        self.phase = Phase::Selecting;
+        true
+    }
+
+    pub fn primary_down(&mut self, now: Instant, shares_prefix: bool) -> Option<GestureAction> {
+        if shares_prefix && self.phase == Phase::HandsFree && !self.await_latch_release {
+            self.phase = Phase::PendingFinish;
+            return None;
+        }
+        self.on_chord_down(now)
     }
 
     pub fn is_hands_free(&self) -> bool {
@@ -115,11 +141,19 @@ impl GestureReducer {
     }
 
     pub fn is_awaiting_release(&self) -> bool {
-        matches!(self.phase, Phase::AwaitRelease)
+        matches!(self.phase, Phase::AwaitRelease | Phase::Selecting)
     }
 
     pub fn is_swallowing_escape(&self) -> bool {
         self.swallow_escape_up
+    }
+
+    pub fn consume_escape(&mut self) {
+        self.swallow_escape_up = true;
+    }
+
+    pub fn reconcile_escape(&mut self, down: bool) {
+        self.swallow_escape_up &= down;
     }
 
     /// Handle the configured shortcut transitioning to pressed at `now`.
@@ -151,13 +185,18 @@ impl GestureReducer {
                     Some(GestureAction::Finish)
                 }
             }
-            Phase::Holding { .. } | Phase::AwaitRelease => None,
+            Phase::Holding { .. } | Phase::PendingFinish | Phase::Selecting | Phase::AwaitRelease => None,
         }
     }
 
     /// Handle the configured shortcut transitioning to released at `now`.
     pub fn on_chord_up(&mut self, now: Instant) -> Option<GestureAction> {
         match self.phase {
+            Phase::PendingFinish => {
+                self.phase = Phase::Idle;
+                Some(GestureAction::Finish)
+            }
+            Phase::Selecting => None,
             Phase::Holding { started_at } => {
                 if self.hands_free_enabled && now.duration_since(started_at) <= TAP_MAX_HOLD {
                     self.phase = Phase::PendingSecondTap { released_at: now };
@@ -199,7 +238,7 @@ impl GestureReducer {
     pub fn on_escape(&mut self, pressed: bool) -> (Option<GestureAction>, bool) {
         if pressed {
             if self.is_active() {
-                self.phase = Phase::Idle;
+                self.phase = if self.is_holding() || self.await_latch_release { Phase::AwaitRelease } else { Phase::Idle };
                 self.await_latch_release = false;
                 self.swallow_escape_up = true;
                 (Some(GestureAction::Cancel), true)
@@ -237,13 +276,14 @@ impl GestureReducer {
     /// Clear `AwaitRelease` once the hook / watchdog confirms all chord members
     /// are physically released.
     pub fn on_all_released(&mut self) {
-        if matches!(self.phase, Phase::AwaitRelease) {
+        if self.is_awaiting_release() {
             self.phase = Phase::Idle;
         }
     }
 
     /// Reset completely (e.g. when chord is reconfigured or unpaused).
     pub fn reset(&mut self, await_release: bool) {
+        self.swallow_escape_up = false;
         self.await_latch_release = false;
         self.phase = if await_release { Phase::AwaitRelease } else { Phase::Idle };
     }
@@ -252,6 +292,67 @@ impl GestureReducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_discards_second_press_but_cannot_end_latched_recording() {
+        let now = Instant::now();
+        let mut gesture = GestureReducer::new(true);
+        gesture.on_chord_down(now);
+        gesture.on_chord_up(now);
+        gesture.on_chord_down(now);
+        let mut latched = gesture.clone();
+        latched.on_chord_up(now);
+        assert_eq!(latched.primary_down(now, true), None);
+        assert!(!latched.select_mode(true));
+        assert_eq!(latched.on_chord_up(now), None);
+        assert!(latched.is_hands_free());
+        assert_eq!(latched.primary_down(now, true), None);
+        assert_eq!(latched.on_chord_up(now), Some(GestureAction::Finish));
+        assert!(!gesture.select_mode(false));
+        assert!(gesture.select_mode(true));
+        assert_eq!(gesture.on_chord_up(now), None);
+        assert!(!gesture.is_hands_free());
+    }
+
+    #[test]
+    fn post_release_escape_repeats_and_missing_key_up_recover() {
+        let mut gesture = GestureReducer::new(true);
+        assert!(gesture.select_mode(false));
+        gesture.consume_escape();
+        assert_eq!(gesture.on_escape(true), (None, true));
+        gesture.on_all_released();
+        gesture.reconcile_escape(true);
+        assert_eq!(gesture.on_escape(false), (None, true));
+        gesture.consume_escape();
+        gesture.reconcile_escape(false);
+        assert_eq!(gesture.on_escape(true), (None, false));
+    }
+
+    #[test]
+    fn cancelled_profile_requires_all_members_up() {
+        let mut gesture = GestureReducer::new(true);
+        gesture.on_chord_down(Instant::now());
+        gesture.on_escape(true);
+        gesture.on_escape(false);
+        assert_eq!(gesture.on_chord_down(Instant::now()), None);
+        gesture.on_all_released();
+        assert!(gesture.select_mode(false));
+    }
+
+    #[test]
+    fn repeated_selection_never_finishes_or_restarts_the_prefix() {
+        let mut gesture = GestureReducer::new(true);
+        let now = Instant::now();
+        assert_eq!(gesture.on_chord_down(now), Some(GestureAction::Start));
+        assert!(gesture.select_mode(true));
+        assert!(gesture.select_mode(true));
+        assert_eq!(gesture.on_chord_down(now), None);
+        assert!(gesture.is_awaiting_release());
+        assert_eq!(gesture.on_tick(now + Duration::from_secs(1)), None);
+        gesture.on_all_released();
+        assert_eq!(gesture.on_escape(true), (None, false));
+        assert_eq!(gesture.on_chord_down(now), Some(GestureAction::Start));
+    }
 
     #[test]
     fn normal_long_hold_starts_and_finishes_without_pending_gap() {

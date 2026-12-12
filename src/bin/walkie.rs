@@ -57,6 +57,7 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW};
 
 use walkie::ai_polish;
+use walkie::translation;
 use walkie::app::{Cmd, Event, Settings};
 use walkie::capture;
 use walkie::config::{self, Config};
@@ -357,13 +358,7 @@ fn run() -> Result<(), String> {
         let tx = tx.clone();
         thread::Builder::new()
             .name(String::from("walkie-hook-relay"))
-            .spawn(move || {
-                for ptt in hook_rx {
-                    if tx.send(Event::Ptt(ptt)).is_err() {
-                        break;
-                    }
-                }
-            })
+            .spawn(move || translation::relay(hook_rx, tx))
             .map_err(|e| format!("could not start the hook relay: {e}"))?
     };
     let _hook = hotkey::spawn(chord, cfg.hands_free_double_tap, hook_tx)?;
@@ -372,6 +367,7 @@ fn run() -> Result<(), String> {
     let mut tray: Option<Tray> = if args.no_tray {
         None
     } else {
+        walkie::platform::icon::set_active_color(&cfg.active_icon_color);
         Some(tray::spawn(tx.clone(), &tip, live)?)
     };
 
@@ -442,7 +438,9 @@ fn run() -> Result<(), String> {
         ai_test_status: None,
         update_status: None,
         session_seq: 0,
+        devices: Vec::new(),
     };
+    spawn_device_refresh(&app.tx);
     publish_app(
         &pools,
         &app,
@@ -466,9 +464,13 @@ fn run() -> Result<(), String> {
             }
         };
     }
-    let mut queued: Vec<Event> = Vec::new();
+    let mut translations = translation::Pipeline::default();
+    if let Err(error) = translation::configure(&mut app.cfg) {
+        tell(&error, true);
+    }
+    let mut queued = std::collections::VecDeque::new();
     loop {
-        let event = match queued.pop() {
+        let event = match queued.pop_front() {
             Some(e) => e,
             None => match rx.recv() {
                 Ok(e) => e,
@@ -477,8 +479,46 @@ fn run() -> Result<(), String> {
         };
 
         match event {
+            Event::Translated(generation, result) => {
+                if let Some(outcome) = translations.finish(generation, result, &app.cfg, &mut app.history, &app.tx) {
+                    if let Some(strip) = overlay.as_ref() { strip.hide(); }
+                    let (status, detail, cue) = match outcome {
+                        Ok(detail) => ("Ready", detail, Cue::Stop),
+                        Err(error) => ("Translation stopped", error, Cue::Cancel),
+                    };
+                    sound::play(cue, app.cfg.sound_cues);
+                    publish_app(&pools, &app, status, &detail, detector.is_some());
+                    if let Some(error) = app.history.take_error() { tell(&error, true); }
+                    if args.once { break; }
+                }
+            }
+            Event::ExpireTranslation(generation) => translations.expire(generation),
+            Event::Ptt(Ptt::Cancel) if translations.busy() => {
+                translations.reset();
+                if let Some(strip) = overlay.as_ref() { strip.hide(); }
+                publish_app(&pools, &app, "Ready", "Translation cancelled", detector.is_some());
+                if args.once { break; }
+            }
             Event::Ptt(Ptt::Up(_) | Ptt::Cancel | Ptt::PendingGap(_) | Ptt::HandsFree) => continue,
+            Event::Ptt(Ptt::Switch(request)) | Event::SelectProfile(request) => {
+                match translation::switch(request, &mut app.cfg, &mut app.persisted_cfg) {
+                    Ok(true) => {
+                        let label = app.cfg.translation.label();
+                        if let Some(pill) = indicator.as_ref() { pill.show_profile(label.clone()); }
+                        if !translations.busy() { publish_app(&pools, &app, "Ready", &label, detector.is_some()); }
+                    }
+                    result => {
+                        if let Some(pill) = indicator.as_ref() { pill.hide(); }
+                        if !translations.busy() { publish_app(&pools, &app, "Ready", "Profile not changed", detector.is_some()); }
+                        if let Err(error) = result { tell(&error, true); }
+                    }
+                }
+            }
+            Event::Ptt(Ptt::BlockedSelector | Ptt::Prefix) => continue,
             Event::Ptt(Ptt::Down) => {
+                if translations.busy() { if let Some(strip) = overlay.as_ref() { strip.hide(); } }
+                translations.reset();
+                let selected = app.cfg.translation.recording();
                 app.session_seq = app.session_seq.wrapping_add(1);
                 let session_id = app.session_seq;
                 let target = inject::snapshot_target();
@@ -497,7 +537,7 @@ fn run() -> Result<(), String> {
                     } else {
                         String::from("AUTO")
                     };
-                    pill.set_lang_badge(&badge_owned);
+                    pill.set_lang_badge(&selected.map_or(badge_owned, |_| app.cfg.translation.badge()));
                     pill.show();
                 }
                 tray::set_active(true);
@@ -507,10 +547,14 @@ fn run() -> Result<(), String> {
                     v.detail = format!("Release {} to write it · Esc cancels", app.chord.describe());
                 });
 
+                if let Some(profile) = selected.and_then(|selection| app.cfg.translation.profiles.get(selection.index)) {
+                    publish_app(&pools, &app, "Listening…", &format!("{} → {}", profile.name, profile.target), detector.is_some());
+                }
                 let mut deferred: Vec<Event> = Vec::new();
                 let mut quit_requested = false;
                 let sound_enabled = app.cfg.sound_cues;
                 let strip = overlay.as_ref();
+                let mut switching = None;
                 let utterance = ptt::record(
                     &mut pools,
                     &app.ptt_cfg,
@@ -524,6 +568,10 @@ fn run() -> Result<(), String> {
                             }
                             Ok(Event::Ptt(Ptt::Up(at))) => return ptt::Signal::Stop(at),
                             Ok(Event::Ptt(Ptt::Cancel)) => return ptt::Signal::Cancel,
+                            Ok(Event::Ptt(Ptt::Switch(request))) => {
+                                switching = Some(request);
+                                return ptt::Signal::Cancel;
+                            }
                             Ok(Event::Ptt(Ptt::Down)) => {}
                             Ok(Event::Cmd(Cmd::Quit)) => {
                                 quit_requested = true;
@@ -539,7 +587,7 @@ fn run() -> Result<(), String> {
                     },
                     |text| {
                         if let Some(strip) = strip {
-                            strip.show(text);
+                            if selected.is_some() { strip.show(&format!("Source · {text}")); } else { strip.show(text); }
                         }
                         if let Some(pill) = pill {
                             pill.words(text.split_whitespace().count());
@@ -551,7 +599,7 @@ fn run() -> Result<(), String> {
                         }
                     },
                 );
-                if let Some(pill) = pill {
+                if switching.is_none() && let Some(pill) = pill {
                     pill.hide();
                 }
                 if let Some(strip) = overlay.as_ref() {
@@ -559,10 +607,27 @@ fn run() -> Result<(), String> {
                 }
                 tray::set_active(false);
 
+                if let Some(request) = switching {
+                    if let Some(selection) = selected { selection.session.retire(); }
+                    queued.extend(deferred);
+                    queued.push_back(Event::Ptt(Ptt::Switch(request)));
+                    continue;
+                }
+
                 if quit_requested {
                     break;
                 }
 
+                if let Ok(result) = &utterance
+                    && (selected.is_none() && result.end != End::Cancelled
+                        || !args.dry_run && result.end == End::Released && !result.text.trim().is_empty())
+                    && app.cfg.start_pack.as_deref() != Some(result.pack.as_str())
+                {
+                    app.cfg.start_pack = Some(result.pack.clone());
+                    app.persisted_cfg.start_pack = app.cfg.start_pack.clone();
+                    app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
+                    if let Err(error) = config::save(&app.persisted_cfg) { tell(&error, true); }
+                }
                 match utterance {
                     Ok(u) if u.end == End::Cancelled => {
                         sound::play(Cue::Cancel, app.cfg.sound_cues);
@@ -575,17 +640,22 @@ fn run() -> Result<(), String> {
                             app.download_progress.clone(),
                         );
                     }
+                    Ok(utterance) if selected.is_some() => {
+                        if utterance.end != End::Released { hotkey::notify_session_ended(); }
+                        match translations.start(selected.unwrap(), utterance, target, &app.cfg, &app.tx, args.dry_run) {
+                            Ok(()) => {
+                                if let Some(strip) = overlay.as_ref() { strip.show("Translating… · Esc to cancel"); }
+                                publish_app(&pools, &app, "Translating…", "Esc to cancel", detector.is_some());
+                            }
+                            Err(error) => {
+                                sound::play(Cue::Cancel, app.cfg.sound_cues);
+                                publish_app(&pools, &app, "Translation stopped", &error, detector.is_some());
+                            }
+                        }
+                    }
                     Ok(u) => {
                         if matches!(u.end, End::Capped | End::DeviceLost) {
                             hotkey::notify_session_ended();
-                        }
-                        if app.cfg.start_pack.as_deref() != Some(u.pack.as_str()) {
-                            app.cfg.start_pack = Some(u.pack.clone());
-                            app.persisted_cfg.start_pack = Some(u.pack.clone());
-                            app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
-                            if let Err(error) = config::save(&app.persisted_cfg) {
-                                tell(&error, true);
-                            }
                         }
                         let (detail, typed, final_text, style, ai_note) =
                             deliver(&u, session_id, &target, args.dry_run, &app.cfg);
@@ -594,8 +664,7 @@ fn run() -> Result<(), String> {
                         } else if !u.text.trim().is_empty() {
                             sound::play(Cue::Cancel, app.cfg.sound_cues);
                         }
-                        let is_protected = detail.contains("Administrator");
-                        if !args.dry_run && !is_protected && !final_text.trim().is_empty() {
+                        if !args.dry_run && target.allows_history() && !final_text.trim().is_empty() {
                             app.history.record(
                                 target.app_name.clone(),
                                 target.category,
@@ -620,7 +689,7 @@ fn run() -> Result<(), String> {
                             &detail,
                             detector.is_some(),
                         );
-                        if !u.text.trim().is_empty() {
+                        if target.allows_history() && !u.text.trim().is_empty() {
                             home::add_log(home::LogRow {
                                 lang: langs::label(&u.lang).to_owned(),
                                 words: u.words,
@@ -645,8 +714,9 @@ fn run() -> Result<(), String> {
                 }
 
                 // Oldest first, so two commands keep the order they were clicked.
-                queued.extend(deferred.into_iter().rev());
-                if args.once {
+                if !translations.busy() && let Some(selection) = selected { selection.session.retire(); }
+                queued.extend(deferred);
+                if args.once && !translations.busy() {
                     break;
                 }
             }
@@ -721,12 +791,43 @@ fn run() -> Result<(), String> {
                     publish_app(&pools, &app, "Ready", "AI connection test failed", detector.is_some());
                 }
             },
+            Event::DevicesLoaded(devices) => {
+                app.devices = devices;
+                publish_app(&pools, &app, "Ready", &format!("Hold {} and speak", app.chord.describe()), detector.is_some());
+            }
             Event::Cmd(cmd) => match cmd {
+                Cmd::RetryTranslation => {
+                    match translations.retry(&app.cfg, &app.tx) {
+                        Ok(()) => {
+                            if let Some(strip) = overlay.as_ref() { strip.show("Translating… · Esc to cancel"); }
+                            publish_app(&pools, &app, "Translating…", "Esc to cancel", detector.is_some());
+                        }
+                        Err(error) => publish_app(&pools, &app, "Could not retry", &error, detector.is_some()),
+                    }
+                }
+                Cmd::SaveTranslations(id, next) => {
+                    let result = translation::save(next, &mut app.cfg, &mut app.persisted_cfg);
+                    home::profiles_saved(id, result.clone());
+                    settings::profiles_saved(id, result.clone());
+                    match result {
+                        Ok(()) => {
+                            if translations.busy() { if let Some(strip) = overlay.as_ref() { strip.hide(); } }
+                            translations.reset();
+                            publish_app(&pools, &app, "Ready", "Translation profiles saved", detector.is_some());
+                        }
+                        Err(error) => publish_app(&pools, &app, "Not saved", &error, detector.is_some()),
+                    }
+                }
                 Cmd::Quit => break,
                 Cmd::OpenHome => home.show(),
                 Cmd::OpenHistory => home::open_history(),
                 Cmd::OpenLanguages => home::open_languages(),
-                Cmd::OpenSettings | Cmd::OpenAiSettings | Cmd::OpenSmartRule(_) => {
+                Cmd::OpenSettings => {
+                    spawn_device_refresh(&app.tx);
+                    home::open_settings();
+                }
+                Cmd::OpenTranslations => home::open_profiles(),
+                Cmd::OpenAiSettings | Cmd::OpenSmartRule(_) => {
                     let mode = match cmd {
                         Cmd::OpenAiSettings => settings::SettingsMode::AiPolish,
                         Cmd::OpenSmartRule(kind) => settings::SettingsMode::Smart(kind),
@@ -745,13 +846,9 @@ fn run() -> Result<(), String> {
                         sound_cues: app.cfg.sound_cues,
                         latinize_english_terms: app.cfg.latinize_english_terms,
                         ai_polish: Some(app.cfg.ai_polish.clone()),
+                        translation: app.cfg.translation.clone(),
                     };
-                    let devices = if mode == settings::SettingsMode::ShortcutMic {
-                        capture::devices().unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    match settings::open(app.tx.clone(), values, devices, app.cfg.theme, mode) {
+                    match settings::open(app.tx.clone(), values, Vec::new(), app.cfg.theme, mode) {
                         Ok(window) => app.window = Some(window),
                         Err(e) => tell(&format!("The settings window could not open: {e}"), true),
                     }
@@ -803,6 +900,10 @@ fn run() -> Result<(), String> {
                         }
                     };
                     let saved = parsed.describe().to_lowercase();
+                    if parsed != app.chord && let Err(error) = app.cfg.translation.bindings(&saved) {
+                        tell(&error, true);
+                        continue;
+                    }
                     let candidate = app.persisted_cfg.with_shortcut(saved.clone(), device.clone());
                     if let Err(error) = config::save(&candidate) {
                         tell(&error, true);
@@ -812,8 +913,11 @@ fn run() -> Result<(), String> {
                     app.cfg.chord = saved;
                     app.cfg.device = device.clone();
                     app.ptt_cfg.device = device;
+                    let changed = parsed != app.chord;
                     app.chord = parsed;
                     hotkey::set_chord(parsed);
+                    tray::set_tooltip(format!("Walkie — hold {}", parsed.describe()));
+                    if changed && let Err(error) = translation::configure(&mut app.cfg) { tell(&error, true); }
                     publish_app(&pools, &app, "Ready", "Shortcut and microphone saved", detector.is_some());
                 }
                 Cmd::DownloadPack(file) => {
@@ -952,6 +1056,57 @@ fn run() -> Result<(), String> {
                     persist_settings!();
                     publish_app(&pools, &app, "Ready", "Appearance updated", detector.is_some());
                 }
+                Cmd::SetActiveIconColor(color) => {
+                    let norm = config::normalize_active_icon_color(&color);
+                    app.cfg.active_icon_color = norm.clone();
+                    app.persisted_cfg.active_icon_color = norm.clone();
+                    tray::set_active_color(&norm);
+                    persist_settings!();
+                    publish_app(&pools, &app, "Ready", "Active icon color updated", detector.is_some());
+                }
+                Cmd::SetMicrophone(device) => {
+                    let candidate = Config { device: device.clone(), ..app.persisted_cfg.clone() };
+                    if let Err(error) = config::save(&candidate) {
+                        tell(&error, true);
+                        continue;
+                    }
+                    app.persisted_cfg = candidate;
+                    app.cfg.device = device.clone();
+                    app.ptt_cfg.device = device;
+                    publish_app(&pools, &app, "Ready", "Microphone saved", detector.is_some());
+                }
+                Cmd::SetShortcutAndDevice { chord: next_chord, device: next_device } => {
+                    let parsed = match Chord::parse(&next_chord).and_then(|parsed| {
+                        if parsed != app.chord {
+                            app.cfg.translation.bindings(&next_chord)?;
+                        }
+                        Ok(parsed)
+                    }) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tell(&e, true);
+                            continue;
+                        }
+                    };
+                    let changed = parsed != app.chord;
+                    let saved = parsed.describe().to_lowercase();
+                    let next_persisted = app.persisted_cfg.with_shortcut(saved.clone(), next_device.clone());
+                    if let Err(error) = config::save(&next_persisted) {
+                        tell(&error, true);
+                        continue;
+                    }
+                    app.persisted_cfg = next_persisted;
+                    hotkey::set_chord(parsed);
+                    app.chord = parsed;
+                    app.cfg.chord = saved;
+                    app.cfg.device = next_device.clone();
+                    app.ptt_cfg.device = next_device;
+                    if changed && let Err(error) = translation::configure(&mut app.cfg) {
+                        tell(&error, true);
+                    }
+                    tray::set_tooltip(format!("Walkie — hold {}", parsed.describe()));
+                    publish_app(&pools, &app, "Ready", "Shortcut and microphone saved", detector.is_some());
+                }
                 Cmd::SetDeliveryMode(mode) => {
                     app.cfg.delivery_mode = mode;
                     app.persisted_cfg.delivery_mode = mode;
@@ -981,6 +1136,8 @@ fn run() -> Result<(), String> {
                         continue;
                     }
                     app.cfg.ai_polish = app.persisted_cfg.ai_polish.clone();
+                    if translations.busy() && let Some(strip) = overlay.as_ref() { strip.hide(); }
+                    translations.reset();
                     app.ai_test_status = Some(String::from("Saved"));
                     publish_app(&pools, &app, "Ready", "AI Polish settings saved", detector.is_some());
                 }
@@ -1037,6 +1194,16 @@ struct App {
     ai_test_status: Option<String>,
     update_status: Option<String>,
     session_seq: u64,
+    devices: Vec<String>,
+}
+
+fn spawn_device_refresh(tx: &mpsc::Sender<Event>) {
+    let worker = tx.clone();
+    let _ = thread::Builder::new().name(String::from("walkie-devices")).spawn(move || {
+        if let Ok(list) = capture::devices() {
+            let _ = worker.send(Event::DevicesLoaded(list));
+        }
+    });
 }
 
 fn mode_line(live: bool) -> String {
@@ -1070,6 +1237,11 @@ fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: 
         .filter(|p| langs::dir().join(p.file).exists())
         .map(|p| p.file.to_owned())
         .collect();
+    let translation = app.cfg.translation.clone();
+    let translation_enabled = app.cfg.translation.enabled;
+    let active_icon_color = app.cfg.active_icon_color.clone();
+    let device = app.cfg.device.clone();
+    let devices = app.devices.clone();
     let ai_polish = app.cfg.ai_polish.clone();
     let ai_has_saved_key = walkie::secret::has_ai_api_key(&ai_polish);
     let ai_test_status = app.ai_test_status.clone();
@@ -1092,8 +1264,13 @@ fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: 
         v.sound_cues = sound_cues;
         v.delivery_mode = delivery_mode;
         v.theme = theme;
+        v.active_icon_color = active_icon_color;
+        v.device = device;
+        v.devices = devices;
         v.removable = removable;
         v.ai_polish = ai_polish;
+        v.translation = translation;
+        v.translation_enabled = translation_enabled;
         v.ai_has_saved_key = ai_has_saved_key;
         v.ai_test_status = ai_test_status;
         v.update_status = update_status;
@@ -1167,7 +1344,19 @@ fn deliver(
                 Some(reason),
             );
         }
-        match ai_polish::polish_bounded(session_id, &offline, style, target.category, &cfg.ai_polish) {
+        let ai_opts = PolishOptions {
+            latinize_english_terms: false,
+            ..opts
+        };
+        let ai_input = polish::apply_offline(&u.text, &ai_opts);
+        match ai_polish::polish_bounded(
+            session_id,
+            &ai_input,
+            style,
+            target.category,
+            cfg.latinize_english_terms,
+            &cfg.ai_polish,
+        ) {
             Ok(polished) => polished,
             Err(reason) => {
                 ai_note = Some(reason);

@@ -43,6 +43,7 @@ const KC_V: u16 = 9;
 static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
 pub const MODIFIER_KEYCODES: &[u16] = &[
+    super::hotkey::KC_FN,
     55, // Left Command
     54, // Right Command
     58, // Left Option
@@ -78,11 +79,27 @@ unsafe impl Send for SendCf {}
 unsafe impl Sync for SendCf {}
 
 pub struct Target {
+    pub translation: Option<crate::translation::Session>,
     pub pid: i32,
     pub app_name: String,
     pub bundle_id: Option<String>,
     pub category: AppCategory,
     pub focused: Option<SendCf>,
+    protected: std::cell::Cell<bool>,
+}
+
+impl Target {
+    fn check_protection(&self, secure: bool) -> Result<(), String> {
+        if secure || self.protected.get() {
+            self.protected.set(true);
+            return Err("Secure Event Input detected — not typing or saving to History".into());
+        }
+        Ok(())
+    }
+
+    pub fn allows_history(&self) -> bool {
+        !self.protected.get() && !is_secure_input_enabled()
+    }
 }
 
 pub fn frontmost_app_info() -> (i32, String, Option<String>) {
@@ -140,16 +157,15 @@ fn cf_equal(a: &SendCf, b: &SendCf) -> bool {
 }
 
 pub fn snapshot_target() -> Target {
+    let protected = std::cell::Cell::new(is_secure_input_enabled());
     let (pid, app_name, bundle_id) = frontmost_app_info();
     let category = polish::classify_app(&app_name, bundle_id.as_deref());
     let focused = focused_ax_element(pid);
-    Target { pid, app_name, bundle_id, category, focused }
+    Target { pid, app_name, bundle_id, category, focused, translation: None, protected }
 }
 
 pub fn any_modifier_physically_down() -> bool {
-    MODIFIER_KEYCODES
-        .iter()
-        .any(|&kc| CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, kc))
+    MODIFIER_KEYCODES.iter().copied().any(super::hotkey::is_key_physically_down)
 }
 
 fn wait_modifiers_clear(max_wait: Duration) -> Result<(), String> {
@@ -189,17 +205,22 @@ pub fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
 }
 
 pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
+    validate_for_send(target, sent)?;
+    if let Some(session) = target.translation { session.check()?; }
+    if any_modifier_physically_down() {
+        return Err(String::from("a modifier key was pressed during typing — stopped"));
+    }
+    Ok(())
+}
+
+pub fn validate_for_send(target: &Target, sent: usize) -> Result<(), String> {
+    target.check_protection(is_secure_input_enabled())?;
     if target.pid <= 0 {
         return Err(String::from("no application had focus — not typing"));
     }
     if !super::permissions::accessibility_trusted(false) {
         return Err(String::from(
             "Accessibility permission is required to type into other applications",
-        ));
-    }
-    if is_secure_input_enabled() {
-        return Err(String::from(
-            "Secure Event Input is active (password field or protected terminal) — not typing",
         ));
     }
     let now_pid = frontmost_pid();
@@ -215,18 +236,18 @@ pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
     // equality whenever the target exposed one, and rely on frontmost PID +
     // `!IsSecureEventInputEnabled()` + Accessibility trust otherwise.
     if let Some(expected_el) = &target.focused {
-        if let Some(current_el) = focused_ax_element(target.pid) {
-            if !cf_equal(expected_el, &current_el) {
-                return Err(if sent == 0 {
-                    String::from("the focused text field changed while decoding — not typing")
-                } else {
-                    format!("the focused text field changed after {sent} unit(s) — stopped")
-                });
-            }
+        let current = focused_ax_element(target.pid).or_else(|| {
+            thread::sleep(Duration::from_millis(10));
+            focused_ax_element(target.pid)
+        });
+        if current.is_some_and(|element| cf_equal(expected_el, &element)) && frontmost_pid() == target.pid {
+            return Ok(());
         }
-    }
-    if any_modifier_physically_down() {
-        return Err(String::from("a modifier key was pressed during typing — stopped"));
+        return Err(if sent == 0 {
+            String::from("the focused text field changed while decoding — not typing")
+        } else {
+            format!("the focused text field changed after {sent} unit(s) — stopped")
+        });
     }
     Ok(())
 }
@@ -342,7 +363,7 @@ fn current_pasteboard_change_count() -> isize {
     }
 }
 
-fn post_cmd_v(_target: &Target) -> Result<(), String> {
+fn post_cmd_v(target: &Target) -> Result<(), String> {
     let source = CGEventSource::new(CGEventSourceStateID::Private)
         .ok_or_else(|| String::from("could not create CGEventSource for paste"))?;
     let marker = inject_marker();
@@ -356,6 +377,7 @@ fn post_cmd_v(_target: &Target) -> Result<(), String> {
     CGEvent::set_integer_value_field(Some(&down), CGEventField::EventSourceUserData, marker);
     CGEvent::set_integer_value_field(Some(&up), CGEventField::EventSourceUserData, marker);
 
+    if let Some(session) = target.translation { session.check()?; }
     CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&down));
     CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&up));
     thread::sleep(Duration::from_millis(20));
@@ -437,6 +459,7 @@ fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String>
             CGEvent::keyboard_set_unicode_string(Some(&up), chunk.len() as _, chunk.as_ptr());
         }
 
+        if let Some(session) = target.translation { session.check()?; }
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&down));
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&up));
 
@@ -452,6 +475,26 @@ fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_target_stays_out_of_history_after_secure_input_ends() {
+        let target = Target {
+            pid: 0, app_name: String::new(), bundle_id: None, category: AppCategory::Other,
+            focused: None, translation: None, protected: std::cell::Cell::new(false),
+        };
+        assert!(target.check_protection(false).is_ok());
+        assert!(target.check_protection(true).is_err());
+        assert!(target.check_protection(false).is_err());
+        assert!(!target.allows_history());
+    }
+
+    #[test]
+    fn delivery_waits_for_globe_but_not_navigation_keys() {
+        assert!(MODIFIER_KEYCODES.contains(&super::super::hotkey::KC_FN));
+        for code in [122, 123, 124, 125, 126] {
+            assert!(!MODIFIER_KEYCODES.contains(&code));
+        }
+    }
 
     #[test]
     fn batch_utf16_respects_20_unit_limit_and_keeps_surrogates_intact() {

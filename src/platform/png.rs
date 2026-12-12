@@ -263,6 +263,26 @@ impl Rgba {
         }
         out
     }
+    /// The image's silhouette at `size` × `size` pixels, dynamically tinted with
+    /// `rgb` as premultiplied BGRA. Uses the alpha channel of the mark so any
+    /// OS accent or user-selected color renders with smooth antialiased edges.
+    pub fn scaled_tinted_bgra(&self, size: usize, rgb: (u8, u8, u8)) -> Vec<u8> {
+        let mut out = self.scaled_bgra(size);
+        let (r, g, b) = (rgb.0 as u32, rgb.1 as u32, rgb.2 as u32);
+        for px in out.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else {
+                px[0] = ((b * a + 127) / 255) as u8;
+                px[1] = ((g * a + 127) / 255) as u8;
+                px[2] = ((r * a + 127) / 255) as u8;
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -294,6 +314,21 @@ mod tests {
         // Transparent pixels carry no colour, so nothing is left behind when the
         // icon is blended over the taskbar.
         assert!(small.chunks_exact(4).all(|p| p[3] != 0 || (p[0] | p[1] | p[2]) == 0));
+    }
+
+    #[test]
+    fn tinted_scaling_applies_premultiplied_color_and_preserves_transparency() {
+        let image = decode(include_bytes!("../../assets/tray/TrayIdle.png")).expect("decodes");
+        let tinted = image.scaled_tinted_bgra(24, (0x25, 0x63, 0xEB));
+        assert_eq!(tinted.len(), 24 * 24 * 4);
+        assert!(tinted.chunks_exact(4).all(|p| p[3] != 0 || (p[0] | p[1] | p[2]) == 0));
+        assert!(tinted.chunks_exact(4).any(|p| {
+            let a = p[3] as u32;
+            a >= 250
+                && p[0] == ((0xEB * a + 127) / 255) as u8
+                && p[1] == ((0x63 * a + 127) / 255) as u8
+                && p[2] == ((0x25 * a + 127) / 255) as u8
+        }));
     }
 
     #[test]

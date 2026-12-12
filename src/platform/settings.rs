@@ -58,6 +58,7 @@ const CLASS_NAME: &str = "Walkie.Settings.Signal";
 
 const WM_CHORD: u32 = 0x8000 + 6;
 const WM_AI_TEST: u32 = 0x8000 + 7;
+const WM_PROFILE_SAVED: u32 = 0x8000 + 8;
 
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_PASSWORD: u32 = 0x0020;
@@ -96,6 +97,13 @@ const ID_AI_CLEAR_KEY: usize = 126;
 const ID_AI_ENV: usize = 127;
 const ID_AI_TEST: usize = 128;
 const ID_AI_PRESET_BASE: usize = 140;
+const ID_PROFILE: usize = 200;
+const ID_ADD_PROFILE: usize = 201;
+const ID_RESET_PROFILE: usize = 202;
+const ID_PROFILE_SHORTCUT: usize = 203;
+const ID_MOVE_UP: usize = 204;
+const ID_MOVE_DOWN: usize = 205;
+const ID_RECORD_CYCLE: usize = 206;
 
 const ID_OK: usize = 1;
 const ID_CANCEL: usize = 2;
@@ -128,6 +136,7 @@ const VK_RMENU: u16 = 0xA5;
 pub enum SettingsMode {
     ShortcutMic,
     AiPolish,
+    Translations,
     Smart(SmartRule),
 }
 
@@ -469,12 +478,54 @@ impl Capture {
 struct AiTestSlot {
     hwnd: isize,
     message: Option<String>,
+    revision: u64,
 }
 
 static CAPTURE: Mutex<Capture> = Mutex::new(Capture::empty());
-static AI_TEST: Mutex<AiTestSlot> = Mutex::new(AiTestSlot { hwnd: 0, message: None });
+static AI_TEST: Mutex<AiTestSlot> = Mutex::new(AiTestSlot { hwnd: 0, message: None, revision: 0 });
+
+fn invalidate_test() -> u64 {
+    let mut slot = AI_TEST.lock().unwrap_or_else(|error| error.into_inner());
+    slot.revision = slot.revision.wrapping_add(1);
+    slot.message = None;
+    slot.revision
+}
+
+struct ProfileSave {
+    hwnd: isize,
+    id: u64,
+    snapshot: crate::translation::TranslationConfig,
+    result: Option<Result<(), String>>,
+}
+
+static PROFILE_SAVE: Mutex<Option<ProfileSave>> = Mutex::new(None);
+
+pub fn profiles_saved(id: u64, result: Result<(), String>) {
+    let mut slot = PROFILE_SAVE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(save) = slot.as_mut().filter(|save| save.id == id) {
+        save.result = Some(result);
+        unsafe { PostMessageW(save.hwnd as HWND, WM_PROFILE_SAVED, 0, 0) };
+    }
+}
+
+#[derive(Default)]
+struct ProfileFields {
+    index: usize,
+    cycle: HWND,
+    in_cycle: HWND,
+    remember: HWND,
+    recording_cycle: bool,
+    active: HWND,
+    name: HWND,
+    language: HWND,
+    shortcut: HWND,
+    instruction: HWND,
+    timeout: HWND,
+    reset: HWND,
+}
 
 struct Model {
+    profile: ProfileFields,
     hwnd: HWND,
     tx: Sender<Event>,
     mode: SettingsMode,
@@ -512,10 +563,21 @@ struct Model {
 
 pub struct SettingsWindow {
     hwnd: HWND,
+    mode: SettingsMode,
     handle: Option<JoinHandle<()>>,
 }
 
 impl SettingsWindow {
+    pub fn focus_profiles(&self) -> bool {
+        if self.mode != SettingsMode::Translations || !self.is_open() { return false; }
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindowAsync, SW_RESTORE};
+            ShowWindowAsync(self.hwnd, SW_RESTORE);
+            SetForegroundWindow(self.hwnd);
+        }
+        true
+    }
+
     pub fn is_open(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
@@ -578,7 +640,7 @@ pub fn open(
         .map_err(|e| format!("could not start the settings thread: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(hwnd)) => Ok(SettingsWindow { hwnd: hwnd as HWND, handle: Some(handle) }),
+        Ok(Ok(hwnd)) => Ok(SettingsWindow { hwnd: hwnd as HWND, mode, handle: Some(handle) }),
         Ok(Err(e)) => {
             let _ = handle.join();
             Err(e)
@@ -601,6 +663,7 @@ fn run(
     let (client_w, client_h, win_title) = match mode {
         SettingsMode::ShortcutMic => (SHORTCUT_W, SHORTCUT_H, "Walkie · Shortcut & Microphone"),
         SettingsMode::AiPolish => (AI_W, AI_H, "Walkie · Custom AI Polish"),
+        SettingsMode::Translations => (570, 620, "Walkie · Translation Profiles"),
         SettingsMode::Smart(SmartRule::Vocabulary) => (480, 278, "Walkie · Add vocabulary rule"),
         SettingsMode::Smart(SmartRule::Snippet) => (480, 344, "Walkie · Add voice snippet"),
     };
@@ -681,6 +744,7 @@ fn run(
         let inset_brush = CreateSolidBrush(pal.surface_inset);
 
         let mut model = Box::new(Model {
+            profile: ProfileFields::default(),
             hwnd,
             tx,
             mode,
@@ -719,10 +783,12 @@ fn run(
         match mode {
             SettingsMode::ShortcutMic => fill_shortcut_mic(&mut model, &values),
             SettingsMode::AiPolish => fill_ai_polish(&mut model, &values),
+            SettingsMode::Translations => fill_translations(&mut model),
             SettingsMode::Smart(kind) => fill_smart_rule(&mut model, kind),
         }
 
         if let Ok(mut slot) = AI_TEST.lock() {
+            slot.revision = slot.revision.wrapping_add(1);
             slot.hwnd = hwnd as isize;
             slot.message = None;
         }
@@ -918,6 +984,95 @@ unsafe fn fill_shortcut_mic(m: &mut Model, values: &Settings) {
     unsafe { SendMessageW(m.shortcut_preset, CB_SETCURSEL, preset_sel, 0) };
 }
 
+unsafe fn fill_translations(model: &mut Model) {
+    let edit = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
+    let check = BS_AUTOCHECKBOX as u32 | WS_TABSTOP;
+    let button = BS_OWNERDRAW as u32 | WS_TABSTOP;
+    let provider = model.base.ai_polish.clone().unwrap_or_default();
+    if model.base.translation.profiles.is_empty() {
+        model.base.translation.profiles = crate::translation::TranslationConfig::default().profiles;
+    }
+    unsafe {
+        model.ai_enable = add_ctl(model, 0, "BUTTON", "Enable translation profiles", check, 32, 62, 260, 24, ID_AI_ENABLE, false);
+        SendMessageW(model.ai_enable, BM_SETCHECK, model.base.translation.enabled as usize, 0);
+        add_ctl(model, 0, "STATIC", "Timeout (seconds)", 0, 338, 66, 126, 20, 0, false);
+        model.profile.timeout = add_ctl(model, 0, "EDIT", &model.base.translation.timeout_secs.to_string(), edit, 468, 60, 68, 26, 0, false);
+        add_ctl(model, 0, "STATIC", "Cycle shortcut", 0, 32, 99, 104, 20, 0, false);
+        let cycle = model.base.translation.cycle_shortcut.clone();
+        model.profile.cycle = add_ctl(model, 0, "EDIT", &cycle, edit, 138, 94, 116, 26, 0, false);
+        add_ctl(model, 0, "BUTTON", "Record…", button, 260, 93, 80, 28, ID_RECORD_CYCLE, true);
+        model.profile.remember = add_ctl(model, 0, "BUTTON", "Remember last profile", check, 350, 95, 186, 24, 0, false);
+        SendMessageW(model.profile.remember, BM_SETCHECK, model.base.translation.remember as usize, 0);
+        model.combo = add_ctl(model, 0, "COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 32, 149, 182, 220, ID_PROFILE, false);
+        add_ctl(model, 0, "BUTTON", "Up", button, 220, 146, 48, 30, ID_MOVE_UP, true);
+        add_ctl(model, 0, "BUTTON", "Down", button, 274, 146, 62, 30, ID_MOVE_DOWN, true);
+        add_ctl(model, 0, "BUTTON", "+ Add", button, 342, 146, 92, 30, ID_ADD_PROFILE, true);
+        model.profile.reset = add_ctl(model, 0, "BUTTON", "Reset", button, 444, 146, 92, 30, ID_RESET_PROFILE, true);
+        model.profile.active = add_ctl(model, 0, "BUTTON", "Enable this profile", check, 32, 184, 244, 22, 0, false);
+        model.profile.in_cycle = add_ctl(model, 0, "BUTTON", "Include in cycle", check, 292, 184, 244, 22, 0, false);
+        add_ctl(model, 0, "STATIC", "Profile name", 0, 32, 215, 240, 18, 0, false);
+        model.profile.name = add_ctl(model, 0, "EDIT", "", edit, 32, 236, 240, 26, 0, false);
+        add_ctl(model, 0, "STATIC", "Target language", 0, 292, 215, 244, 18, 0, false);
+        model.profile.language = add_ctl(model, 0, "EDIT", "", edit, 292, 236, 244, 26, 0, false);
+        model.capture = add_ctl(model, 0, "BUTTON", "", button, 32, 274, 504, 36, ID_CAPTURE, true);
+        model.profile.shortcut = add_ctl(model, 0, "EDIT", "", edit, 32, 319, 174, 26, ID_PROFILE_SHORTCUT, false);
+        add_ctl(model, 0, "STATIC", "Optional direct selection. Leave blank to use only the cycle shortcut or tray menu.", 0, 218, 315, 318, 42, 0, false);
+        add_ctl(model, 0, "STATIC", "Style instructions", 0, 32, 360, 504, 18, 0, false);
+        model.profile.instruction = add_ctl(model, 0, "EDIT", "", WS_TABSTOP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32, 32, 382, 504, 82, 0, false);
+        add_ctl(model, 0, "STATIC", &format!("Text only · {} · {}", provider.model, provider.endpoint), 0, 32, 470, 504, 32, 0, false);
+        model.ai_status = add_ctl(model, 0, "STATIC", "", 0, 32, 506, 504, 40, 0, false);
+        model.hint = model.ai_status;
+        add_ctl(model, 0, "BUTTON", "Test Translation", button, 18, 568, 158, 32, ID_AI_TEST, true);
+        model.cancel = add_ctl(model, 0, "BUTTON", "Cancel", button, 370, 568, 86, 32, ID_CANCEL, true);
+        model.ok = add_ctl(model, 0, "BUTTON", "Save", button, 466, 568, 86, 32, ID_OK, true);
+        show_profile(model, 0);
+    }
+}
+
+unsafe fn show_profile(model: &mut Model, index: usize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::CB_RESETCONTENT;
+    invalidate_test();
+    model.profile.index = index;
+    let settings = &model.base.translation;
+    let profile = &settings.profiles[index];
+    unsafe {
+        SendMessageW(model.combo, CB_RESETCONTENT, 0, 0);
+        for (position, item) in settings.profiles.iter().enumerate() {
+            let title = wide(&format!("{}. {}", position + 1, item.name));
+            SendMessageW(model.combo, CB_ADDSTRING, 0, title.as_ptr() as isize);
+        }
+        SendMessageW(model.combo, CB_SETCURSEL, index, 0);
+        SendMessageW(model.profile.active, BM_SETCHECK, profile.enabled as usize, 0);
+        SendMessageW(model.profile.in_cycle, BM_SETCHECK, profile.in_cycle as usize, 0);
+        set_hint_hwnd(model.profile.reset, settings.reset_label(index));
+        set_hint_hwnd(model.profile.name, &profile.name);
+        set_hint_hwnd(model.profile.language, &profile.target);
+        set_hint_hwnd(model.profile.shortcut, &profile.shortcut);
+        set_hint_hwnd(model.profile.instruction, &profile.instruction);
+        model.chord = profile.shortcut.clone();
+        InvalidateRect(model.capture, std::ptr::null(), 1);
+        set_hint_hwnd(model.hint, "Test sends a sample to the saved provider. Nothing is pasted or saved to history.");
+    }
+}
+
+unsafe fn read_profile(model: &mut Model) {
+    let fields = &model.profile;
+    let settings = &mut model.base.translation;
+    let profile = &mut settings.profiles[fields.index];
+    unsafe {
+        settings.enabled = SendMessageW(model.ai_enable, BM_GETCHECK, 0, 0) != 0;
+        settings.cycle_shortcut = read_edit_text(fields.cycle).trim().into();
+        settings.remember = SendMessageW(fields.remember, BM_GETCHECK, 0, 0) != 0;
+        profile.in_cycle = SendMessageW(fields.in_cycle, BM_GETCHECK, 0, 0) != 0;
+        settings.timeout_secs = read_edit_text(fields.timeout).trim().parse().unwrap_or(0);
+        profile.enabled = SendMessageW(fields.active, BM_GETCHECK, 0, 0) != 0;
+        profile.name = read_edit_text(fields.name).trim().into();
+        profile.target = read_edit_text(fields.language).trim().into();
+        profile.shortcut = read_edit_text(fields.shortcut).trim().into();
+        profile.instruction = read_edit_text(fields.instruction).trim().into();
+    }
+}
+
 unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
     let ai = values.ai_polish.clone().unwrap_or_default();
     let mark = |on: bool| if on { BST_CHECKED } else { 0 };
@@ -928,7 +1083,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             m,
             0,
             "BUTTON",
-            "Enable AI Polish (3.5 s cap, silent offline fallback)",
+            "Enable AI Polish (8 s cap, silent offline fallback)",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             32,
             82,
@@ -1240,6 +1395,11 @@ unsafe fn paint_dialog(hwnd: HWND, m: &Model) {
     };
 
     match m.mode {
+        SettingsMode::Translations => {
+            draw_text("Translation Profiles", 18, 14, 440, 26, m.title_font, p.text_primary);
+            draw_card(16, 48, 538, 80);
+            draw_card(16, 134, 538, 416);
+        }
         SettingsMode::Smart(kind) => {
             let (title, height) = match kind {
                 SmartRule::Vocabulary => ("Add vocabulary rule", 142),
@@ -1324,7 +1484,9 @@ unsafe fn draw_owner_button(m: &Model, dis: &DrawItemStruct) {
             }
         } else {
             // Left: crisp current shortcut keycap label; Right: teal "Click to record key" prompt.
-            let key_label = chord_display(&m.chord);
+            let key_label = if m.mode == SettingsMode::Translations {
+                chord_display(&unsafe { read_edit_text(m.profile.shortcut) })
+            } else { chord_display(&m.chord) };
             let mut left_rc = RECT {
                 left: rc.left + px(14, dpi),
                 top: rc.top,
@@ -1432,8 +1594,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let m = unsafe { &*raw };
                 let hdc = wparam as HDC;
                 let ctl = lparam as HWND;
-                let on_canvas = ctl == m.hint;
-                let is_checkbox = ctl == m.ai_enable || ctl == m.ai_clean || ctl == m.ai_clear_key;
+                let on_canvas = ctl == m.hint && m.mode != SettingsMode::Translations;
+                let is_checkbox = [m.ai_enable, m.ai_clean, m.ai_clear_key, m.profile.active, m.profile.in_cycle, m.profile.remember].contains(&ctl);
                 let text_col = if is_checkbox { m.palette.text_primary } else { m.palette.text_secondary };
                 let (bg_col, brush) = if on_canvas {
                     (m.palette.canvas, m.canvas_brush)
@@ -1466,6 +1628,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let notify = ((wparam >> 16) & 0xffff) as u16;
             let id = (wparam & 0xffff) as usize;
+            if id == ID_PROFILE_SHORTCUT && u32::from(notify) == EN_CHANGE {
+                unsafe { InvalidateRect((*raw).capture, std::ptr::null(), 1) };
+                return 0;
+            }
+            let switch_profile = (id == ID_PROFILE && notify == CBN_SELCHANGE)
+                || (notify == 0 && matches!(id, ID_ADD_PROFILE | ID_RESET_PROFILE | ID_MOVE_UP | ID_MOVE_DOWN));
+            if switch_profile || (notify == 0 && matches!(id, ID_OK | ID_AI_TEST)) {
+                let model = unsafe { &mut *raw };
+                if model.capturing {
+                    model.capturing = false;
+                    unsafe {
+                        stop_capture();
+                        InvalidateRect(model.capture, std::ptr::null(), 1);
+                    }
+                }
+            }
+            if switch_profile {
+                unsafe {
+                    let model = &mut *raw;
+                    read_profile(model);
+                    let index = match id {
+                        ID_ADD_PROFILE => model.base.translation.add(),
+                        ID_MOVE_UP => model.base.translation.move_profile(model.profile.index, -1),
+                        ID_MOVE_DOWN => model.base.translation.move_profile(model.profile.index, 1),
+                        ID_RESET_PROFILE => model.base.translation.reset_or_delete(model.profile.index),
+                        _ => SendMessageW(model.combo, CB_GETCURSEL, 0, 0).max(0) as usize,
+                    };
+                    show_profile(model, index);
+                }
+                return 0;
+            }
             if (id == ID_AI_ENDPOINT && u32::from(notify) == EN_CHANGE)
                 || (id == ID_AI_PROVIDER && notify == CBN_SELCHANGE)
             {
@@ -1530,7 +1723,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return 0;
             }
             match id {
-                ID_CAPTURE => unsafe { begin_capture(raw) },
+                ID_CAPTURE | ID_RECORD_CYCLE => {
+                    if unsafe { (*raw).capturing } { return 0; }
+                    unsafe { (*raw).profile.recording_cycle = id == ID_RECORD_CYCLE; }
+                    invalidate_test();
+                    unsafe { begin_capture(raw) };
+                }
                 ID_AI_TEST => unsafe { run_ai_test(hwnd, raw) },
                 ID_OK => unsafe { submit(hwnd, raw) },
                 ID_CANCEL => unsafe {
@@ -1555,9 +1753,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return 0;
             }
             let status_ctl = unsafe { (*raw).ai_status };
-            let text = AI_TEST.lock().ok().and_then(|mut s| s.message.take());
+            let text = AI_TEST.lock().ok().filter(|slot| slot.hwnd == hwnd as isize).and_then(|mut slot| slot.message.take());
             if let Some(msg_txt) = text {
                 unsafe { SetWindowTextW(status_ctl, wide(&msg_txt).as_ptr()) };
+            }
+            0
+        }
+        WM_PROFILE_SAVED => {
+            if raw.is_null() { return 0; }
+            let save = {
+                let mut slot = PROFILE_SAVE.lock().unwrap_or_else(|error| error.into_inner());
+                slot.take_if(|save| save.hwnd == hwnd as isize && save.result.is_some())
+            };
+            let Some(save) = save else { return 0; };
+            invalidate_test();
+            let model = unsafe { &mut *raw };
+            unsafe { read_profile(model) };
+            match save.result.unwrap() {
+                Err(error) => set_hint_hwnd(model.hint, &error),
+                Ok(()) if model.base.translation == save.snapshot => { unsafe { DestroyWindow(hwnd) }; }
+                Ok(()) => set_hint_hwnd(model.hint, "Saved. Newer edits have not been saved."),
             }
             0
         }
@@ -1567,10 +1782,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             unsafe { stop_capture() };
+            if let Ok(mut slot) = PROFILE_SAVE.lock() {
+                slot.take_if(|save| save.hwnd == hwnd as isize);
+            }
             if let Ok(mut slot) = AI_TEST.lock()
                 && slot.hwnd == hwnd as isize
             {
                 slot.hwnd = 0;
+                slot.revision = slot.revision.wrapping_add(1);
                 slot.message = None;
             }
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
@@ -1595,22 +1814,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 unsafe fn run_ai_test(hwnd: HWND, raw: *mut Model) {
-    let (ai_cfg, draft_key, status_ctl) = {
+    let revision = invalidate_test();
+    let translation = if unsafe { (*raw).mode } == SettingsMode::Translations {
+        let model = unsafe { &mut *raw };
+        unsafe { read_profile(model) };
+        let settings = &model.base.translation;
+        if let Err(error) = settings.validated_bindings(&model.base.chord) { set_hint_hwnd(model.hint, &error); return; }
+        Some((settings.profiles[model.profile.index].clone(), settings.timeout_secs))
+    } else { None };
+    let (ai_cfg, draft_key, status_ctl) = if translation.is_some() {
+        let model = unsafe { &*raw };
+        (model.base.ai_polish.clone().unwrap_or_default(), None, model.ai_status)
+    } else {
         let m = unsafe { &*raw };
         let (cfg, key, clear) = unsafe { read_ai_from_dialog(m) };
         let draft = if clear { Some(String::new()) } else { Some(key).filter(|key| !key.trim().is_empty()) };
         (cfg, draft, m.ai_status)
     };
-    unsafe { SetWindowTextW(status_ctl, wide("Testing connection…").as_ptr()) };
+    let progress = if translation.is_some() { "Translating a sample…" } else { "Testing connection…" };
+    set_hint_hwnd(status_ctl, progress);
     let target_hwnd = hwnd as isize;
     let _ = thread::Builder::new().name(String::from("walkie-ai-test-dlg")).spawn(move || {
-        let res = ai_polish::test_connection(&ai_cfg, draft_key.as_deref());
-        let text = match res {
-            Ok(msg) => format!("OK: {msg}"),
-            Err(e) => format!("Error: {e}"),
+        let text = if let Some((profile, seconds)) = translation {
+            match crate::translation::test_profile(&ai_cfg, &profile, seconds) {
+                Ok(text) => format!("{} · {text}", profile.name),
+                Err(error) => format!("Error: {error}"),
+            }
+        } else {
+            match ai_polish::test_connection(&ai_cfg, draft_key.as_deref()) {
+                Ok(msg) => format!("OK: {msg}"),
+                Err(error) => format!("Error: {error}"),
+            }
         };
         if let Ok(mut slot) = AI_TEST.lock()
             && slot.hwnd == target_hwnd
+            && slot.revision == revision
         {
             slot.message = Some(text);
             unsafe { PostMessageW(target_hwnd as HWND, WM_AI_TEST, 0, 0) };
@@ -1620,8 +1858,26 @@ unsafe fn run_ai_test(hwnd: HWND, raw: *mut Model) {
 
 unsafe fn submit(hwnd: HWND, raw: *mut Model) {
     let (command, tx) = {
-        let m = unsafe { &*raw };
+        let m = unsafe { &mut *raw };
         let command = match m.mode {
+            SettingsMode::Translations => {
+                invalidate_test();
+                unsafe { read_profile(m) };
+                let snapshot = m.base.translation.clone();
+                if let Err(error) = snapshot.validated_bindings(&m.base.chord) { set_hint_hwnd(m.hint, &error); return; }
+                let mut slot = PROFILE_SAVE.lock().unwrap_or_else(|error| error.into_inner());
+                if slot.is_some() { return; }
+                let message = match snapshot.submit(&m.tx) {
+                    Ok(id) => {
+                        *slot = Some(ProfileSave { hwnd: hwnd as isize, id, snapshot, result: None });
+                        "Saving…".to_string()
+                    }
+                    Err(error) => error,
+                };
+                drop(slot);
+                set_hint_hwnd(m.hint, &message);
+                return;
+            }
             SettingsMode::Smart(kind) => {
                 let spoken = unsafe { read_edit_text(m.spoken) };
                 let written = unsafe { read_edit_text(m.written) };
@@ -1633,6 +1889,10 @@ unsafe fn submit(hwnd: HWND, raw: *mut Model) {
                 command
             }
             SettingsMode::ShortcutMic => {
+                if m.chord != m.base.chord && let Err(error) = m.base.translation.bindings(&m.chord) {
+                    set_hint_hwnd(m.hint, &error);
+                    return;
+                }
                 let sel = unsafe { SendMessageW(m.combo, CB_GETCURSEL, 0, 0) };
                 Cmd::ApplySettings {
                     device: if sel <= 0 { None } else { m.devices.get(sel as usize - 1).cloned() },
@@ -1731,8 +1991,14 @@ unsafe fn finish_capture(raw: *mut Model) {
         let hint_text = match result {
             Some(Captured::Chord(chord)) => {
                 let text = chord.describe().to_lowercase();
-                if Chord::parse(&text).is_ok() {
+                if m.mode == SettingsMode::Translations && text.len() == 1 && text.as_bytes()[0].is_ascii_alphanumeric() {
+                    Some("Only a letter or digit was detected. Fn may be invisible. To bind a single key, type it in the shortcut field.")
+                } else if Chord::parse(&text).is_ok() {
                     m.chord = text;
+                    if m.mode == SettingsMode::Translations {
+                        let field = if m.profile.recording_cycle { m.profile.cycle } else { m.profile.shortcut };
+                        set_hint_hwnd(field, &m.chord);
+                    }
                     Some("New shortcut ready. Click Save to keep it.")
                 } else {
                     Some("That key is not supported.")
@@ -1753,7 +2019,7 @@ unsafe fn finish_capture(raw: *mut Model) {
     unsafe {
         SetWindowTextW(capture_ctl, wide(&button_label).as_ptr());
         InvalidateRect(capture_ctl, std::ptr::null(), 1);
-        SendMessageW(preset_ctl, CB_SETCURSEL, preset_sel, 0);
+        if !preset_ctl.is_null() { SendMessageW(preset_ctl, CB_SETCURSEL, preset_sel, 0); }
     }
 }
 
@@ -1863,11 +2129,13 @@ mod tests {
             sound_cues: true,
             latinize_english_terms: true,
             ai_polish: Some(AiPolishConfig::default()),
+            translation: Default::default(),
         };
         let devices = vec![String::from("Microphone (Test)"), String::from("Line in")];
         for mode in [
             SettingsMode::ShortcutMic,
             SettingsMode::AiPolish,
+            SettingsMode::Translations,
             SettingsMode::Smart(SmartRule::Vocabulary),
             SettingsMode::Smart(SmartRule::Snippet),
         ] {

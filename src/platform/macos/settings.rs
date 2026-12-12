@@ -301,7 +301,7 @@ fn update_record_ui(recording: bool, hint: Option<&str>) {
     });
 }
 
-fn make_label(
+pub(super) fn make_label(
     mtm: MainThreadMarker,
     frame: NSRect,
     text: &str,

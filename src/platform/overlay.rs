@@ -9,13 +9,12 @@
 // own, created with `WS_EX_NOACTIVATE` so it never takes focus from the window the
 // text will be typed into; the committed text still goes in only on release.
 //
-// Layout is Uniscribe (usp10). `ScriptItemize` splits the paragraph into bidi runs
-// and records each one's embedding level, `ScriptLayout` turns those levels into
-// visual order, and `ScriptStringAnalyse`/`ScriptStringOut` shape each run (so
-// Persian letters join) and draw it. That is why a Persian sentence reads
-// right-to-left here as it will in the target application, and why a mixed line
-// puts its Persian run on the correct side. A paragraph whose first strong
-// character is Persian is also aligned to the right, as the target will show it.
+// Layout is Uniscribe (usp10). Each wrapped line is handed to `ScriptStringAnalyse`
+// with both `SCRIPT_CONTROL` and `SCRIPT_STATE` (`uBidiLevel = 1` + `SSA_RTL` for
+// RTL paragraphs), so Uniscribe runs the full Unicode Bidirectional Algorithm,
+// shapes Persian cursive glyphs, mirrors punctuation, and places mixed runs in
+// exact visual order in one pass. A paragraph whose first strong character is
+// Persian is also aligned to the right, as the target will show it.
 //
 // Long text wraps onto up to four lines and the card grows to fit, so no word is
 // cut off at the right edge; only past those lines does the card drop its oldest
@@ -38,16 +37,16 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Globalization::{
-    SCRIPT_ITEM, SCRIPT_STATE, SSA_FALLBACK, SSA_GLYPHS, SSA_LINK, SSA_RTL, ScriptItemize,
-    ScriptLayout, ScriptStringAnalyse, ScriptStringFree, ScriptStringOut, ScriptString_pSize,
+    SCRIPT_CONTROL, SCRIPT_STATE, SSA_FALLBACK, SSA_GLYPHS, SSA_LINK, SSA_RTL, ScriptStringAnalyse,
+    ScriptStringFree, ScriptStringOut, ScriptString_pSize,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW,
     CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, DrawTextW, EndPaint,
-    FW_NORMAL, FillRect, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, GetDC, GetDeviceCaps,
-    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, InvalidateRect, LOGPIXELSY, OUT_TT_PRECIS,
-    PAINTSTRUCT, ReleaseDC, RemoveFontMemResourceEx, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, TRANSPARENT,
+    FW_NORMAL, FillRect, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_RTLREADING, DT_SINGLELINE, GetDC,
+    GetDeviceCaps, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, InvalidateRect, LOGPIXELSY,
+    OUT_TT_PRECIS, PAINTSTRUCT, ReleaseDC, RemoveFontMemResourceEx, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -237,6 +236,10 @@ impl Drop for Line {
 }
 
 /// Shape and bidi-order one line using paragraph base direction `rtl`.
+///
+/// Both `SCRIPT_CONTROL` and `SCRIPT_STATE` MUST be passed non-null to
+/// `ScriptStringAnalyse`; otherwise Uniscribe disables the Unicode Bidirectional
+/// Algorithm and lays out punctuation-separated Persian clauses left-to-right.
 fn shape(hdc: HDC, text: &str, rtl: bool) -> Line {
     // Uniscribe refused this line: `-1` tells the painter to use GDI instead.
     let refused = || Line { pieces: Vec::new(), width: -1, text: text.to_owned() };
@@ -246,99 +249,40 @@ fn shape(hdc: HDC, text: &str, rtl: bool) -> Line {
         return Line { pieces: Vec::new(), width: 0, text: String::new() };
     }
 
-    let mut base_state: SCRIPT_STATE = unsafe { std::mem::zeroed() };
+    let control: SCRIPT_CONTROL = unsafe { std::mem::zeroed() };
+    let mut state: SCRIPT_STATE = unsafe { std::mem::zeroed() };
     if rtl {
         // uBidiLevel is the low 5 bits of SCRIPT_STATE._bitfield (1 = RTL paragraph base).
-        base_state._bitfield = 1;
+        state._bitfield = 1;
     }
-
-    // Microsoft docs require `pItems` to hold at least `cMaxItems + 1` elements
-    // so Uniscribe can write the terminal sentinel item with `iCharPos == cch`.
-    let max_items = (cch + 1).max(2);
-    let mut items: Vec<SCRIPT_ITEM> = Vec::with_capacity((max_items + 1) as usize);
-    let mut count = 0i32;
+    let flags = SSA_GLYPHS | SSA_LINK | SSA_FALLBACK | if rtl { SSA_RTL } else { 0 };
+    let mut ssa: *mut core::ffi::c_void = std::ptr::null_mut();
     let hr = unsafe {
-        ScriptItemize(
-            utf16.as_ptr(),
+        ScriptStringAnalyse(
+            hdc,
+            utf16.as_ptr() as *const core::ffi::c_void,
             cch,
-            max_items,
+            cch * 3 / 2 + 16,
+            -1,
+            flags,
+            0,
+            &control,
+            &state,
             std::ptr::null(),
-            &base_state,
-            items.as_mut_ptr(),
-            &mut count,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut ssa,
         )
     };
-    if hr < 0 || count <= 0 || (count as usize) > max_items as usize {
+    if hr < 0 || ssa.is_null() {
         return refused();
     }
-    unsafe { items.set_len(count as usize) };
-
-    // Read `uBidiLevel` from `SCRIPT_ANALYSIS.s` (SCRIPT_STATE), not `eScript`.
-    let levels: Vec<u8> = items.iter().map(|it| (it.a.s._bitfield & 0x1F) as u8).collect();
-    let mut visual: Vec<i32> = vec![0; levels.len()];
-    let mut _logical: Vec<i32> = vec![0; levels.len()];
-    let hr = unsafe { ScriptLayout(levels.len() as i32, levels.as_ptr(), visual.as_mut_ptr(), _logical.as_mut_ptr()) };
-    if hr < 0 {
-        return refused();
+    let mut width = 0;
+    let size = unsafe { ScriptString_pSize(ssa) };
+    if !size.is_null() {
+        width = unsafe { (*size).cx };
     }
-
-    let mut line = Line { pieces: Vec::new(), width: 0, text: text.to_owned() };
-    let mut x = 0;
-    for &v in &visual {
-        let idx = v as usize;
-        if idx >= items.len() {
-            return refused();
-        }
-        let start: usize = items[idx].iCharPos as usize;
-        let end: usize = if (idx + 1) < items.len() {
-            items[idx + 1].iCharPos as usize
-        } else {
-            utf16.len()
-        };
-        if start > end || end > utf16.len() {
-            return refused();
-        }
-        let run = &utf16[start..end];
-        if run.is_empty() {
-            continue;
-        }
-        let run_rtl = (levels[idx] & 1) == 1;
-        let mut run_state: SCRIPT_STATE = unsafe { std::mem::zeroed() };
-        run_state._bitfield = levels[idx] as u16;
-        let flags = SSA_GLYPHS | SSA_LINK | SSA_FALLBACK | if run_rtl { SSA_RTL } else { 0 };
-        let mut ssa: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hr = unsafe {
-            ScriptStringAnalyse(
-                hdc,
-                run.as_ptr() as *const core::ffi::c_void,
-                run.len() as i32,
-                run.len() as i32 * 3 / 2 + 16,
-                -1,
-                flags,
-                0,
-                std::ptr::null(),
-                &run_state,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                &mut ssa,
-            )
-        };
-        if hr < 0 || ssa.is_null() {
-            // One refused run falls the whole line back to GDI. Dropping `line`
-            // here frees the runs already shaped.
-            return refused();
-        }
-        let mut width = 0;
-        let size = unsafe { ScriptString_pSize(ssa) };
-        if !size.is_null() {
-            width = unsafe { (*size).cx };
-        }
-        line.pieces.push(Piece { ssa, x });
-        x += width;
-    }
-    line.width = x;
-    line
+    Line { pieces: vec![Piece { ssa, x: 0 }], width, text: text.to_owned() }
 }
 
 /// Break `text` into lines no wider than `width`, then shape each one.
@@ -726,7 +670,7 @@ unsafe fn paint(hwnd: HWND) {
                     utf16.as_ptr(),
                     utf16.len() as i32,
                     &mut area,
-                    DT_SINGLELINE | DT_NOPREFIX | if rtl { DT_RIGHT } else { DT_LEFT },
+                    DT_SINGLELINE | DT_NOPREFIX | if rtl { DT_RIGHT | DT_RTLREADING } else { DT_LEFT },
                 )
             };
             continue;

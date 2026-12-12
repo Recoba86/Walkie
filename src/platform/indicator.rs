@@ -86,13 +86,13 @@ static SHOWN: AtomicU32 = AtomicU32::new(0);
 static WORDS: AtomicUsize = AtomicUsize::new(0);
 /// Active language badge (`AUTO`, `FA`, `EN`, ...) displayed on the recording pill.
 static LANG_BADGE: Mutex<String> = Mutex::new(String::new());
+static NOTICE: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
 
 impl Indicator {
     /// Update the language badge shown on the recording pill (`AUTO`, `FA`, `EN`, ...).
     pub fn set_lang_badge(&self, code: &str) {
         if let Ok(mut g) = LANG_BADGE.lock() {
-            g.clear();
-            g.push_str(&code.to_ascii_uppercase());
+            *g = crate::translation::compact_badge(code);
         }
     }
 }
@@ -106,11 +106,21 @@ impl Indicator {
     /// Put the pill on screen. Called on key-down, so it must be cheap and must
     /// never take focus.
     pub fn show(&self) {
+        *NOTICE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        self.display();
+    }
+
+    pub fn show_profile(&self, label: String) {
+        *NOTICE.lock().unwrap_or_else(|error| error.into_inner()) = Some((label, std::time::Instant::now()));
+        self.display();
+    }
+
+    fn display(&self) {
+        WORDS.store(0, Ordering::Relaxed);
+        LEVEL.store(0, Ordering::Relaxed);
         if VISIBLE.swap(true, Ordering::Relaxed) {
             return;
         }
-        WORDS.store(0, Ordering::Relaxed);
-        LEVEL.store(0, Ordering::Relaxed);
         // Synchronous on purpose: the pill must be on screen before the first word
         // could be heard, and the window thread is idle at this point.
         unsafe { SendMessageW(self.hwnd, WM_INDICATOR_SHOW, 0, 0) };
@@ -119,6 +129,7 @@ impl Indicator {
     /// Take the pill down. Called when the recording ends, before the text is
     /// typed: it must not sit over the line the words go into.
     pub fn hide(&self) {
+        *NOTICE.lock().unwrap_or_else(|error| error.into_inner()) = None;
         if !VISIBLE.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -340,6 +351,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if wparam != TIMER_ID {
                 return 0;
             }
+            {
+                let mut notice = NOTICE.lock().unwrap_or_else(|error| error.into_inner());
+                if notice.as_ref().is_some_and(|(_, start)| start.elapsed().as_millis() >= 1500) {
+                    *notice = None;
+                    VISIBLE.store(false, Ordering::Relaxed);
+                    drop(notice);
+                    unsafe { KillTimer(hwnd, TIMER_ID); ShowWindow(hwnd, SW_HIDE); }
+                    return 0;
+                }
+            }
             unsafe { redraw(hwnd) };
             0
         }
@@ -432,6 +453,10 @@ fn draw(m: &Model, c: &Canvas) {
     let pill = rect(dpi, 0, 0, WIDTH, HEIGHT);
     c.shadow(&pill, px(HEIGHT, dpi) as f32 / 2.0, px(5, dpi), 70);
     c.round(&pill, px(HEIGHT, dpi) as f32 / 2.0, Some(BG), Some((0x0035_3134, 1.0)));
+    if let Some((text, _)) = NOTICE.lock().unwrap_or_else(|error| error.into_inner()).as_ref() {
+        c.text(text, &rect(dpi, 10, 0, WIDTH - 10, HEIGHT), m.label.as_ref(), FG, Align::Center);
+        return;
+    }
 
     // The bars: five of them, moving with the level. Once there are words they
     // stand at one height and turn orange, which is the sound becoming text.
@@ -467,7 +492,8 @@ fn draw(m: &Model, c: &Canvas) {
         .unwrap_or_else(|| String::from("AUTO"));
     let text_left = left + 5 * (width + gap) + px(10, dpi);
     let text_right = px(SHADOW + WIDTH - 16, dpi);
-    if words == 0 {
+    let long_badge = badge.chars().count() > 5;
+    if words == 0 && !long_badge {
         c.text(
             &format!("Listening… · {badge}"),
             &RECT { left: text_left, top: px(SHADOW + 10, dpi), right: text_right, bottom: px(SHADOW + HEIGHT - 10, dpi) },
@@ -476,15 +502,17 @@ fn draw(m: &Model, c: &Canvas) {
             Align::Left,
         );
     } else {
+        let label = if long_badge { badge } else { format!("{badge} · {}", count_word(words)) };
+        let detail = if long_badge { format!("Listening · {}", count_word(words)) } else { "turning it into text".to_owned() };
         c.text(
-            &format!("{badge} · {}", count_word(words)),
+            &label,
             &RECT { left: text_left, top: px(SHADOW + 7, dpi), right: text_right, bottom: mid + px(1, dpi) },
             m.label.as_ref(),
             FG,
             Align::Left,
         );
         c.text(
-            "turning it into text",
+            &detail,
             &RECT { left: text_left, top: mid + px(1, dpi), right: text_right, bottom: px(SHADOW + HEIGHT - 12, dpi) },
             m.small.as_ref(),
             MUTED,

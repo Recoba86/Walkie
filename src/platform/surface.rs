@@ -170,6 +170,11 @@ impl Canvas {
         unsafe { std::ptr::write_bytes(self.bits, 0, (self.width * self.height * 4) as usize) }
     }
 
+    pub(super) fn into_bgra(self) -> Vec<u8> {
+        let length = self.width as usize * self.height as usize * 4;
+        unsafe { std::slice::from_raw_parts(self.bits, length) }.to_vec()
+    }
+
     /// A rounded rectangle, filled and optionally outlined. `radius` is clamped to
     /// half the shorter side, so a radius larger than the box makes a pill instead
     /// of a broken path.

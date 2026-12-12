@@ -25,22 +25,25 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSFont,
+    NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSControlTextEditingDelegate, NSCursor, NSEvent, NSFont,
     NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
     NSParagraphStyleAttributeName, NSPopUpButton, NSScrollView, NSScrollerStyle,
-    NSSecureTextField, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWritingDirection,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::ai_polish::{AI_PRESETS, AiPolishConfig, AiProvider};
 use crate::app::{Cmd, Event, SmartRule, View};
-use crate::config::{DeliveryMode, ThemeMode};
+use crate::config::{self, DeliveryMode, ThemeMode};
 use crate::history::{self, HistoryEntry, WeeklyStats};
 use crate::langs;
+use crate::platform::macos::hotkey::{self, CaptureOutcome, Chord};
+use crate::platform::macos::permissions::{self, MicStatus};
 use crate::polish::{self, AppCategory, VOCAB_PACKS, WritingStyle};
+use crate::translation::{self, TranslationConfig};
 
 const WIN_W: f64 = 960.0;
 const WIN_H: f64 = 664.0;
@@ -54,13 +57,25 @@ const TOP_TABS: &[&str] = &[
     "Studio",
     "History",
     "Smart Text",
-    "AI Polish",
+    "AI & Translate",
     "Languages",
     "Settings",
 ];
 
-const TAB_HISTORY: usize = 1;
-const TAB_AI_POLISH: usize = 3;
+pub const TAB_HISTORY: usize = 1;
+pub const TAB_AI: usize = 3;
+pub const TAB_LANGUAGES: usize = 4;
+pub const TAB_SETTINGS: usize = 5;
+
+const SHORTCUT_PRESETS: &[(&str, &str)] = &[
+    ("Ctrl + Opt + D (Default)", "ctrl+opt+d"),
+    ("Fn / Globe (single key — disable macOS Emoji on Fn)", "fn"),
+    ("Right Option (single key)", "rightopt"),
+    ("Right Command (single key)", "rightcmd"),
+    ("Ctrl + Shift + Space", "ctrl+shift+space"),
+    ("Mouse 4 (Side Back)", "mouse4"),
+    ("Mouse 5 (Side Forward)", "mouse5"),
+];
 
 // ---------------------------------------------------------------------------
 // Walkie Signal Adaptive Palette (Light & Dark)
@@ -447,24 +462,23 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
-            rgba(0.071, 0.098, 0.145, 1.0).setFill();
+            rgba(0.055, 0.075, 0.106, 1.0).setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 8.0, 8.0).fill();
 
-            const BARS: [f64; 5] = [5.0, 11.0, 16.0, 10.0, 6.0];
-            let bw = 2.4;
-            let gap = 2.0;
-            let total = 5.0 * bw + 4.0 * gap;
-            let sx = (b.size.width - total) * 0.5;
+            let (tr, tg, tb) = config::WALKIE_TEAL_RGB;
+            rgba(tr as f64 / 255.0, tg as f64 / 255.0, tb as f64 / 255.0, 1.0).setFill();
             let cy = b.size.height * 0.5;
-            for (i, h) in BARS.iter().enumerate() {
-                if i == 2 {
-                    rgba(0.176, 0.831, 0.749, 1.0).setFill();
-                } else {
-                    rgba(0.94, 0.97, 0.99, 0.92).setFill();
-                }
-                let x = sx + i as f64 * (bw + gap);
-                let r = NSRect::new(NSPoint::new(x, cy - h * 0.5), NSSize::new(bw, *h));
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.2, 1.2).fill();
+            for (x, h) in [(5.0, 8.0), (10.5, 16.0), (16.0, 10.0)] {
+                let r = NSRect::new(NSPoint::new(x, cy - h * 0.5), NSSize::new(3.4, h));
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.7, 1.7).fill();
+            }
+            // Cursor I-beam
+            for r in [
+                NSRect::new(NSPoint::new(21.2, cy - 8.0), NSSize::new(4.4, 2.0)),
+                NSRect::new(NSPoint::new(22.4, cy - 8.0), NSSize::new(2.0, 16.0)),
+                NSRect::new(NSPoint::new(21.2, cy + 6.0), NSSize::new(4.4, 2.0)),
+            ] {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 0.9, 0.9).fill();
             }
         }
     }
@@ -589,6 +603,10 @@ enum BadgeTone {
 struct StatusBadgeIvars {
     text: RefCell<String>,
     tone: Cell<BadgeTone>,
+    action: Option<PillAction>,
+    clickable: Cell<bool>,
+    hovered: Cell<bool>,
+    pressed: Cell<bool>,
 }
 
 define_class!(
@@ -603,6 +621,9 @@ define_class!(
             let b = self.bounds();
             let p = palette(is_dark_view(self));
             let tone = self.ivars().tone.get();
+            let interactive = self.ivars().action.is_some() && self.ivars().clickable.get();
+            let hov = interactive && self.ivars().hovered.get();
+            let prs = interactive && self.ivars().pressed.get();
             let (dot_col, text_col, fill_col) = match tone {
                 BadgeTone::Ready => (
                     &p.ready_dot,
@@ -614,16 +635,38 @@ define_class!(
                     &p.accent_text,
                     p.accent_fill.colorWithAlphaComponent(if p.dark { 0.18 } else { 0.11 }),
                 ),
-                BadgeTone::Warning => (
-                    &p.warn_dot,
-                    &p.warn_text,
-                    p.warn_dot.colorWithAlphaComponent(if p.dark { 0.16 } else { 0.11 }),
-                ),
+                BadgeTone::Warning => {
+                    let alpha = if prs {
+                        if p.dark { 0.30 } else { 0.24 }
+                    } else if hov {
+                        if p.dark { 0.24 } else { 0.18 }
+                    } else if p.dark {
+                        0.16
+                    } else {
+                        0.11
+                    };
+                    (&p.warn_dot, &p.warn_text, p.warn_dot.colorWithAlphaComponent(alpha))
+                }
                 BadgeTone::Neutral => (&p.text_tertiary, &p.text_secondary, p.surface_inset.clone()),
             };
             let rad = b.size.height * 0.5;
             fill_col.setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, rad, rad).fill();
+            if interactive && tone == BadgeTone::Warning {
+                let border_alpha = if hov || prs { 0.55 } else { 0.28 };
+                let inset = NSRect::new(
+                    NSPoint::new(b.origin.x + 0.5, b.origin.y + 0.5),
+                    NSSize::new((b.size.width - 1.0).max(1.0), (b.size.height - 1.0).max(1.0)),
+                );
+                let stroke = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    inset,
+                    (rad - 0.5).max(1.0),
+                    (rad - 0.5).max(1.0),
+                );
+                stroke.setLineWidth(1.0);
+                p.warn_dot.colorWithAlphaComponent(border_alpha).setStroke();
+                stroke.stroke();
+            }
 
             dot_col.setFill();
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
@@ -638,7 +681,7 @@ define_class!(
                 &text,
                 NSRect::new(
                     NSPoint::new(22.0, (b.size.height - 15.0) * 0.5),
-                    NSSize::new((b.size.width - 30.0).max(20.0), 16.0),
+                    NSSize::new((b.size.width - 26.0).max(20.0), 16.0),
                 ),
                 &font,
                 text_col,
@@ -647,22 +690,97 @@ define_class!(
                 true,
             );
         }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            if self.ivars().action.is_some() && self.ivars().clickable.get() {
+                let cursor = NSCursor::pointingHandCursor();
+                self.addCursorRect_cursor(self.bounds(), &cursor);
+            }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            if self.ivars().action.is_some() && self.ivars().clickable.get() {
+                self.ivars().hovered.set(true);
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            if self.ivars().hovered.replace(false) || self.ivars().pressed.replace(false) {
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            if self.ivars().action.is_some() && self.ivars().clickable.get() {
+                self.ivars().pressed.set(true);
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            let was_pressed = self.ivars().pressed.replace(false);
+            let is_hov = self.ivars().hovered.get();
+            self.setNeedsDisplay(true);
+            if was_pressed
+                && is_hov
+                && self.ivars().clickable.get()
+                && let Some(action) = self.ivars().action
+            {
+                dispatch_pill_action(action);
+            }
+        }
     }
 );
 
 impl StatusBadgeView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        Self::build(mtm, frame, None)
+    }
+
+    fn new_clickable(mtm: MainThreadMarker, frame: NSRect, action: PillAction) -> Retained<Self> {
+        Self::build(mtm, frame, Some(action))
+    }
+
+    fn build(mtm: MainThreadMarker, frame: NSRect, action: Option<PillAction>) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(StatusBadgeIvars {
             text: RefCell::new(String::from("Ready · Auto")),
             tone: Cell::new(BadgeTone::Ready),
+            action,
+            clickable: Cell::new(false),
+            hovered: Cell::new(false),
+            pressed: Cell::new(false),
         });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        if action.is_some() {
+            install_hover_tracking(&v);
+        }
+        v
     }
 
     fn update(&self, text: String, tone: BadgeTone) {
         *self.ivars().text.borrow_mut() = text;
         self.ivars().tone.set(tone);
         self.setNeedsDisplay(true);
+    }
+
+    fn set_clickable(&self, clickable: bool) {
+        let prev = self.ivars().clickable.replace(clickable);
+        if !clickable {
+            self.ivars().hovered.set(false);
+            self.ivars().pressed.set(false);
+        }
+        if prev != clickable {
+            if let Some(win) = self.window() {
+                win.invalidateCursorRectsForView(self);
+            }
+            self.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -696,6 +814,23 @@ enum PillAction {
     RemovePack(usize),
     CheckUpdates,
     CopyRecent(usize),
+    // Inline Profiles tab actions
+    ProfMoveUp,
+    ProfMoveDown,
+    ProfAdd,
+    ProfReset,
+    ProfRecordCycle,
+    ProfRecordDirect,
+    ProfClearDirect,
+    ProfTest,
+    ProfSave,
+    // Inline Settings tab actions
+    SetRecordShortcut,
+    SetApplyShortcut,
+    SetGrantMic,
+    SetGrantAx,
+    StatusBadgePermissions,
+    SetIconColor(usize),
 }
 
 struct PillButtonIvars {
@@ -856,6 +991,7 @@ impl PillButtonView {
 enum SegAction {
     QuickStyle,
     SmartSubtab,
+    AiSubtab,
     CategoryStyle(usize),
     HistoryFilter,
 }
@@ -965,6 +1101,10 @@ enum SwitchAction {
     AiEnable,
     AiClean,
     VocabPack(usize),
+    ProfEnable,
+    ProfRemember,
+    ProfActive,
+    ProfInCycle,
 }
 
 struct ToggleSwitchIvars {
@@ -1460,6 +1600,158 @@ impl WeeklyBarsView {
 }
 
 // ---------------------------------------------------------------------------
+// Active Tray Icon Color Swatch Control
+// ---------------------------------------------------------------------------
+
+struct ColorSwatchIvars {
+    index: usize,
+    label: &'static str,
+    rgb: Option<(u8, u8, u8)>,
+    selected: Cell<bool>,
+    hovered: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ColorSwatchIvars]
+    struct ColorSwatchView;
+
+    impl ColorSwatchView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            let p = palette(is_dark_view(self));
+            let sel = self.ivars().selected.get();
+            let hov = self.ivars().hovered.get();
+
+            let bg = if sel {
+                p.accent_fill.colorWithAlphaComponent(0.16)
+            } else if hov {
+                p.surface_hover.clone()
+            } else {
+                p.surface_inset.clone()
+            };
+            bg.setFill();
+            let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 8.0, 8.0);
+            pill.fill();
+
+            if sel {
+                p.accent_fill.setStroke();
+                pill.setLineWidth(1.5);
+                pill.stroke();
+            } else {
+                p.hairline.setStroke();
+                pill.setLineWidth(1.0);
+                pill.stroke();
+            }
+
+            let dot_col = match self.ivars().rgb {
+                Some((r, g, b)) => rgba(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0),
+                None => {
+                    let (r, g, b) = super::tray::system_accent_rgb();
+                    rgba(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0)
+                }
+            };
+            let dot_rect = NSRect::new(NSPoint::new(8.0, (b.size.height - 12.0) * 0.5), NSSize::new(12.0, 12.0));
+            dot_col.setFill();
+            let dot = NSBezierPath::bezierPathWithOvalInRect(dot_rect);
+            dot.fill();
+            p.hairline.setStroke();
+            dot.setLineWidth(0.8);
+            dot.stroke();
+
+            let font = if sel {
+                NSFont::systemFontOfSize_weight(11.5, 0.3)
+            } else {
+                NSFont::systemFontOfSize(11.5)
+            };
+            let tc = if sel { &p.accent_text } else { &p.text_primary };
+            draw_text(
+                self.ivars().label,
+                NSRect::new(NSPoint::new(24.0, (b.size.height - 15.0) * 0.5), NSSize::new((b.size.width - 30.0).max(12.0), 16.0)),
+                &font,
+                tc,
+                NSTextAlignment::Left,
+                false,
+                true,
+            );
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(true);
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(false);
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            if self.ivars().hovered.get() {
+                dispatch_pill_action(PillAction::SetIconColor(self.ivars().index));
+            }
+        }
+    }
+);
+
+impl ColorSwatchView {
+    fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        index: usize,
+        label: &'static str,
+        rgb: Option<(u8, u8, u8)>,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(ColorSwatchIvars {
+            index,
+            label,
+            rgb,
+            selected: Cell::new(false),
+            hovered: Cell::new(false),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        let opts = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
+                opts,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
+        view
+    }
+
+    fn set_selected(&self, sel: bool) {
+        if self.ivars().selected.replace(sel) != sel {
+            self.setNeedsDisplay(true);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordTarget {
+    None,
+    PrimaryShortcut,
+    CycleShortcut,
+    ProfileShortcut,
+}
+
+// ---------------------------------------------------------------------------
 // Action Dispatchers & Delegate
 // ---------------------------------------------------------------------------
 
@@ -1467,11 +1759,24 @@ struct HomeTargetIvars {
     tx: Sender<Event>,
     tab: Cell<usize>,
     smart_subtab: Cell<usize>,
+    ai_subtab: Cell<usize>,
     hist_category: Cell<usize>,
     selected_history_id: Cell<Option<u64>>,
     filtered_history: RefCell<Vec<HistoryEntry>>,
     history_row_views: RefCell<Vec<Retained<HistoryRowView>>>,
     ai_fields_loaded: Cell<bool>,
+    // Inline Profiles state
+    prof_draft: RefCell<Option<TranslationConfig>>,
+    prof_index: Cell<usize>,
+    prof_dirty: Cell<bool>,
+    prof_saving: RefCell<Option<(u64, TranslationConfig)>>,
+    prof_revision: Cell<u64>,
+    capture_revision: Cell<u64>,
+    // Inline Settings state
+    set_chord_loaded: RefCell<Option<String>>,
+    devices: RefCell<Vec<String>>,
+    recording: Cell<RecordTarget>,
+    ax_prompted: Cell<bool>,
 }
 
 define_class!(
@@ -1482,9 +1787,29 @@ define_class!(
 
     unsafe impl NSObjectProtocol for HomeTarget {}
 
+    unsafe impl NSControlTextEditingDelegate for HomeTarget {
+        #[unsafe(method(controlTextDidChange:))]
+        fn control_text_did_change(&self, _notification: &NSNotification) {
+            self.ivars().prof_dirty.set(true);
+            self.invalidate_sample();
+            HOME.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    set_prof_status(state, "Unsaved changes — click Save Profiles to apply.", None);
+                }
+            });
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for HomeTarget {}
+
     unsafe impl NSWindowDelegate for HomeTarget {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
+            HOME.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    cancel_active_capture(state);
+                }
+            });
             sender.orderOut(None);
             false
         }
@@ -1537,20 +1862,84 @@ define_class!(
             };
             let _ = self.ivars().tx.send(Event::Cmd(Cmd::SetTheme(theme)));
         }
+
+        #[unsafe(method(onProfileSelected:))]
+        fn on_profile_selected(&self, sender: Option<&NSPopUpButton>) {
+            let Some(pop) = sender else { return };
+            let idx = pop.indexOfSelectedItem().max(0) as usize;
+            HOME.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    read_profile_form(state);
+                    show_profile_index(state, idx);
+                    set_prof_status(state, "Test Sample uses the saved provider. Nothing is pasted or saved to history.", None);
+                }
+            });
+        }
+
+        #[unsafe(method(onShortcutPresetChanged:))]
+        fn on_shortcut_preset_changed(&self, sender: Option<&NSPopUpButton>) {
+            let Some(pop) = sender else { return };
+            let idx = pop.indexOfSelectedItem();
+            if idx <= 0 {
+                return;
+            }
+            if let Some((_, cfg_str)) = SHORTCUT_PRESETS.get((idx - 1) as usize)
+                && let Ok(chord) = Chord::parse(cfg_str)
+            {
+                HOME.with(|cell| {
+                    if let Some(state) = cell.borrow().as_ref() {
+                        state.set_chord_field.setStringValue(&NSString::from_str(&chord.describe()));
+                        let hint = if *cfg_str == "fn" {
+                            "Selected Fn — tip: set macOS Keyboard → Press 🌐 key to → Do Nothing, then click Apply."
+                        } else {
+                            "Preset selected — click Apply to activate."
+                        };
+                        state.set_chord_hint.setStringValue(&NSString::from_str(hint));
+                        state.set_preset_pop.selectItemAtIndex(0);
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(onMicChanged:))]
+        fn on_mic_changed(&self, _sender: Option<&NSPopUpButton>) {
+            HOME.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    let _ = self.ivars().tx.send(Event::Cmd(Cmd::SetMicrophone(selected_microphone(state))));
+                }
+            });
+        }
     }
 );
 
 impl HomeTarget {
+    fn invalidate_sample(&self) -> u64 {
+        let revision = self.ivars().prof_revision.get().wrapping_add(1);
+        self.ivars().prof_revision.set(revision);
+        revision
+    }
+
     fn new(mtm: MainThreadMarker, tx: Sender<Event>) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(HomeTargetIvars {
             tx,
             tab: Cell::new(0),
             smart_subtab: Cell::new(0),
+            ai_subtab: Cell::new(0),
             hist_category: Cell::new(0),
             selected_history_id: Cell::new(None),
             filtered_history: RefCell::new(Vec::new()),
             history_row_views: RefCell::new(Vec::new()),
             ai_fields_loaded: Cell::new(false),
+            prof_draft: RefCell::new(None),
+            prof_index: Cell::new(0),
+            prof_dirty: Cell::new(false),
+            prof_saving: RefCell::new(None),
+            prof_revision: Cell::new(0),
+            capture_revision: Cell::new(0),
+            set_chord_loaded: RefCell::new(None),
+            devices: RefCell::new(Vec::new()),
+            recording: Cell::new(RecordTarget::None),
+            ax_prompted: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -1563,9 +1952,11 @@ fn dispatch_pill_action(action: PillAction) {
         let tx = &s.target.ivars().tx;
         match action {
             PillAction::OpenSettings => {
-                let _ = tx.send(Event::Cmd(Cmd::OpenSettings));
+                s.target.ivars().tab.set(TAB_SETTINGS);
+                apply_tab(s, TAB_SETTINGS);
             }
             PillAction::RecheckPermissions => {
+                refresh_inline_permissions(s);
                 let _ = tx.send(Event::Cmd(Cmd::RecheckPermissions));
             }
             PillAction::CopyLast => {
@@ -1576,8 +1967,10 @@ fn dispatch_pill_action(action: PillAction) {
                 apply_tab(s, TAB_HISTORY);
             }
             PillAction::OpenAi => {
-                s.target.ivars().tab.set(TAB_AI_POLISH);
-                apply_tab(s, TAB_AI_POLISH);
+                s.target.ivars().tab.set(TAB_AI);
+                s.target.ivars().ai_subtab.set(0);
+                apply_tab(s, TAB_AI);
+                apply_ai_subtab(s, 0);
             }
             PillAction::ClearHistory => {
                 s.target.ivars().selected_history_id.set(None);
@@ -1640,7 +2033,7 @@ fn dispatch_pill_action(action: PillAction) {
             }
             PillAction::ClearAiKey => {
                 s.ai_key_field.setStringValue(&NSString::from_str(""));
-                let cfg = read_ai_form(s);
+                let cfg = LAST_VIEW.with(|view| view.borrow().ai_polish.clone());
                 let _ = tx.send(Event::Cmd(Cmd::SaveAiPolish {
                     config: Box::new(cfg),
                     api_key_update: None,
@@ -1692,6 +2085,76 @@ fn dispatch_pill_action(action: PillAction) {
                     }
                 });
             }
+            PillAction::ProfMoveUp => move_selected_profile(s, -1),
+            PillAction::ProfMoveDown => move_selected_profile(s, 1),
+            PillAction::ProfAdd => add_new_profile(s),
+            PillAction::ProfReset => reset_selected_profile(s),
+            PillAction::ProfRecordCycle => start_inline_capture(s, RecordTarget::CycleShortcut),
+            PillAction::ProfRecordDirect => start_inline_capture(s, RecordTarget::ProfileShortcut),
+            PillAction::ProfClearDirect => {
+                s.target.invalidate_sample();
+                s.prof_shortcut_field.setStringValue(&NSString::from_str(""));
+                s.target.ivars().prof_dirty.set(true);
+                read_profile_form(s);
+                set_prof_status(s, "Direct shortcut cleared. Click Save Profiles to apply.", None);
+            }
+            PillAction::ProfTest => test_selected_profile(s),
+            PillAction::ProfSave => save_profiles_form(s),
+            PillAction::SetRecordShortcut => start_inline_capture(s, RecordTarget::PrimaryShortcut),
+            PillAction::SetApplyShortcut => apply_shortcut_and_mic(s),
+            PillAction::SetGrantMic => {
+                let tx_c = tx.clone();
+                match permissions::microphone_status() {
+                    MicStatus::NotDetermined => {
+                        permissions::request_microphone(move |_| {
+                            let _ = tx_c.send(Event::Cmd(Cmd::RecheckPermissions));
+                        });
+                    }
+                    MicStatus::Authorized => {
+                        let _ = tx_c.send(Event::Cmd(Cmd::RecheckPermissions));
+                    }
+                    MicStatus::Denied | MicStatus::Restricted => {
+                        permissions::open_microphone_settings();
+                    }
+                }
+            }
+            PillAction::SetGrantAx => {
+                if !permissions::accessibility_trusted(false) {
+                    if !s.target.ivars().ax_prompted.replace(true) {
+                        let _ = permissions::accessibility_trusted(true);
+                    } else {
+                        permissions::open_accessibility_settings();
+                    }
+                }
+                let _ = tx.send(Event::Cmd(Cmd::RecheckPermissions));
+            }
+            PillAction::StatusBadgePermissions => {
+                s.target.ivars().tab.set(TAB_SETTINGS);
+                apply_tab(s, TAB_SETTINGS);
+                refresh_inline_permissions(s);
+                if !permissions::accessibility_trusted(false) {
+                    permissions::open_accessibility_settings();
+                } else {
+                    let tx_c = tx.clone();
+                    match permissions::microphone_status() {
+                        MicStatus::NotDetermined => {
+                            permissions::request_microphone(move |_| {
+                                let _ = tx_c.send(Event::Cmd(Cmd::RecheckPermissions));
+                            });
+                        }
+                        MicStatus::Denied | MicStatus::Restricted => {
+                            permissions::open_microphone_settings();
+                        }
+                        MicStatus::Authorized => {}
+                    }
+                }
+                let _ = tx.send(Event::Cmd(Cmd::RecheckPermissions));
+            }
+            PillAction::SetIconColor(idx) => {
+                if let Some((_, val, _)) = config::ACTIVE_ICON_PRESETS.get(idx) {
+                    let _ = tx.send(Event::Cmd(Cmd::SetActiveIconColor((*val).to_owned())));
+                }
+            }
         }
     });
 }
@@ -1711,6 +2174,10 @@ fn dispatch_seg_action(action: SegAction, idx: usize) {
             SegAction::SmartSubtab => {
                 s.target.ivars().smart_subtab.set(idx);
                 apply_smart_subtab(s, idx);
+            }
+            SegAction::AiSubtab => {
+                s.target.ivars().ai_subtab.set(idx);
+                apply_ai_subtab(s, idx);
             }
             SegAction::CategoryStyle(cat_idx) => {
                 if let Some(&category) = AppCategory::ALL.get(cat_idx) {
@@ -1760,7 +2227,12 @@ fn dispatch_switch_action(action: SwitchAction, on: bool) {
                 }));
             }
             SwitchAction::AiEnable | SwitchAction::AiClean => {
-                let cfg = read_ai_form(s);
+                let mut cfg = LAST_VIEW.with(|view| view.borrow().ai_polish.clone());
+                if matches!(action, SwitchAction::AiEnable) {
+                    cfg.enabled = on;
+                } else {
+                    cfg.enhance_clean = on;
+                }
                 let _ = tx.send(Event::Cmd(Cmd::SaveAiPolish {
                     config: Box::new(cfg),
                     api_key_update: None,
@@ -1771,6 +2243,16 @@ fn dispatch_switch_action(action: SwitchAction, on: bool) {
                 if let Some(pack) = VOCAB_PACKS.get(idx) {
                     let _ = tx.send(Event::Cmd(Cmd::ToggleVocabPack(pack.id.to_owned())));
                 }
+            }
+            SwitchAction::ProfEnable
+            | SwitchAction::ProfRemember
+            | SwitchAction::ProfActive
+            | SwitchAction::ProfInCycle => {
+                s.target.invalidate_sample();
+                s.target.ivars().prof_dirty.set(true);
+                read_profile_form(s);
+                update_prof_badge_and_list(s);
+                set_prof_status(s, "Unsaved changes — click Save Profiles to apply.", None);
             }
         }
     });
@@ -1853,6 +2335,7 @@ struct HomeState {
     styles_ai_summary: Retained<NSTextField>,
     latinize_sw: Retained<ToggleSwitchView>,
     pack_sws: Vec<Retained<ToggleSwitchView>>,
+    vocab_packs_note: Retained<NSTextField>,
     vocab_from_field: Retained<NSTextField>,
     vocab_to_field: Retained<NSTextField>,
     vocab_scroll: Retained<NSScrollView>,
@@ -1860,10 +2343,13 @@ struct HomeState {
     snip_expand_field: Retained<NSTextField>,
     snip_scroll: Retained<NSScrollView>,
 
-    // AI Polish pane
+    // AI & Translate pane (2 subtabs: Provider & Polish | Translation)
+    ai_sub_seg: Retained<SegmentedPillView>,
+    ai_subpanes: Vec<Retained<FlippedView>>,
     ai_status_badge: Retained<StatusBadgeView>,
     ai_enable_sw: Retained<ToggleSwitchView>,
     ai_clean_sw: Retained<ToggleSwitchView>,
+    ai_latinize_sw: Retained<ToggleSwitchView>,
     ai_provider_pop: Retained<NSPopUpButton>,
     ai_endpoint_field: Retained<NSTextField>,
     ai_model_field: Retained<NSTextField>,
@@ -1873,16 +2359,49 @@ struct HomeState {
     ai_env_field: Retained<NSTextField>,
     ai_test_lbl: Retained<NSTextField>,
 
+    // Translation subpane (inside AI & Translate)
+    prof_intro_lbl: Retained<NSTextField>,
+    prof_enable_sw: Retained<ToggleSwitchView>,
+    prof_remember_sw: Retained<ToggleSwitchView>,
+    prof_cycle_field: Retained<NSTextField>,
+    prof_record_cycle_btn: Retained<PillButtonView>,
+    prof_timeout_field: Retained<NSTextField>,
+    prof_provider_lbl: Retained<NSTextField>,
+    prof_select_pop: Retained<NSPopUpButton>,
+    prof_reset_btn: Retained<PillButtonView>,
+    prof_guide_tip: Retained<NSTextField>,
+    prof_badge_lbl: Retained<NSTextField>,
+    prof_active_sw: Retained<ToggleSwitchView>,
+    prof_in_cycle_sw: Retained<ToggleSwitchView>,
+    prof_name_field: Retained<NSTextField>,
+    prof_target_field: Retained<NSTextField>,
+    prof_shortcut_field: Retained<NSTextField>,
+    prof_record_direct_btn: Retained<PillButtonView>,
+    prof_instr_field: Retained<NSTextField>,
+    prof_status_lbl: Retained<NSTextField>,
+
     // Languages pane
     lang_mode_pop: Retained<NSPopUpButton>,
     pack_rows: Vec<PackRowWidgets>,
 
-    // Settings pane
-    set_chord_lbl: Retained<NSTextField>,
+    // Settings pane (inline — shortcut, mic, permissions, tray color, behavior)
+    set_chord_field: Retained<NSTextField>,
+    set_record_btn: Retained<PillButtonView>,
+    set_preset_pop: Retained<NSPopUpButton>,
+    set_mic_pop: Retained<NSPopUpButton>,
+    set_chord_hint: Retained<NSTextField>,
+    set_mic_perm_lbl: Retained<NSTextField>,
+    set_mic_ok_lbl: Retained<NSTextField>,
+    set_grant_mic_btn: Retained<PillButtonView>,
+    set_ax_perm_lbl: Retained<NSTextField>,
+    set_ax_ok_lbl: Retained<NSTextField>,
+    set_grant_ax_btn: Retained<PillButtonView>,
+    set_recheck_btn: Retained<PillButtonView>,
     set_hands_free_sw: Retained<ToggleSwitchView>,
     set_delivery_pop: Retained<NSPopUpButton>,
     set_sound_sw: Retained<ToggleSwitchView>,
     set_theme_pop: Retained<NSPopUpButton>,
+    set_color_swatches: Vec<Retained<ColorSwatchView>>,
     set_live_sw: Retained<ToggleSwitchView>,
     set_autostart_sw: Retained<ToggleSwitchView>,
     set_update_lbl: Retained<NSTextField>,
@@ -2083,9 +2602,9 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
 
         let mut nav_items = Vec::with_capacity(TOP_TABS.len());
-        let nav_start_x = 210.0;
-        let nav_w = 88.0;
-        let nav_gap = 4.0;
+        let nav_start_x = 194.0;
+        let nav_w = 94.0;
+        let nav_gap = 2.0;
         for (i, title) in TOP_TABS.iter().enumerate() {
             let x = nav_start_x + (i as f64) * (nav_w + nav_gap);
             let item = TopNavItemView::new(
@@ -2098,9 +2617,10 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             nav_items.push(item);
         }
 
-        let status_badge = StatusBadgeView::new(
+        let status_badge = StatusBadgeView::new_clickable(
             mtm,
-            NSRect::new(NSPoint::new(WIN_W - 184.0, 16.0), NSSize::new(166.0, 26.0)),
+            NSRect::new(NSPoint::new(WIN_W - 186.0, 16.0), NSSize::new(168.0, 26.0)),
+            PillAction::StatusBadgePermissions,
         );
         header.addSubview(&status_badge);
         root.addSubview(&header);
@@ -2576,7 +3096,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         sp_styles.addSubview(&make_label(
             mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, 18.0)),
-            "Walkie detects the active app category automatically. Clean works 100% offline; Formal uses optional AI Polish when enabled.",
+            "Walkie detects the app category. AI Polish is optional for Formal and Clean. As Spoken skips polishing.",
             12.0,
             0.0,
             &muted,
@@ -2674,7 +3194,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         let styles_ai_summary = make_label(
             mtm,
             NSRect::new(NSPoint::new(16.0, 36.0), NSSize::new(ex_w - 32.0, 38.0)),
-            "Currently Off (100% offline). Connect any custom OpenAI-compatible API or local Ollama.",
+            "Ordinary polish is off. Translation Profiles use their own switch.",
             11.5,
             0.0,
             &muted,
@@ -2684,7 +3204,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ai_link_card.addSubview(&PillButtonView::new(
             mtm,
             NSRect::new(NSPoint::new(16.0, 80.0), NSSize::new(ex_w - 32.0, 30.0)),
-            "Open AI Polish Settings →",
+            "Open AI & Translate →",
             ButtonKind::Quiet,
             PillAction::OpenAi,
         ));
@@ -2702,15 +3222,15 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             16.0,
             13.0,
             pw - 32.0,
-            "Convert English tech terms & proper nouns to Latin script (GitHub, GPT, Opus, Skill…)",
+            "Convert English tech terms & proper nouns to Latin script (AI handles this when enabled; offline packs otherwise)",
             SwitchAction::Latinize,
         );
         sp_vocab.addSubview(&lat_card);
 
         let overline_packs = make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 60.0), NSSize::new(340.0, 16.0)),
-            "BUILT-IN VOCABULARY PACKS",
+            NSRect::new(NSPoint::new(0.0, 60.0), NSSize::new(460.0, 16.0)),
+            "BUILT-IN VOCABULARY PACKS (OFFLINE & AI FALLBACK)",
             10.5,
             0.35,
             &accent,
@@ -2750,10 +3270,20 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             pack_sws.push(sw);
         }
 
+        let vocab_packs_note = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 215.0), NSSize::new(pw, 16.0)),
+            "Running offline — enabled built-in packs above convert Persian-transcribed English terms locally.",
+            11.0,
+            0.0,
+            &muted,
+        );
+        sp_vocab.addSubview(&vocab_packs_note);
+
         let overline_vocab = make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 232.0), NSSize::new(360.0, 16.0)),
-            "CUSTOM VOCABULARY OVERRIDES (HIGHEST PRIORITY)",
+            NSRect::new(NSPoint::new(0.0, 242.0), NSSize::new(500.0, 16.0)),
+            "CUSTOM VOCABULARY (CLEAN & FORMAL · OFFLINE AND BEFORE AI)",
             10.5,
             0.35,
             &accent,
@@ -2762,19 +3292,19 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         accent_labels.push(overline_vocab);
         let vocab_from_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 256.0), NSSize::new(260.0, 28.0)),
+            NSRect::new(NSPoint::new(0.0, 264.0), NSSize::new(260.0, 28.0)),
         );
         vocab_from_field.setPlaceholderString(Some(&NSString::from_str("Spoken (e.g. واکی)")));
         let vocab_to_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(268.0, 256.0), NSSize::new(pw - 368.0, 28.0)),
+            NSRect::new(NSPoint::new(268.0, 264.0), NSSize::new(pw - 368.0, 28.0)),
         );
         vocab_to_field.setPlaceholderString(Some(&NSString::from_str("Write as (e.g. Walkie)")));
         sp_vocab.addSubview(&vocab_from_field);
         sp_vocab.addSubview(&vocab_to_field);
         sp_vocab.addSubview(&PillButtonView::new(
             mtm,
-            NSRect::new(NSPoint::new(pw - 90.0, 255.0), NSSize::new(90.0, 30.0)),
+            NSRect::new(NSPoint::new(pw - 90.0, 263.0), NSSize::new(90.0, 30.0)),
             "Add",
             ButtonKind::Primary,
             PillAction::AddVocab,
@@ -2782,7 +3312,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         let vocab_scroll = make_scroll(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 296.0), NSSize::new(pw, sh - 296.0)),
+            NSRect::new(NSPoint::new(0.0, 304.0), NSSize::new(pw, sh - 304.0)),
         );
         sp_vocab.addSubview(&vocab_scroll);
         sp_vocab.setHidden(true);
@@ -2830,26 +3360,40 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         p_smart.setHidden(true);
 
         // ===================================================================
-        // PANE 3: CUSTOM AI POLISH (TWO CLEAN CARDS)
+        // PANE 3: AI & TRANSLATE (UNIFIED TAB WITH 2 SUBTABS)
         // ===================================================================
         let p_ai = FlippedView::new(mtm, pane_rect);
         p_ai.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 28.0)),
-            "Custom AI Polish",
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(204.0, 28.0)),
+            "AI & Translate",
             21.0,
             0.35,
             &primary,
         ));
+        let ai_sub_seg = SegmentedPillView::new(
+            mtm,
+            NSRect::new(NSPoint::new(212.0, 0.0), NSSize::new(296.0, 30.0)),
+            vec!["Provider & Polish", "Translation"],
+            0,
+            SegAction::AiSubtab,
+        );
+        p_ai.addSubview(&ai_sub_seg);
         let ai_status_badge = StatusBadgeView::new(
             mtm,
-            NSRect::new(NSPoint::new(pw - 196.0, 1.0), NSSize::new(196.0, 26.0)),
+            NSRect::new(NSPoint::new(pw - 216.0, 2.0), NSSize::new(216.0, 26.0)),
         );
         p_ai.addSubview(&ai_status_badge);
-        p_ai.addSubview(&make_label(
+
+        let ai_sub_h = ph - 38.0;
+        let ai_sub_rect = NSRect::new(NSPoint::new(0.0, 38.0), NSSize::new(pw, ai_sub_h));
+
+        // --- Subpane 0: Provider & Polish ---
+        let sp_ai_polish = FlippedView::new(mtm, ai_sub_rect);
+        sp_ai_polish.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 32.0), NSSize::new(pw, 18.0)),
-            "Optionally polish dictations using any custom OpenAI-compatible Base URL + API Key, or a local server.",
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, 18.0)),
+            "Connect one AI provider for both Polish and Translation. Polish fixes punctuation, tone & English tech terms in your spoken language (DICT).",
             12.0,
             0.0,
             &muted,
@@ -2858,11 +3402,11 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         // Card 1: Connection & Credentials
         let ai_conn = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 62.0), NSSize::new(pw, 332.0)),
+            NSRect::new(NSPoint::new(0.0, 22.0), NSSize::new(pw, 314.0)),
         );
         let overline_conn = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(320.0, 16.0)),
+            NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(320.0, 16.0)),
             "CONNECTION & CREDENTIALS",
             10.5,
             0.35,
@@ -2873,7 +3417,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         ai_conn.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 44.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, 39.0), NSSize::new(112.0, 18.0)),
             "Quick presets",
             12.0,
             0.25,
@@ -2884,7 +3428,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             let x = 128.0 + (i as f64) * (preset_w + 8.0);
             ai_conn.addSubview(&PillButtonView::new(
                 mtm,
-                NSRect::new(NSPoint::new(x, 38.0), NSSize::new(preset_w, 28.0)),
+                NSRect::new(NSPoint::new(x, 34.0), NSSize::new(preset_w, 26.0)),
                 preset.label,
                 ButtonKind::Quiet,
                 PillAction::AiPreset(i),
@@ -2893,7 +3437,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         ai_conn.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 82.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, 72.0), NSSize::new(112.0, 18.0)),
             "Connection",
             12.5,
             0.25,
@@ -2901,7 +3445,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_provider_pop = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, 78.0), NSSize::new(pw - 144.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, 68.0), NSSize::new(pw - 144.0, 26.0)),
             false,
         );
         ai_provider_pop.addItemWithTitle(&NSString::from_str(AiProvider::OpenAiCompat.label()));
@@ -2910,7 +3454,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         ai_conn.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 118.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, 106.0), NSSize::new(112.0, 18.0)),
             "Base URL",
             12.5,
             0.25,
@@ -2918,7 +3462,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_endpoint_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, 114.0), NSSize::new(pw - 144.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, 102.0), NSSize::new(pw - 144.0, 26.0)),
         );
         ai_endpoint_field.setPlaceholderString(Some(&NSString::from_str(
             "https://api.openai.com/v1  or  https://your-custom-gateway.com/v1",
@@ -2926,7 +3470,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ai_conn.addSubview(&ai_endpoint_field);
         ai_conn.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(128.0, 144.0), NSSize::new(pw - 144.0, 15.0)),
+            NSRect::new(NSPoint::new(128.0, 131.0), NSSize::new(pw - 144.0, 15.0)),
             "Enter any OpenAI-compatible Base URL — /chat/completions is normalized automatically.",
             11.0,
             0.0,
@@ -2935,7 +3479,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         ai_conn.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 172.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, 156.0), NSSize::new(112.0, 18.0)),
             "Model",
             12.5,
             0.25,
@@ -2943,7 +3487,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_model_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, 168.0), NSSize::new(pw - 144.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, 152.0), NSSize::new(pw - 144.0, 26.0)),
         );
         ai_model_field.setPlaceholderString(Some(&NSString::from_str(
             "e.g. gpt-4o-mini, deepseek-chat, qwen2.5:3b, or custom model ID",
@@ -2952,7 +3496,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         ai_conn.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 208.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, 190.0), NSSize::new(112.0, 18.0)),
             "API Key",
             12.5,
             0.25,
@@ -2960,21 +3504,21 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_key_field = NSSecureTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, 204.0), NSSize::new(pw - 252.0, 26.0)),
+            NSRect::new(NSPoint::new(128.0, 186.0), NSSize::new(pw - 252.0, 26.0)),
         );
         ai_key_field.setPlaceholderString(Some(&NSString::from_str(
             "Paste API key (leave empty to keep existing saved key)",
         )));
         let ai_clear_key_btn = PillButtonView::new(
             mtm,
-            NSRect::new(NSPoint::new(pw - 114.0, 203.0), NSSize::new(98.0, 28.0)),
+            NSRect::new(NSPoint::new(pw - 114.0, 185.0), NSSize::new(98.0, 28.0)),
             "Clear Key",
             ButtonKind::DangerGhost,
             PillAction::ClearAiKey,
         );
         let ai_key_badge = make_label(
             mtm,
-            NSRect::new(NSPoint::new(128.0, 234.0), NSSize::new(pw - 144.0, 15.0)),
+            NSRect::new(NSPoint::new(128.0, 216.0), NSSize::new(pw - 144.0, 15.0)),
             "No API key saved yet (optional for local Ollama).",
             11.0,
             0.0,
@@ -2986,7 +3530,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         ai_conn.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 260.0), NSSize::new(112.0, 18.0)),
+            NSRect::new(NSPoint::new(16.0, 242.0), NSSize::new(112.0, 18.0)),
             "Env fallback",
             12.0,
             0.0,
@@ -2994,7 +3538,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let ai_env_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(128.0, 256.0), NSSize::new(pw - 144.0, 24.0)),
+            NSRect::new(NSPoint::new(128.0, 238.0), NSSize::new(pw - 144.0, 24.0)),
         );
         ai_env_field.setPlaceholderString(Some(&NSString::from_str(
             "Optional environment variable name (e.g. OPENAI_API_KEY)",
@@ -3003,21 +3547,21 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         ai_conn.addSubview(&PillButtonView::new(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 290.0), NSSize::new(144.0, 30.0)),
+            NSRect::new(NSPoint::new(16.0, 272.0), NSSize::new(144.0, 30.0)),
             "Test Connection",
             ButtonKind::Quiet,
             PillAction::TestAi,
         ));
         ai_conn.addSubview(&PillButtonView::new(
             mtm,
-            NSRect::new(NSPoint::new(170.0, 290.0), NSSize::new(148.0, 30.0)),
+            NSRect::new(NSPoint::new(170.0, 272.0), NSSize::new(148.0, 30.0)),
             "Save AI Settings",
             ButtonKind::Primary,
             PillAction::SaveAi,
         ));
         let ai_test_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(330.0, 290.0), NSSize::new(pw - 346.0, 32.0)),
+            NSRect::new(NSPoint::new(330.0, 272.0), NSSize::new(pw - 346.0, 32.0)),
             "Click Test Connection to verify your Base URL, model, and key.",
             11.5,
             0.0,
@@ -3025,43 +3569,448 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         );
         ai_test_lbl.setMaximumNumberOfLines(2);
         ai_conn.addSubview(&ai_test_lbl);
-        p_ai.addSubview(&ai_conn);
+        sp_ai_polish.addSubview(&ai_conn);
 
-        // Card 2: Behavior & Privacy
+        // Card 2: Dictation Polish (same language) & Privacy
         let ai_beh = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 408.0), NSSize::new(pw, 152.0)),
+            NSRect::new(NSPoint::new(0.0, 346.0), NSSize::new(pw, 186.0)),
         );
-        ai_beh.set_hairlines(vec![88.0]);
+        ai_beh.set_hairlines(vec![124.0]);
+        let overline_pol = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 11.0), NSSize::new(360.0, 16.0)),
+            "DICTATION POLISH (SAME LANGUAGE · DICT MODE)",
+            10.5,
+            0.35,
+            &accent,
+        );
+        ai_beh.addSubview(&overline_pol);
+        accent_labels.push(overline_pol);
         let ai_enable_sw = add_switch_row(
             mtm,
             &ai_beh,
             16.0,
-            16.0,
+            32.0,
             pw - 32.0,
-            "Enable optional AI Polish (3.5 s cap, automatic offline Clean fallback)",
+            "Enable optional AI Polish on ordinary dictation (8 s cap, automatic offline Clean fallback)",
             SwitchAction::AiEnable,
         );
         let ai_clean_sw = add_switch_row(
             mtm,
             &ai_beh,
             16.0,
-            52.0,
+            62.0,
             pw - 32.0,
             "Also enhance Clean style with AI (otherwise only Formal calls AI)",
             SwitchAction::AiClean,
         );
+        let ai_latinize_sw = add_switch_row(
+            mtm,
+            &ai_beh,
+            16.0,
+            92.0,
+            pw - 32.0,
+            "Write English technical terms & proper nouns in Latin script (synced with Smart Text)",
+            SwitchAction::Latinize,
+        );
         let priv_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 98.0), NSSize::new(pw - 32.0, 44.0)),
-            "Privacy & Security: AI Polish is off by default. Your API key is stored in a dedicated owner-only (0600) local secret file outside config.json and never logged. Remote APIs enforce HTTPS + IP pinning + no redirects; Secure Event Input (passwords) is never sent.",
+            NSRect::new(NSPoint::new(16.0, 132.0), NSSize::new(pw - 32.0, 46.0)),
+            "Polish and Translation share this saved provider, with separate switches and timeouts. Only text is sent; your API key stays in an owner-only file outside config.json. Secure Event Input blocks sending.",
             11.5,
             0.0,
             &muted,
         );
         priv_lbl.setMaximumNumberOfLines(3);
         ai_beh.addSubview(&priv_lbl);
-        p_ai.addSubview(&ai_beh);
+        sp_ai_polish.addSubview(&ai_beh);
+
+        // --- Subpane 1: Translation Profiles ---
+        let sp_ai_trans = FlippedView::new(mtm, ai_sub_rect);
+        let prof_intro_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(pw - 278.0, 30.0)),
+            "Translate & rewrite speech into a target language or style (uses your saved AI provider). Press Fn+B to switch profiles, then hold Fn to speak.",
+            11.5,
+            0.0,
+            &muted,
+        );
+        prof_intro_lbl.setMaximumNumberOfLines(2);
+        sp_ai_trans.addSubview(&prof_intro_lbl);
+        sp_ai_trans.addSubview(&PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(pw - 264.0, 0.0), NSSize::new(124.0, 30.0)),
+            "Test Sample",
+            ButtonKind::Quiet,
+            PillAction::ProfTest,
+        ));
+        sp_ai_trans.addSubview(&PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(pw - 130.0, 0.0), NSSize::new(130.0, 30.0)),
+            "Save Profiles",
+            ButtonKind::Primary,
+            PillAction::ProfSave,
+        ));
+
+        // Card 1: Switching & Cycle settings
+        let prof_top = SurfaceCardView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 38.0), NSSize::new(pw, 108.0)),
+        );
+        prof_top.set_hairlines(vec![62.0]);
+        let overline_p1 = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(280.0, 16.0)),
+            "SWITCHING & CYCLE",
+            10.5,
+            0.35,
+            &accent,
+        );
+        prof_top.addSubview(&overline_p1);
+        accent_labels.push(overline_p1);
+
+        let prof_enable_sw = add_switch_row(
+            mtm,
+            &prof_top,
+            16.0,
+            34.0,
+            420.0,
+            "Enable profile switching & translation",
+            SwitchAction::ProfEnable,
+        );
+        let prof_remember_sw = add_switch_row(
+            mtm,
+            &prof_top,
+            468.0,
+            34.0,
+            pw - 484.0,
+            "Remember active profile on restart",
+            SwitchAction::ProfRemember,
+        );
+
+        prof_top.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 75.0), NSSize::new(108.0, 18.0)),
+            "Switch shortcut",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let prof_cycle_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(124.0, 71.0), NSSize::new(112.0, 26.0)),
+        );
+        prof_cycle_field.setPlaceholderString(Some(&NSString::from_str("Optional")));
+        let prof_record_cycle_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(244.0, 70.0), NSSize::new(82.0, 28.0)),
+            "Record…",
+            ButtonKind::Quiet,
+            PillAction::ProfRecordCycle,
+        );
+        prof_top.addSubview(&prof_cycle_field);
+        prof_top.addSubview(&prof_record_cycle_btn);
+
+        prof_top.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(342.0, 75.0), NSSize::new(76.0, 18.0)),
+            "Timeout (s)",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let prof_timeout_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(420.0, 71.0), NSSize::new(54.0, 26.0)),
+        );
+        prof_top.addSubview(&prof_timeout_field);
+
+        let prof_provider_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(488.0, 75.0), NSSize::new(pw - 504.0, 18.0)),
+            "Shared provider · Configure in Provider & Polish",
+            11.5,
+            0.0,
+            &muted,
+        );
+        prof_provider_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        prof_top.addSubview(&prof_provider_lbl);
+        sp_ai_trans.addSubview(&prof_top);
+
+        // Left column: Profile Selector & Order + Menu Bar Badge Guide
+        let pl_w = 348.0;
+        let pr_x = pl_w + 14.0;
+        let pr_w = pw - pr_x;
+
+        let prof_list_card = SurfaceCardView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 156.0), NSSize::new(pl_w, 166.0)),
+        );
+        let overline_p2 = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(pl_w - 32.0, 16.0)),
+            "PROFILES & CYCLE ORDER",
+            10.5,
+            0.35,
+            &accent,
+        );
+        prof_list_card.addSubview(&overline_p2);
+        accent_labels.push(overline_p2);
+
+        let prof_select_pop = NSPopUpButton::initWithFrame_pullsDown(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(16.0, 32.0), NSSize::new(pl_w - 32.0, 26.0)),
+            false,
+        );
+        unsafe {
+            prof_select_pop.setTarget(Some(&target));
+            prof_select_pop.setAction(Some(sel!(onProfileSelected:)));
+        }
+        prof_list_card.addSubview(&prof_select_pop);
+
+        let half_w = (pl_w - 42.0) / 2.0;
+        prof_list_card.addSubview(&PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 68.0), NSSize::new(half_w, 28.0)),
+            "Move Up",
+            ButtonKind::Quiet,
+            PillAction::ProfMoveUp,
+        ));
+        prof_list_card.addSubview(&PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(26.0 + half_w, 68.0), NSSize::new(half_w, 28.0)),
+            "Move Down",
+            ButtonKind::Quiet,
+            PillAction::ProfMoveDown,
+        ));
+        prof_list_card.addSubview(&PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 104.0), NSSize::new(half_w, 28.0)),
+            "+ Add Profile",
+            ButtonKind::Quiet,
+            PillAction::ProfAdd,
+        ));
+        let prof_reset_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(26.0 + half_w, 104.0), NSSize::new(half_w, 28.0)),
+            "Reset",
+            ButtonKind::DangerGhost,
+            PillAction::ProfReset,
+        );
+        prof_list_card.addSubview(&prof_reset_btn);
+        let order_hint = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 140.0), NSSize::new(pl_w - 32.0, 18.0)),
+            "Cycle order sets your switch shortcut sequence.",
+            11.0,
+            0.0,
+            &muted,
+        );
+        prof_list_card.addSubview(&order_hint);
+        sp_ai_trans.addSubview(&prof_list_card);
+
+        // Card 2B: Menu Bar Badge Guide
+        let guide_y = 332.0;
+        let guide_h = ai_sub_h - guide_y;
+        let prof_guide = SurfaceCardView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, guide_y), NSSize::new(pl_w, guide_h)),
+        );
+        prof_guide.set_hairlines(vec![156.0]);
+        let overline_p3 = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(pl_w - 32.0, 16.0)),
+            "MENU BAR BADGE GUIDE",
+            10.5,
+            0.35,
+            &accent,
+        );
+        prof_guide.addSubview(&overline_p3);
+        accent_labels.push(overline_p3);
+
+        let badge_rows: &[(&str, &str)] = &[
+            ("DICT", "Normal dictation (no translation)"),
+            ("EN", "Natural everyday English"),
+            ("PRO", "Polite & professional business"),
+            ("DEV", "Technical & developer terms"),
+            ("AI", "Clean structured AI prompt"),
+            ("S", "Short & direct summary"),
+            ("C1", "Custom user profile"),
+        ];
+        for (i, (code, desc)) in badge_rows.iter().enumerate() {
+            let y = 30.0 + (i as f64) * 17.5;
+            let code_lbl = make_label(
+                mtm,
+                NSRect::new(NSPoint::new(16.0, y), NSSize::new(46.0, 15.0)),
+                code,
+                11.0,
+                0.4,
+                &accent,
+            );
+            accent_labels.push(code_lbl.clone());
+            prof_guide.addSubview(&code_lbl);
+            prof_guide.addSubview(&make_label(
+                mtm,
+                NSRect::new(NSPoint::new(66.0, y), NSSize::new(pl_w - 82.0, 15.0)),
+                desc,
+                11.5,
+                0.0,
+                &primary,
+            ));
+        }
+        let prof_guide_tip = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 164.0), NSSize::new(pl_w - 32.0, 34.0)),
+            "Press Fn+B to cycle profiles, then hold Fn to speak.",
+            11.0,
+            0.25,
+            &muted,
+        );
+        prof_guide_tip.setMaximumNumberOfLines(2);
+        prof_guide.addSubview(&prof_guide_tip);
+        sp_ai_trans.addSubview(&prof_guide);
+
+        // Right column: Edit Selected Profile
+        let edit_h = ai_sub_h - 156.0;
+        let prof_edit = SurfaceCardView::new(
+            mtm,
+            NSRect::new(NSPoint::new(pr_x, 156.0), NSSize::new(pr_w, edit_h)),
+        );
+        prof_edit.set_hairlines(vec![64.0, 294.0]);
+        let overline_p4 = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(260.0, 16.0)),
+            "EDIT SELECTED PROFILE",
+            10.5,
+            0.35,
+            &accent,
+        );
+        prof_edit.addSubview(&overline_p4);
+        accent_labels.push(overline_p4);
+
+        let prof_badge_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(pr_w - 170.0, 10.0), NSSize::new(154.0, 16.0)),
+            "Menu badge: EN",
+            11.5,
+            0.3,
+            &muted,
+        );
+        prof_badge_lbl.setAlignment(NSTextAlignment::Right);
+        prof_edit.addSubview(&prof_badge_lbl);
+
+        let prof_active_sw = add_switch_row(
+            mtm,
+            &prof_edit,
+            16.0,
+            34.0,
+            244.0,
+            "Profile enabled",
+            SwitchAction::ProfActive,
+        );
+        let prof_in_cycle_sw = add_switch_row(
+            mtm,
+            &prof_edit,
+            284.0,
+            34.0,
+            pr_w - 300.0,
+            "Include in cycle",
+            SwitchAction::ProfInCycle,
+        );
+
+        prof_edit.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 78.0), NSSize::new(116.0, 18.0)),
+            "Profile name",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let prof_name_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(136.0, 74.0), NSSize::new(pr_w - 152.0, 26.0)),
+        );
+        prof_edit.addSubview(&prof_name_field);
+
+        prof_edit.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 112.0), NSSize::new(116.0, 18.0)),
+            "Target language",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let prof_target_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(136.0, 108.0), NSSize::new(pr_w - 152.0, 26.0)),
+        );
+        prof_edit.addSubview(&prof_target_field);
+
+        prof_edit.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 146.0), NSSize::new(116.0, 18.0)),
+            "Direct shortcut",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let prof_shortcut_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(136.0, 142.0), NSSize::new(pr_w - 322.0, 26.0)),
+        );
+        prof_shortcut_field.setPlaceholderString(Some(&NSString::from_str("Optional (e.g. Fn+I)")));
+        let prof_record_direct_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(pr_w - 178.0, 141.0), NSSize::new(84.0, 28.0)),
+            "Record…",
+            ButtonKind::Quiet,
+            PillAction::ProfRecordDirect,
+        );
+        prof_edit.addSubview(&prof_shortcut_field);
+        prof_edit.addSubview(&prof_record_direct_btn);
+        prof_edit.addSubview(&PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(pr_w - 86.0, 141.0), NSSize::new(70.0, 28.0)),
+            "Clear",
+            ButtonKind::DangerGhost,
+            PillAction::ProfClearDirect,
+        ));
+
+        prof_edit.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 182.0), NSSize::new(116.0, 18.0)),
+            "Instruction",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let prof_instr_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(136.0, 178.0), NSSize::new(pr_w - 152.0, 102.0)),
+        );
+        prof_instr_field.setMaximumNumberOfLines(5);
+        for field in [&prof_cycle_field, &prof_timeout_field, &prof_name_field,
+                      &prof_target_field, &prof_shortcut_field, &prof_instr_field] {
+            unsafe { field.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*target))) };
+        }
+        prof_edit.addSubview(&prof_instr_field);
+
+        let prof_status_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 304.0), NSSize::new(pr_w - 32.0, 68.0)),
+            "Test Sample sends one sample sentence to your saved provider. Nothing is pasted or saved to history.",
+            11.5,
+            0.0,
+            &muted,
+        );
+        prof_status_lbl.setMaximumNumberOfLines(4);
+        prof_edit.addSubview(&prof_status_lbl);
+        sp_ai_trans.addSubview(&prof_edit);
+        sp_ai_trans.setHidden(true);
+
+        p_ai.addSubview(&sp_ai_polish);
+        p_ai.addSubview(&sp_ai_trans);
         p_ai.setHidden(true);
 
         // ===================================================================
@@ -3174,7 +4123,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         p_langs.setHidden(true);
 
         // ===================================================================
-        // PANE 5: SETTINGS (3 CLEAN GROUPED CARDS)
+        // PANE 6: SETTINGS (UNIFIED INLINE — SHORTCUT, MIC, PERMISSIONS, ICON)
         // ===================================================================
         let p_set = FlippedView::new(mtm, pane_rect);
         p_set.addSubview(&make_label(
@@ -3186,41 +4135,205 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             &primary,
         ));
 
+        let set_scroll = make_scroll(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 36.0), NSSize::new(pw, ph - 36.0)),
+        );
+        let sw_w = pw - 10.0;
+        let set_doc = FlippedView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(sw_w, 722.0)),
+        );
+
+        // Card 1: Shortcut & Microphone (aligned symmetric 2-column grid, flush right!)
         let set_c1 = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 42.0), NSSize::new(pw, 82.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(sw_w, 154.0)),
         );
         let overline_s1 = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(280.0, 16.0)),
-            "SHORTCUT & PERMISSIONS",
+            NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(280.0, 16.0)),
+            "SHORTCUT & MICROPHONE",
             10.5,
             0.35,
             &accent,
         );
         set_c1.addSubview(&overline_s1);
         accent_labels.push(overline_s1);
-        let set_chord_lbl = make_label(
+
+        set_c1.addSubview(&make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 42.0), NSSize::new(420.0, 22.0)),
-            "Current shortcut: Fn",
-            14.5,
-            0.3,
+            NSRect::new(NSPoint::new(16.0, 42.0), NSSize::new(108.0, 18.0)),
+            "Hold-to-Talk",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let set_chord_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(124.0, 38.0), NSSize::new(sw_w - 404.0, 26.0)),
+        );
+        set_chord_field.setPlaceholderString(Some(&NSString::from_str("Fn, RightOpt, Ctrl+Opt+D…")));
+        let set_record_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(sw_w - 270.0, 37.0), NSSize::new(146.0, 28.0)),
+            "Record Shortcut…",
+            ButtonKind::Quiet,
+            PillAction::SetRecordShortcut,
+        );
+        let set_apply_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(sw_w - 114.0, 37.0), NSSize::new(98.0, 28.0)),
+            "Apply",
+            ButtonKind::Primary,
+            PillAction::SetApplyShortcut,
+        );
+        set_c1.addSubview(&set_chord_field);
+        set_c1.addSubview(&set_record_btn);
+        set_c1.addSubview(&set_apply_btn);
+
+        set_c1.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 82.0), NSSize::new(108.0, 18.0)),
+            "Quick preset",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let set_preset_pop = NSPopUpButton::initWithFrame_pullsDown(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(124.0, 78.0), NSSize::new(344.0, 26.0)),
+            false,
+        );
+        set_preset_pop.addItemWithTitle(&NSString::from_str("Choose a preset shortcut…"));
+        for (title, _) in SHORTCUT_PRESETS {
+            set_preset_pop.addItemWithTitle(&NSString::from_str(title));
+        }
+        unsafe {
+            set_preset_pop.setTarget(Some(&target));
+            set_preset_pop.setAction(Some(sel!(onShortcutPresetChanged:)));
+        }
+        set_c1.addSubview(&set_preset_pop);
+
+        set_c1.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(488.0, 82.0), NSSize::new(86.0, 18.0)),
+            "Microphone",
+            12.5,
+            0.25,
+            &primary,
+        ));
+        let set_mic_pop = NSPopUpButton::initWithFrame_pullsDown(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(578.0, 78.0), NSSize::new(sw_w - 594.0, 26.0)),
+            false,
+        );
+        set_mic_pop.addItemWithTitle(&NSString::from_str("System Default"));
+        unsafe {
+            set_mic_pop.setTarget(Some(&target));
+            set_mic_pop.setAction(Some(sel!(onMicChanged:)));
+        }
+        set_c1.addSubview(&set_mic_pop);
+
+        let set_chord_hint = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 118.0), NSSize::new(sw_w - 32.0, 22.0)),
+            "Click Record Shortcut, pick a preset (Fn / RightOpt / Mouse4), or type a chord and click Apply.",
+            11.5,
+            0.0,
+            &muted,
+        );
+        set_c1.addSubview(&set_chord_hint);
+        set_doc.addSubview(&set_c1);
+
+        // Card 2: macOS Permissions (action buttons shown ONLY when a permission is missing!)
+        let set_perm = SurfaceCardView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 166.0), NSSize::new(sw_w, 118.0)),
+        );
+        set_perm.set_hairlines(vec![74.0]);
+        let overline_sp = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(280.0, 16.0)),
+            "MACOS PERMISSIONS",
+            10.5,
+            0.35,
+            &accent,
+        );
+        set_perm.addSubview(&overline_sp);
+        accent_labels.push(overline_sp);
+
+        let set_mic_perm_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 44.0), NSSize::new(520.0, 18.0)),
+            "Microphone: Checking…",
+            13.0,
+            0.25,
             &primary,
         );
-        set_c1.addSubview(&set_chord_lbl);
-        set_c1.addSubview(&PillButtonView::new(
+        set_perm.addSubview(&set_mic_perm_lbl);
+        let set_mic_ok_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(pw - 246.0, 36.0), NSSize::new(230.0, 32.0)),
-            "Change Shortcut & Permissions…",
-            ButtonKind::Primary,
-            PillAction::OpenSettings,
-        ));
-        p_set.addSubview(&set_c1);
+            NSRect::new(NSPoint::new(sw_w - 156.0, 44.0), NSSize::new(140.0, 18.0)),
+            "✓ Active",
+            12.0,
+            0.3,
+            &muted,
+        );
+        set_mic_ok_lbl.setAlignment(NSTextAlignment::Right);
+        set_mic_ok_lbl.setHidden(true);
+        set_perm.addSubview(&set_mic_ok_lbl);
+        let set_grant_mic_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(sw_w - 156.0, 39.0), NSSize::new(140.0, 28.0)),
+            "Grant / Settings",
+            ButtonKind::Quiet,
+            PillAction::SetGrantMic,
+        );
+        set_perm.addSubview(&set_grant_mic_btn);
 
+        let set_ax_perm_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 86.0), NSSize::new(520.0, 18.0)),
+            "Accessibility: Checking…",
+            13.0,
+            0.25,
+            &primary,
+        );
+        set_perm.addSubview(&set_ax_perm_lbl);
+        let set_ax_ok_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(sw_w - 156.0, 86.0), NSSize::new(140.0, 18.0)),
+            "✓ Active",
+            12.0,
+            0.3,
+            &muted,
+        );
+        set_ax_ok_lbl.setAlignment(NSTextAlignment::Right);
+        set_ax_ok_lbl.setHidden(true);
+        set_perm.addSubview(&set_ax_ok_lbl);
+        let set_grant_ax_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(sw_w - 306.0, 81.0), NSSize::new(140.0, 28.0)),
+            "Grant / Settings",
+            ButtonKind::Quiet,
+            PillAction::SetGrantAx,
+        );
+        set_perm.addSubview(&set_grant_ax_btn);
+        let set_recheck_btn = PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(sw_w - 156.0, 81.0), NSSize::new(140.0, 28.0)),
+            "Recheck Permissions",
+            ButtonKind::Primary,
+            PillAction::RecheckPermissions,
+        );
+        set_perm.addSubview(&set_recheck_btn);
+        set_doc.addSubview(&set_perm);
+
+        // Card 3: Dictation & Delivery
         let set_c2 = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 138.0), NSSize::new(pw, 186.0)),
+            NSRect::new(NSPoint::new(0.0, 296.0), NSSize::new(sw_w, 186.0)),
         );
         set_c2.set_hairlines(vec![74.0, 108.0, 142.0]);
         let overline_s2 = make_label(
@@ -3238,7 +4351,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             &set_c2,
             16.0,
             44.0,
-            pw - 32.0,
+            sw_w - 32.0,
             "Double-tap shortcut to latch Hands-Free mode (Esc cancels)",
             SwitchAction::HandsFree,
         );
@@ -3247,7 +4360,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             &set_c2,
             16.0,
             81.0,
-            pw - 32.0,
+            sw_w - 32.0,
             "Play subtle sound cues on start / hands-free / finish / cancel",
             SwitchAction::SoundCues,
         );
@@ -3256,7 +4369,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             &set_c2,
             16.0,
             115.0,
-            pw - 32.0,
+            sw_w - 32.0,
             "Show live preview card while speaking",
             SwitchAction::LivePreview,
         );
@@ -3270,7 +4383,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let set_delivery_pop = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(pw - 360.0, 150.0), NSSize::new(344.0, 26.0)),
+            NSRect::new(NSPoint::new(sw_w - 360.0, 150.0), NSSize::new(344.0, 26.0)),
             false,
         );
         set_delivery_pop.addItemWithTitle(&NSString::from_str(DeliveryMode::DirectType.label()));
@@ -3280,17 +4393,18 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             set_delivery_pop.setAction(Some(sel!(onDeliveryChanged:)));
         }
         set_c2.addSubview(&set_delivery_pop);
-        p_set.addSubview(&set_c2);
+        set_doc.addSubview(&set_c2);
 
+        // Card 4: Appearance, Active Tray Color & Updates
         let set_c3 = SurfaceCardView::new(
             mtm,
-            NSRect::new(NSPoint::new(0.0, 338.0), NSSize::new(pw, 160.0)),
+            NSRect::new(NSPoint::new(0.0, 494.0), NSSize::new(sw_w, 204.0)),
         );
-        set_c3.set_hairlines(vec![74.0, 114.0]);
+        set_c3.set_hairlines(vec![74.0, 112.0, 156.0]);
         let overline_s3 = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(280.0, 16.0)),
-            "APPEARANCE & UPDATES",
+            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(320.0, 16.0)),
+            "APPEARANCE, TRAY ICON & UPDATES",
             10.5,
             0.35,
             &accent,
@@ -3302,7 +4416,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             &set_c3,
             16.0,
             44.0,
-            pw - 32.0,
+            sw_w - 32.0,
             "Start Walkie at login",
             SwitchAction::Autostart,
         );
@@ -3316,7 +4430,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         ));
         let set_theme_pop = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(pw - 220.0, 80.0), NSSize::new(204.0, 26.0)),
+            NSRect::new(NSPoint::new(sw_w - 220.0, 80.0), NSSize::new(204.0, 26.0)),
             false,
         );
         set_theme_pop.addItemWithTitle(&NSString::from_str("System (Auto)"));
@@ -3328,23 +4442,52 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         }
         set_c3.addSubview(&set_theme_pop);
 
+        set_c3.addSubview(&make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 124.0), NSSize::new(166.0, 20.0)),
+            "Active icon color",
+            13.0,
+            0.25,
+            &primary,
+        ));
+        let mut set_color_swatches = Vec::with_capacity(config::ACTIVE_ICON_PRESETS.len());
+        let swatch_count = config::ACTIVE_ICON_PRESETS.len() as f64;
+        let swatch_gap = 6.0;
+        let swatch_start = 186.0;
+        let swatch_w = (sw_w - swatch_start - 16.0 - (swatch_count - 1.0) * swatch_gap) / swatch_count;
+        for (i, (label, _, rgb)) in config::ACTIVE_ICON_PRESETS.iter().enumerate() {
+            let x = swatch_start + (i as f64) * (swatch_w + swatch_gap);
+            let sw = ColorSwatchView::new(
+                mtm,
+                NSRect::new(NSPoint::new(x, 120.0), NSSize::new(swatch_w, 28.0)),
+                i,
+                label,
+                *rgb,
+            );
+            set_c3.addSubview(&sw);
+            set_color_swatches.push(sw);
+        }
+
         set_c3.addSubview(&PillButtonView::new(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 122.0), NSSize::new(156.0, 28.0)),
+            NSRect::new(NSPoint::new(16.0, 166.0), NSSize::new(156.0, 28.0)),
             "Check for Updates",
             ButtonKind::Quiet,
             PillAction::CheckUpdates,
         ));
         let set_update_lbl = make_label(
             mtm,
-            NSRect::new(NSPoint::new(186.0, 126.0), NSSize::new(pw - 202.0, 20.0)),
+            NSRect::new(NSPoint::new(186.0, 170.0), NSSize::new(sw_w - 202.0, 20.0)),
             concat!("Installed version: v", env!("CARGO_PKG_VERSION")),
             12.0,
             0.0,
             &muted,
         );
         set_c3.addSubview(&set_update_lbl);
-        p_set.addSubview(&set_c3);
+        set_doc.addSubview(&set_c3);
+
+        set_scroll.setDocumentView(Some(&set_doc));
+        p_set.addSubview(&set_scroll);
         p_set.setHidden(true);
 
         root.addSubview(&p_studio);
@@ -3357,6 +4500,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 
         let panes = vec![p_studio, p_hist, p_smart, p_ai, p_langs, p_set];
         let smart_subpanes = vec![sp_styles, sp_vocab, sp_snip];
+        let ai_subpanes = vec![sp_ai_polish, sp_ai_trans];
         let state = HomeState {
             window,
             target,
@@ -3398,15 +4542,19 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             styles_ai_summary,
             latinize_sw,
             pack_sws,
+            vocab_packs_note,
             vocab_from_field,
             vocab_to_field,
             vocab_scroll,
             snip_trigger_field,
             snip_expand_field,
             snip_scroll,
+            ai_sub_seg,
+            ai_subpanes,
             ai_status_badge,
             ai_enable_sw,
             ai_clean_sw,
+            ai_latinize_sw,
             ai_provider_pop,
             ai_endpoint_field,
             ai_model_field,
@@ -3415,19 +4563,51 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             ai_clear_key_btn,
             ai_env_field,
             ai_test_lbl,
+            prof_intro_lbl,
+            prof_enable_sw,
+            prof_remember_sw,
+            prof_cycle_field,
+            prof_record_cycle_btn,
+            prof_timeout_field,
+            prof_provider_lbl,
+            prof_select_pop,
+            prof_reset_btn,
+            prof_guide_tip,
+            prof_badge_lbl,
+            prof_active_sw,
+            prof_in_cycle_sw,
+            prof_name_field,
+            prof_target_field,
+            prof_shortcut_field,
+            prof_record_direct_btn,
+            prof_instr_field,
+            prof_status_lbl,
             lang_mode_pop,
             pack_rows,
-            set_chord_lbl,
+            set_chord_field,
+            set_record_btn,
+            set_preset_pop,
+            set_mic_pop,
+            set_chord_hint,
+            set_mic_perm_lbl,
+            set_mic_ok_lbl,
+            set_grant_mic_btn,
+            set_ax_perm_lbl,
+            set_ax_ok_lbl,
+            set_grant_ax_btn,
+            set_recheck_btn,
             set_hands_free_sw,
             set_delivery_pop,
             set_sound_sw,
             set_theme_pop,
+            set_color_swatches,
             set_live_sw,
             set_autostart_sw,
             set_update_lbl,
         };
         apply_tab(&state, 0);
         apply_smart_subtab(&state, 0);
+        apply_ai_subtab(&state, 0);
         layout_studio(&state, false);
         LAST_VIEW.with(|v| apply_view(mtm, &state, &v.borrow()));
         *cell.borrow_mut() = Some(state);
@@ -3435,6 +4615,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
 }
 
 fn apply_tab(state: &HomeState, idx: usize) {
+    cancel_active_capture(state);
     let clamped = idx.min(state.panes.len().saturating_sub(1));
     for (i, pane) in state.panes.iter().enumerate() {
         pane.setHidden(i != clamped);
@@ -3442,11 +4623,454 @@ fn apply_tab(state: &HomeState, idx: usize) {
     for (i, item) in state.nav_items.iter().enumerate() {
         item.set_selected(i == clamped);
     }
+    if clamped == TAB_SETTINGS {
+        refresh_inline_permissions(state);
+    }
+}
+
+fn cancel_active_capture(state: &HomeState) {
+    if state.target.ivars().recording.replace(RecordTarget::None) != RecordTarget::None {
+        hotkey::cancel_capture();
+        state.set_record_btn.set_title("Record Shortcut…");
+        state.prof_record_cycle_btn.set_title("Record…");
+        state.prof_record_direct_btn.set_title("Record…");
+    }
+}
+
+fn start_inline_capture(state: &HomeState, which: RecordTarget) {
+    if state.target.ivars().recording.get() == which {
+        cancel_active_capture(state);
+        match which {
+            RecordTarget::PrimaryShortcut => {
+                state.set_chord_hint.setStringValue(&NSString::from_str("Recording cancelled."));
+            }
+            RecordTarget::CycleShortcut | RecordTarget::ProfileShortcut => {
+                set_prof_status(state, "Shortcut unchanged.", None);
+            }
+            RecordTarget::None => {}
+        }
+        return;
+    }
+    cancel_active_capture(state);
+    if !hotkey::is_tap_healthy() {
+        match which {
+            RecordTarget::PrimaryShortcut => {
+                state.set_chord_hint.setStringValue(&NSString::from_str(
+                    "Grant Accessibility below first to record live keys, or pick a preset / type a shortcut.",
+                ));
+            }
+            _ => set_prof_status(
+                state,
+                "Type a shortcut or grant Accessibility in Settings to record it.",
+                Some(false),
+            ),
+        }
+        return;
+    }
+    state.target.ivars().recording.set(which);
+    if which != RecordTarget::PrimaryShortcut {
+        state.target.invalidate_sample();
+    }
+    let rev = state.target.ivars().capture_revision.get().wrapping_add(1);
+    state.target.ivars().capture_revision.set(rev);
+    match which {
+        RecordTarget::PrimaryShortcut => {
+            state.set_record_btn.set_title("Press keys… (Esc)");
+            state.set_chord_hint.setStringValue(&NSString::from_str(
+                "Press your new shortcut now (or Esc to cancel)…",
+            ));
+        }
+        RecordTarget::CycleShortcut => {
+            state.prof_record_cycle_btn.set_title("Listening…");
+            set_prof_status(state, "Press a switch shortcut now. Esc cancels.", None);
+        }
+        RecordTarget::ProfileShortcut => {
+            state.prof_record_direct_btn.set_title("Listening…");
+            set_prof_status(state, "Press a direct profile shortcut now. Esc cancels.", None);
+        }
+        RecordTarget::None => return,
+    }
+    let started = hotkey::begin_capture(move |outcome| {
+        DispatchQueue::main().exec_async(move || {
+            HOME.with(|cell| {
+                let guard = cell.borrow();
+                let Some(s) = guard.as_ref() else { return };
+                if s.target.ivars().recording.get() != which || s.target.ivars().capture_revision.get() != rev {
+                    return;
+                }
+                s.target.ivars().recording.set(RecordTarget::None);
+                s.set_record_btn.set_title("Record Shortcut…");
+                s.prof_record_cycle_btn.set_title("Record…");
+                s.prof_record_direct_btn.set_title("Record…");
+                match (which, outcome) {
+                    (RecordTarget::PrimaryShortcut, CaptureOutcome::Chord(chord)) => {
+                        s.set_chord_field.setStringValue(&NSString::from_str(&chord.describe()));
+                        s.set_chord_hint.setStringValue(&NSString::from_str(&format!(
+                            "Captured: {} — click Apply to save.",
+                            chord.describe()
+                        )));
+                    }
+                    (RecordTarget::PrimaryShortcut, CaptureOutcome::Cancelled) => {
+                        s.set_chord_hint.setStringValue(&NSString::from_str("Recording cancelled."));
+                    }
+                    (RecordTarget::PrimaryShortcut, CaptureOutcome::NeedsModifier) => {
+                        s.set_chord_hint.setStringValue(&NSString::from_str(
+                            "Needs a modifier (e.g. Ctrl+Opt+D), Fn/RightOpt/RightCmd, or Mouse3–5.",
+                        ));
+                    }
+                    (RecordTarget::CycleShortcut, CaptureOutcome::Chord(chord)) => {
+                        s.prof_cycle_field.setStringValue(&NSString::from_str(&chord.describe()));
+                        s.target.ivars().prof_dirty.set(true);
+                        read_profile_form(s);
+                        set_prof_status(s, "Switch shortcut captured. Click Save Profiles to apply.", Some(true));
+                    }
+                    (RecordTarget::ProfileShortcut, CaptureOutcome::Chord(chord)) => {
+                        s.prof_shortcut_field.setStringValue(&NSString::from_str(&chord.describe()));
+                        s.target.ivars().prof_dirty.set(true);
+                        read_profile_form(s);
+                        set_prof_status(s, "Profile shortcut captured. Click Save Profiles to apply.", Some(true));
+                    }
+                    (_, CaptureOutcome::Cancelled) => {
+                        set_prof_status(s, "Shortcut unchanged.", None);
+                    }
+                    (_, CaptureOutcome::NeedsModifier) => {
+                        set_prof_status(s, "Left and right clicks need a modifier.", Some(false));
+                    }
+                    (RecordTarget::None, _) => {}
+                }
+            });
+        });
+    });
+    if !started {
+        cancel_active_capture(state);
+    }
+}
+
+fn selected_microphone(state: &HomeState) -> Option<String> {
+    let mic_idx = state.set_mic_pop.indexOfSelectedItem();
+    if mic_idx <= 0 {
+        None
+    } else {
+        state.target.ivars().devices.borrow().get((mic_idx - 1) as usize).cloned()
+    }
+}
+
+fn apply_shortcut_and_mic(state: &HomeState) {
+    let chord_text = state.set_chord_field.stringValue().to_string().trim().to_owned();
+    let device = selected_microphone(state);
+    match Chord::parse(&chord_text) {
+        Ok(parsed) => {
+            state.set_chord_field.setStringValue(&NSString::from_str(&parsed.describe()));
+            state.set_chord_hint.setStringValue(&NSString::from_str(&format!(
+                "Requested shortcut: {}",
+                parsed.describe()
+            )));
+            let _ = state.target.ivars().tx.send(Event::Cmd(Cmd::SetShortcutAndDevice {
+                chord: parsed.config_string(),
+                device,
+            }));
+        }
+        Err(e) => {
+            state.set_chord_hint.setStringValue(&NSString::from_str(&e));
+        }
+    }
+}
+
+fn refresh_inline_permissions(state: &HomeState) {
+    let p = palette(is_dark_view(&state.console_card));
+    let (mic_txt, mic_ok) = match permissions::microphone_status() {
+        MicStatus::Authorized => ("Microphone: Granted", true),
+        MicStatus::NotDetermined => ("Microphone: Not requested yet", false),
+        MicStatus::Denied | MicStatus::Restricted => ("Microphone: Denied — enable in System Settings", false),
+    };
+    state.set_mic_perm_lbl.setStringValue(&NSString::from_str(mic_txt));
+    state.set_mic_perm_lbl.setTextColor(Some(if mic_ok { &p.ready_text } else { &p.warn_text }));
+    state.set_mic_ok_lbl.setTextColor(Some(&p.ready_text));
+    state.set_mic_ok_lbl.setHidden(!mic_ok);
+    state.set_grant_mic_btn.setHidden(mic_ok);
+
+    let ax_ok = permissions::accessibility_trusted(false);
+    let ax_txt = if ax_ok {
+        "Accessibility: Granted"
+    } else {
+        "Accessibility: Required for global shortcut & typing"
+    };
+    state.set_ax_perm_lbl.setStringValue(&NSString::from_str(ax_txt));
+    state.set_ax_perm_lbl.setTextColor(Some(if ax_ok { &p.ready_text } else { &p.warn_text }));
+    state.set_ax_ok_lbl.setTextColor(Some(&p.ready_text));
+    state.set_ax_ok_lbl.setHidden(!ax_ok);
+    state.set_grant_ax_btn.setHidden(ax_ok);
+    state.set_recheck_btn.setHidden(mic_ok && ax_ok);
+}
+
+fn set_prof_status(state: &HomeState, text: &str, ok: Option<bool>) {
+    let p = palette(is_dark_view(&state.console_card));
+    state.prof_status_lbl.setStringValue(&NSString::from_str(text));
+    let col = match ok {
+        Some(true) => &p.ready_text,
+        Some(false) => &p.danger,
+        None => &p.text_secondary,
+    };
+    state.prof_status_lbl.setTextColor(Some(col));
+}
+
+fn badge_for_profile(cfg: &TranslationConfig, index: usize) -> String {
+    let mut temp = cfg.clone();
+    temp.enabled = true;
+    if let Some(prof) = temp.profiles.get_mut(index) {
+        prof.enabled = true;
+        temp.active_id = Some(prof.id.clone());
+    }
+    temp.badge()
+}
+
+fn read_profile_form(state: &HomeState) {
+    let mut guard = state.target.ivars().prof_draft.borrow_mut();
+    let Some(cfg) = guard.as_mut() else { return };
+    cfg.enabled = state.prof_enable_sw.is_on();
+    cfg.remember = state.prof_remember_sw.is_on();
+    cfg.cycle_shortcut = state.prof_cycle_field.stringValue().to_string().trim().to_owned();
+    cfg.timeout_secs = state.prof_timeout_field.stringValue().to_string().trim().parse().unwrap_or(0);
+    let idx = state.target.ivars().prof_index.get().min(cfg.profiles.len().saturating_sub(1));
+    if let Some(profile) = cfg.profiles.get_mut(idx) {
+        profile.enabled = state.prof_active_sw.is_on();
+        profile.in_cycle = state.prof_in_cycle_sw.is_on();
+        profile.name = state.prof_name_field.stringValue().to_string().trim().to_owned();
+        profile.target = state.prof_target_field.stringValue().to_string().trim().to_owned();
+        profile.shortcut = state.prof_shortcut_field.stringValue().to_string().trim().to_owned();
+        profile.instruction = state.prof_instr_field.stringValue().to_string().trim().to_owned();
+    }
+}
+
+fn update_prof_badge_and_list(state: &HomeState) {
+    let guard = state.target.ivars().prof_draft.borrow();
+    let Some(cfg) = guard.as_ref() else { return };
+    let idx = state.target.ivars().prof_index.get().min(cfg.profiles.len().saturating_sub(1));
+    state.prof_select_pop.removeAllItems();
+    for (i, profile) in cfg.profiles.iter().enumerate() {
+        let badge = badge_for_profile(cfg, i);
+        let mark = if profile.enabled && profile.in_cycle {
+            ""
+        } else if !profile.enabled {
+            " (off)"
+        } else {
+            " (direct only)"
+        };
+        state.prof_select_pop.addItemWithTitle(&NSString::from_str(&format!(
+            "{}. {} [{}]{}",
+            i + 1,
+            profile.name,
+            badge,
+            mark
+        )));
+    }
+    state.prof_select_pop.selectItemAtIndex(idx as isize);
+    let badge = badge_for_profile(cfg, idx);
+    state.prof_badge_lbl.setStringValue(&NSString::from_str(&format!("Menu badge: {badge}")));
+    state.prof_reset_btn.set_title(cfg.reset_label(idx));
+}
+
+fn show_profile_index(state: &HomeState, index: usize) {
+    state.target.invalidate_sample();
+    cancel_active_capture(state);
+    let (clamped, profile) = {
+        let guard = state.target.ivars().prof_draft.borrow();
+        let Some(cfg) = guard.as_ref() else { return };
+        if cfg.profiles.is_empty() {
+            return;
+        }
+        let clamped = index.min(cfg.profiles.len() - 1);
+        (clamped, cfg.profiles[clamped].clone())
+    };
+    state.target.ivars().prof_index.set(clamped);
+    update_prof_badge_and_list(state);
+    state.prof_active_sw.set_on(profile.enabled);
+    state.prof_in_cycle_sw.set_on(profile.in_cycle);
+    state.prof_name_field.setStringValue(&NSString::from_str(&profile.name));
+    state.prof_target_field.setStringValue(&NSString::from_str(&profile.target));
+    state.prof_shortcut_field.setStringValue(&NSString::from_str(&profile.shortcut));
+    state.prof_instr_field.setStringValue(&NSString::from_str(&profile.instruction));
+}
+
+fn sync_profiles_from_view(state: &HomeState, v: &View) {
+    state.prof_provider_lbl.setStringValue(&NSString::from_str(&format!(
+        "Shared provider · {} · {}",
+        v.ai_polish.model, v.ai_polish.endpoint
+    )));
+    let hint = v.translation.switch_hint(&v.chord);
+    state.prof_intro_lbl.setStringValue(&NSString::from_str(&format!(
+        "Translate speech into another language or style using your saved provider. {hint}"
+    )));
+    state.prof_guide_tip.setStringValue(&NSString::from_str(&hint));
+
+    let dirty = state.target.ivars().prof_dirty.get();
+    let saving = state.target.ivars().prof_saving.borrow().is_some();
+    if !dirty && !saving && state.target.ivars().recording.get() == RecordTarget::None {
+        let mut cfg = v.translation.clone();
+        if cfg.profiles.is_empty() {
+            cfg.profiles = TranslationConfig::default().profiles;
+        }
+        if let Some(draft) = state.target.ivars().prof_draft.borrow_mut().as_mut() {
+            draft.active_id.clone_from(&cfg.active_id);
+            if *draft == cfg { return; }
+        }
+        state.prof_enable_sw.set_on(cfg.enabled);
+        state.prof_remember_sw.set_on(cfg.remember);
+        state.prof_cycle_field.setStringValue(&NSString::from_str(&cfg.cycle_shortcut));
+        state.prof_timeout_field.setStringValue(&NSString::from_str(&cfg.timeout_secs.to_string()));
+        let idx = state.target.ivars().prof_index.get().min(cfg.profiles.len().saturating_sub(1));
+        *state.target.ivars().prof_draft.borrow_mut() = Some(cfg);
+        show_profile_index(state, idx);
+    }
+}
+
+fn move_selected_profile(state: &HomeState, delta: isize) {
+    read_profile_form(state);
+    let next_idx = {
+        let mut guard = state.target.ivars().prof_draft.borrow_mut();
+        let Some(cfg) = guard.as_mut() else { return };
+        let cur = state.target.ivars().prof_index.get().min(cfg.profiles.len().saturating_sub(1));
+        cfg.move_profile(cur, delta)
+    };
+    state.target.ivars().prof_dirty.set(true);
+    show_profile_index(state, next_idx);
+    set_prof_status(state, "Order updated — click Save Profiles to apply.", None);
+}
+
+fn add_new_profile(state: &HomeState) {
+    read_profile_form(state);
+    let next_idx = {
+        let mut guard = state.target.ivars().prof_draft.borrow_mut();
+        let Some(cfg) = guard.as_mut() else { return };
+        cfg.add()
+    };
+    state.target.ivars().prof_dirty.set(true);
+    show_profile_index(state, next_idx);
+    set_prof_status(state, "New profile added — edit details and click Save Profiles.", None);
+}
+
+fn reset_selected_profile(state: &HomeState) {
+    read_profile_form(state);
+    let next_idx = {
+        let mut guard = state.target.ivars().prof_draft.borrow_mut();
+        let Some(cfg) = guard.as_mut() else { return };
+        let cur = state.target.ivars().prof_index.get().min(cfg.profiles.len().saturating_sub(1));
+        cfg.reset_or_delete(cur)
+    };
+    state.target.ivars().prof_dirty.set(true);
+    show_profile_index(state, next_idx);
+    set_prof_status(state, "Profile updated — click Save Profiles to apply.", None);
+}
+
+fn test_selected_profile(state: &HomeState) {
+    let rev = state.target.invalidate_sample();
+    cancel_active_capture(state);
+    read_profile_form(state);
+    let (primary, provider) = LAST_VIEW.with(|v| {
+        let view = v.borrow();
+        (view.chord.clone(), view.ai_polish.clone())
+    });
+    let (profile, seconds) = {
+        let guard = state.target.ivars().prof_draft.borrow();
+        let Some(cfg) = guard.as_ref() else { return };
+        if let Err(error) = cfg.validated_bindings(&primary) {
+            set_prof_status(state, &error, Some(false));
+            return;
+        }
+        let idx = state.target.ivars().prof_index.get().min(cfg.profiles.len().saturating_sub(1));
+        (cfg.profiles[idx].clone(), cfg.timeout_secs)
+    };
+    set_prof_status(state, "Translating a sample…", None);
+    std::thread::spawn(move || {
+        let result = translation::test_profile(&provider, &profile, seconds);
+        DispatchQueue::main().exec_async(move || {
+            HOME.with(|cell| {
+                let guard = cell.borrow();
+                let Some(s) = guard.as_ref() else { return };
+                if s.target.ivars().prof_revision.get() == rev {
+                    let ok = result.is_ok();
+                    set_prof_status(s, &result.unwrap_or_else(|error| error), Some(ok));
+                }
+            });
+        });
+    });
+}
+
+fn save_profiles_form(state: &HomeState) {
+    state.target.invalidate_sample();
+    if state.target.ivars().prof_saving.borrow().is_some() {
+        return;
+    }
+    cancel_active_capture(state);
+    read_profile_form(state);
+    let primary = LAST_VIEW.with(|v| v.borrow().chord.clone());
+    let cfg = {
+        let guard = state.target.ivars().prof_draft.borrow();
+        let Some(cfg) = guard.as_ref() else { return };
+        if let Err(error) = cfg.validated_bindings(&primary) {
+            set_prof_status(state, &error, Some(false));
+            return;
+        }
+        cfg.clone()
+    };
+    match cfg.submit(&state.target.ivars().tx) {
+        Ok(id) => {
+            *state.target.ivars().prof_saving.borrow_mut() = Some((id, cfg));
+            set_prof_status(state, "Saving…", None);
+        }
+        Err(error) => set_prof_status(state, &error, Some(false)),
+    }
+}
+
+pub fn refresh_permissions() {
+    DispatchQueue::main().exec_async(|| {
+        HOME.with(|cell| {
+            if let Some(state) = cell.borrow().as_ref() {
+                refresh_inline_permissions(state);
+            }
+        });
+    });
+}
+
+pub fn profiles_saved(id: u64, result: Result<(), String>) {
+    DispatchQueue::main().exec_async(move || {
+        HOME.with(|cell| {
+            let guard = cell.borrow();
+            let Some(s) = guard.as_ref() else { return };
+            let matches = matches!(s.target.ivars().prof_saving.borrow().as_ref(), Some((pending, _)) if *pending == id);
+            if !matches {
+                return;
+            }
+            let (_, snapshot) = s.target.ivars().prof_saving.borrow_mut().take().unwrap();
+            read_profile_form(s);
+            let same = s.target.ivars().prof_draft.borrow().as_ref() == Some(&snapshot);
+            match result {
+                Err(error) => set_prof_status(s, &error, Some(false)),
+                Ok(()) if same => {
+                    s.target.ivars().prof_dirty.set(false);
+                    set_prof_status(s, "✓ Translation profiles saved.", Some(true));
+                }
+                Ok(()) => {
+                    s.target.ivars().prof_dirty.set(true);
+                    set_prof_status(s, "Saved. Newer edits have not been saved yet.", None);
+                }
+            }
+        });
+    });
 }
 
 fn apply_smart_subtab(state: &HomeState, idx: usize) {
     let clamped = idx.min(state.smart_subpanes.len().saturating_sub(1));
     for (i, sp) in state.smart_subpanes.iter().enumerate() {
+        sp.setHidden(i != clamped);
+    }
+}
+
+fn apply_ai_subtab(state: &HomeState, idx: usize) {
+    cancel_active_capture(state);
+    let clamped = idx.min(state.ai_subpanes.len().saturating_sub(1));
+    state.ai_sub_seg.set_selected(clamped);
+    for (i, sp) in state.ai_subpanes.iter().enumerate() {
         sp.setHidden(i != clamped);
     }
 }
@@ -3487,17 +5111,19 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     } else {
         BadgeTone::Ready
     };
-    let short_status = if tone == BadgeTone::Warning && v.permission_note.is_some() {
-        String::from("Permissions needed")
+    let perm_clickable = tone == BadgeTone::Warning && v.permission_note.is_some();
+    let short_status = if perm_clickable {
+        String::from("Permissions needed ›")
     } else {
         format!("{} · {}", v.status, lang_tag)
     };
     state.status_badge.update(short_status, tone);
+    state.status_badge.set_clickable(perm_clickable);
     state.keycap_strip.update(&v.chord, tone == BadgeTone::Listening);
 
     // Keep the console detail focused on dictation state (don't repeat the permission banner).
     let console_msg = if v.permission_note.is_some() {
-        String::from("Waiting for Accessibility permission to arm shortcut.")
+        String::from("Click Permissions needed to review access in Settings.")
     } else {
         v.detail.clone()
     };
@@ -3560,13 +5186,13 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         )
     } else {
         String::from(
-            "Currently Off (100% offline). Connect any custom OpenAI-compatible API or local Ollama.",
+            "Ordinary polish is off. Translation Profiles use their own switch.",
         )
     };
     state.styles_ai_summary.setStringValue(&NSString::from_str(&styles_ai_txt));
 
     // AI Polish page
-    if v.ai_polish.enabled {
+    if v.ai_polish.enabled || v.translation_enabled {
         let mode_lbl = match v.ai_polish.provider {
             AiProvider::OpenAiCompat => "Active · Custom API",
             AiProvider::Ollama => "Active · Local Server",
@@ -3579,6 +5205,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     }
     state.ai_enable_sw.set_on(v.ai_polish.enabled);
     state.ai_clean_sw.set_on(v.ai_polish.enhance_clean);
+    state.ai_latinize_sw.set_on(v.latinize_english_terms);
     if !state.target.ivars().ai_fields_loaded.replace(true) {
         state.ai_provider_pop.selectItemAtIndex(match v.ai_polish.provider {
             AiProvider::OpenAiCompat => 0,
@@ -3625,6 +5252,10 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
 
     // Vocabulary & Snippets
     state.latinize_sw.set_on(v.latinize_english_terms);
+    let packs_note = v.ai_polish.vocabulary_note(v.latinize_english_terms);
+    state
+        .vocab_packs_note
+        .setStringValue(&NSString::from_str(packs_note));
     for (i, pack) in VOCAB_PACKS.iter().enumerate() {
         if let Some(sw) = state.pack_sws.get(i) {
             let on = v.enabled_vocab_packs.iter().any(|id| id == pack.id);
@@ -3684,10 +5315,27 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         }
     }
 
-    // Settings
-    state
-        .set_chord_lbl
-        .setStringValue(&NSString::from_str(&format!("Current shortcut: {}", v.chord)));
+    // Profiles (inline)
+    sync_profiles_from_view(state, v);
+
+    // Settings (inline)
+    if state.target.ivars().recording.get() != RecordTarget::PrimaryShortcut
+        && crate::app::shortcut_changed(&mut state.target.ivars().set_chord_loaded.borrow_mut(), &v.chord)
+    {
+        state.set_chord_field.setStringValue(&NSString::from_str(&v.chord));
+    }
+    *state.target.ivars().devices.borrow_mut() = v.devices.clone();
+    state.set_mic_pop.removeAllItems();
+    state.set_mic_pop.addItemWithTitle(&NSString::from_str("System Default"));
+    let mut mic_sel = 0isize;
+    for (i, dev) in v.devices.iter().enumerate() {
+        state.set_mic_pop.addItemWithTitle(&NSString::from_str(dev));
+        if v.device.as_deref().is_some_and(|d| d == dev) {
+            mic_sel = (i + 1) as isize;
+        }
+    }
+    state.set_mic_pop.selectItemAtIndex(mic_sel);
+    refresh_inline_permissions(state);
     state.set_hands_free_sw.set_on(v.hands_free_double_tap);
     state.set_sound_sw.set_on(v.sound_cues);
     state.set_live_sw.set_on(v.live);
@@ -3701,6 +5349,12 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         ThemeMode::Light => 1,
         ThemeMode::Dark => 2,
     });
+    let norm_color = config::normalize_active_icon_color(&v.active_icon_color);
+    for (i, (_, preset_val, _)) in config::ACTIVE_ICON_PRESETS.iter().enumerate() {
+        if let Some(sw) = state.set_color_swatches.get(i) {
+            sw.set_selected(norm_color.eq_ignore_ascii_case(preset_val));
+        }
+    }
     if let Some(upd) = &v.update_status {
         state.set_update_lbl.setStringValue(&NSString::from_str(upd));
     }
@@ -3971,15 +5625,19 @@ fn rebuild_snippets_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     state.snip_scroll.setDocumentView(Some(&doc));
 }
 
-pub fn show(tx: Sender<Event>) {
-    open_tab_opt(tx, None);
-}
-
 pub fn open_tab(tx: Sender<Event>, tab: usize) {
-    open_tab_opt(tx, Some(tab));
+    open_tab_opt(tx, Some(tab), None);
 }
 
-fn open_tab_opt(tx: Sender<Event>, tab: Option<usize>) {
+pub fn open_ai_subtab(tx: Sender<Event>, subtab: usize) {
+    open_tab_opt(tx, Some(TAB_AI), Some(subtab));
+}
+
+pub fn show(tx: Sender<Event>) {
+    open_tab_opt(tx, None, None);
+}
+
+fn open_tab_opt(tx: Sender<Event>, tab: Option<usize>, ai_subtab: Option<usize>) {
     DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else { return };
         ensure_window(mtm, tx);
@@ -3989,6 +5647,10 @@ fn open_tab_opt(tx: Sender<Event>, tab: Option<usize>) {
             if let Some(t) = tab {
                 state.target.ivars().tab.set(t);
                 apply_tab(state, t);
+            }
+            if let Some(sub) = ai_subtab {
+                state.target.ivars().ai_subtab.set(sub);
+                apply_ai_subtab(state, sub);
             }
             let app = NSApplication::sharedApplication(mtm);
             #[allow(deprecated)]

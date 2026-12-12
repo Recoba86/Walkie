@@ -16,6 +16,9 @@ use crate::polish::{AppCategory, SnippetRule, StyleMap, VocabRule, WritingStyle}
 pub enum Ptt {
     /// Shortcut pressed: start a new recording session.
     Down,
+    Prefix,
+    Switch(crate::translation::Switch),
+    BlockedSelector,
     /// Short tap released at the exact hook-edge timestamp: buffer gap audio
     /// for 350 ms pending possible double-tap.
     PendingGap(Instant),
@@ -42,6 +45,8 @@ pub struct Settings {
     pub latinize_english_terms: bool,
     /// Optional Custom AI Polish settings (Windows Settings dialog applies these too).
     pub ai_polish: Option<AiPolishConfig>,
+    #[cfg(windows)]
+    pub translation: crate::translation::TranslationConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,9 +71,20 @@ impl SmartRule {
     }
 }
 
+pub fn shortcut_changed(loaded: &mut Option<String>, saved: &str) -> bool {
+    if loaded.as_deref() == Some(saved) {
+        return false;
+    }
+    *loaded = Some(saved.to_owned());
+    true
+}
+
 /// Something the user asked for in the window, the tray menu or the settings dialog.
 #[derive(Clone, Debug)]
 pub enum Cmd {
+    OpenTranslations,
+    SaveTranslations(u64, crate::translation::TranslationConfig),
+    RetryTranslation,
     Quit,
     ToggleAutostart,
     ToggleLive,
@@ -114,6 +130,12 @@ pub enum Cmd {
     },
     SetLangMode(String),
     SetTheme(ThemeMode),
+    SetActiveIconColor(String),
+    SetMicrophone(Option<String>),
+    SetShortcutAndDevice {
+        chord: String,
+        device: Option<String>,
+    },
     SetDeliveryMode(DeliveryMode),
     SetHandsFree(bool),
     SetSoundCues(bool),
@@ -170,10 +192,13 @@ pub struct View {
     pub snippets: Vec<SnippetRule>,
     pub styles: StyleMap,
     pub ai_polish: AiPolishConfig,
+    pub translation: crate::translation::TranslationConfig,
+    pub translation_enabled: bool,
     pub ai_has_saved_key: bool,
     pub ai_test_status: Option<String>,
     pub lang_mode: String,
     pub theme: ThemeMode,
+    pub active_icon_color: String,
     pub delivery_mode: DeliveryMode,
     pub hands_free_double_tap: bool,
     pub sound_cues: bool,
@@ -184,6 +209,7 @@ pub struct View {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    SelectProfile(crate::translation::Switch),
     Ptt(Ptt),
     Cmd(Cmd),
     /// A pack download: file, bytes so far, total (0 when the server did not say).
@@ -201,6 +227,9 @@ pub enum Event {
     UpdateChecked(Result<crate::update::UpdateCheck, String>),
     /// Result of an interactive "Test Connection" check for Custom AI Polish.
     AiTested(Result<String, String>),
+    Translated(u64, Result<String, String>),
+    ExpireTranslation(u64),
+    DevicesLoaded(Vec<String>),
 }
 
 impl From<Ptt> for Event {
@@ -212,6 +241,15 @@ impl From<Ptt> for Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_refresh_preserves_edits_until_saved_value_changes() {
+        let mut loaded = None;
+        assert!(shortcut_changed(&mut loaded, "Fn"));
+        assert!(!shortcut_changed(&mut loaded, "Fn"));
+        assert!(shortcut_changed(&mut loaded, "F8"));
+        assert!(!shortcut_changed(&mut loaded, "F8"));
+    }
 
     #[test]
     fn smart_text_requires_both_fields_and_routes_unicode_rules() {

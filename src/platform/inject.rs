@@ -68,10 +68,38 @@ impl Drop for OwnedHandle {
 
 #[derive(Clone, Debug)]
 pub struct Target {
+    protected: std::cell::Cell<bool>,
+    pub translation: Option<crate::translation::Session>,
     pub hwnd: isize,
     pub focus_hwnd: isize,
     pub app_name: String,
     pub category: AppCategory,
+}
+
+impl Target {
+    pub fn allows_history(&self) -> bool {
+        !self.protected.get()
+    }
+
+    fn block_protected(&self, reason: &str) -> String {
+        self.protected.set(true);
+        reason.to_owned()
+    }
+}
+
+fn window_class(hwnd: isize) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut class = [0u16; 96];
+    let length = unsafe { GetClassNameW(hwnd as HWND, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16_lossy(&class[..length.max(0) as usize])
+}
+
+fn password_field(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetWindowLongW};
+    if hwnd == 0 { return false; }
+    let name = window_class(hwnd).to_ascii_lowercase();
+    (name == "edit" || name.starts_with("richedit"))
+        && unsafe { GetWindowLongW(hwnd as HWND, GWL_STYLE) } & ES_PASSWORD != 0
 }
 
 pub fn foreground() -> isize {
@@ -122,9 +150,40 @@ fn process_basename(hwnd: isize) -> String {
 pub fn snapshot_target() -> Target {
     let hwnd = foreground();
     let focus_hwnd = focused_control(hwnd);
+    let protected = std::cell::Cell::new(
+        password_field(focus_hwnd) || (hwnd != 0 && target_is_elevated_above_us(hwnd)),
+    );
     let app_name = process_basename(hwnd);
     let category = polish::classify_app(&app_name, None);
-    Target { hwnd, focus_hwnd, app_name, category }
+    Target { hwnd, focus_hwnd, app_name, category, translation: None, protected }
+}
+
+fn retry_surface(name: &str) -> bool {
+    matches!(name, "Walkie.Tray" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland")
+}
+
+pub(super) fn is_retry_surface(hwnd: isize) -> bool {
+    hwnd != 0 && retry_surface(&window_class(hwnd))
+}
+
+pub fn restore_retry_target(target: &Target) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    if target.hwnd == 0 { return; }
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut requested = false;
+    while Instant::now() < deadline {
+        let current = foreground();
+        if current == target.hwnd { return; }
+        if current != 0 {
+            if !is_retry_surface(current) { return; }
+            if !requested && foreground() == current {
+                unsafe { SetForegroundWindow(target.hwnd as HWND) };
+                requested = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn any_modifier_down() -> bool {
@@ -219,6 +278,18 @@ fn target_is_elevated_above_us(hwnd: isize) -> bool {
 }
 
 pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
+    validate_for_send(target, sent)?;
+    if let Some(session) = target.translation { session.check()?; }
+    if any_modifier_down() {
+        return Err(String::from("a modifier key was pressed during typing — stopped"));
+    }
+    Ok(())
+}
+
+pub fn validate_for_send(target: &Target, sent: usize) -> Result<(), String> {
+    if target.protected.get() {
+        return Err("Protected field or window — dictation stopped".into());
+    }
     let now = foreground();
     if now == 0 {
         return Err(String::from("no window currently has focus — not typing"));
@@ -233,23 +304,21 @@ pub fn validate_target(target: &Target, sent: usize) -> Result<(), String> {
             format!("the focused window changed mid-typing after {sent} unit(s) — stopped")
         });
     }
-    if target.focus_hwnd != 0 {
-        let now_focus = focused_control(now);
-        if now_focus != target.focus_hwnd {
-            return Err(if sent == 0 {
-                String::from("the focused control changed inside the window — not typing")
-            } else {
-                format!("the focused control changed after {sent} unit(s) — stopped")
-            });
-        }
+    let now_focus = focused_control(now);
+    if password_field(now_focus) {
+        return Err(target.block_protected("Password field focused — dictation stopped"));
     }
     if target_is_elevated_above_us(now) {
-        return Err(String::from(
+        return Err(target.block_protected(
             "the focused window is running as Administrator or protected, which blocks Walkie from typing into it",
         ));
     }
-    if any_modifier_down() {
-        return Err(String::from("a modifier key was pressed during typing — stopped"));
+    if target.focus_hwnd != 0 && now_focus != target.focus_hwnd {
+        return Err(if sent == 0 {
+            String::from("the focused control changed inside the window — not typing")
+        } else {
+            format!("the focused control changed after {sent} unit(s) — stopped")
+        });
     }
     Ok(())
 }
@@ -495,6 +564,8 @@ pub fn deliver(
 
 pub fn insert(text: &str, expect: isize) -> Result<usize, String> {
     let target = Target {
+        protected: std::cell::Cell::new(false),
+        translation: None,
         hwnd: expect,
         focus_hwnd: 0,
         app_name: String::new(),
@@ -515,6 +586,7 @@ fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String>
             inputs.push(unit(value, false));
             inputs.push(unit(value, true));
         }
+        if let Some(session) = target.translation { session.check()?; }
         let typed = unsafe {
             SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
         };
@@ -536,6 +608,29 @@ fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_restores_focus_from_tray_surfaces() {
+        for name in ["Walkie.Tray", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"] {
+            assert!(retry_surface(name));
+        }
+        assert!(!retry_surface("Notepad"));
+        assert!(!retry_surface(""));
+    }
+
+    #[test]
+    fn protected_target_cannot_be_recorded_even_after_focus_changes() {
+        let target = Target {
+            translation: None, hwnd: 1, focus_hwnd: 2,
+            app_name: "Test".into(), category: AppCategory::Other,
+            protected: std::cell::Cell::new(false),
+        };
+        assert!(target.allows_history());
+        assert_eq!(target.block_protected("Password field focused"), "Password field focused");
+        assert!(!target.allows_history());
+        assert!(validate_for_send(&target, 0).is_err());
+        assert!(!target.allows_history());
+    }
 
     #[test]
     fn batch_utf16_never_splits_surrogate_pairs() {

@@ -86,6 +86,8 @@ pub struct Chord {
 }
 
 impl Chord {
+    pub fn reserves_escape(self) -> bool { self.vk == VK_ESCAPE }
+
     /// `ctrl+alt+d`, `rightctrl`, `shift+f9` — the same syntax the specification's
     /// settings dialog speaks.
     pub fn parse(text: &str) -> Result<Chord, String> {
@@ -193,6 +195,10 @@ impl Chord {
     }
 
     /// Is this key part of the chord? Releasing any member ends the utterance.
+    pub(crate) fn blocks(self, other: Self) -> bool {
+        self.modifier_only && other.is_member(self.vk)
+    }
+
     fn is_member(&self, vk: u16) -> bool {
         if vk == self.vk {
             return true;
@@ -220,6 +226,12 @@ impl Chord {
         }
         out.push_str(&key_name(self.vk));
         out
+    }
+
+    fn matches_profile(&self, down: &[bool; 256]) -> bool {
+        self.matches(down) && [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU,
+            VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN].into_iter()
+            .all(|key| !down[key as usize] || self.is_member(key))
     }
 
     fn to_bits(self) -> u32 {
@@ -428,8 +440,7 @@ struct State {
 struct HookLocal {
     down: [bool; 256],
     active_chord: Option<Chord>,
-    swallowed_mouse: u16,
-    swallowed_key: Option<u16>,
+    swallowed: [bool; 256],
     seen_gen: u64,
     gesture: GestureReducer,
 }
@@ -439,8 +450,7 @@ impl Default for HookLocal {
         HookLocal {
             down: [false; 256],
             active_chord: None,
-            swallowed_mouse: 0,
-            swallowed_key: None,
+            swallowed: [false; 256],
             seen_gen: 0,
             gesture: GestureReducer::new(false),
         }
@@ -449,11 +459,11 @@ impl Default for HookLocal {
 
 fn action_to_ptt(act: GestureAction, at: Instant) -> Ptt {
     match act {
-        GestureAction::Start => Ptt::Down,
+        GestureAction::Start => { crate::translation::invalidate(); Ptt::Down }
         GestureAction::PendingGap => Ptt::PendingGap(at),
         GestureAction::LockHandsFree => Ptt::HandsFree,
         GestureAction::Finish => Ptt::Up(at),
-        GestureAction::Cancel => Ptt::Cancel,
+        GestureAction::Cancel => { crate::translation::invalidate(); Ptt::Cancel }
     }
 }
 
@@ -595,6 +605,29 @@ fn pump(chord: Chord, hands_free: bool, tx: Sender<Ptt>, ready: Sender<Result<u3
             let ptt = LOCAL.with(|cell| {
                 let mut local = cell.borrow_mut();
                 sync_local(&mut local, state);
+                if local.gesture.is_swallowing_escape() {
+                    local.gesture.reconcile_escape(is_physically_down(VK_ESCAPE));
+                }
+                if local.gesture.is_awaiting_release() {
+                    let chord = local.active_chord.unwrap_or_else(|| current_chord(state));
+                    for (code, held) in local.down.iter_mut().enumerate() {
+                        if *held && chord.is_member(code as u16) && !is_physically_down(code as u16) {
+                            *held = false;
+                        }
+                    }
+                    if !local.down.iter().enumerate().any(|(code, held)| *held && chord.is_member(code as u16)) {
+                        local.gesture.on_all_released();
+                        local.active_chord = None;
+                    }
+                }
+                if !local.gesture.is_active() {
+                    for slot in 0..local.swallowed.len() {
+                        if local.swallowed[slot] && !is_physically_down(slot as u16) {
+                            local.swallowed[slot] = false;
+                            local.down[slot] = false;
+                        }
+                    }
+                }
                 let now = Instant::now();
                 let act = local.gesture.on_tick(now);
                 if matches!(act, Some(GestureAction::Finish)) {
@@ -638,13 +671,17 @@ fn sync_local(local: &mut HookLocal, state: &State) {
         .set_hands_free_enabled(state.hands_free.load(Ordering::Acquire));
     let generation = state.reset_gen.load(Ordering::Acquire);
     if local.seen_gen != generation {
-        local.down = [false; 256];
-        local.active_chord = None;
-        if PAUSED.load(Ordering::Acquire) {
-            local.swallowed_mouse = 0;
-            local.swallowed_key = None;
+        let paused = PAUSED.load(Ordering::Acquire);
+        let chord = local.active_chord.unwrap_or_else(|| current_chord(state));
+        for (index, held) in local.down.iter_mut().enumerate() {
+            *held = !paused && chord.is_member(index as u16) && is_physically_down(index as u16);
         }
-        local.gesture.reset(false);
+        let held = local.down.iter().any(|down| *down);
+        local.active_chord = held.then_some(chord);
+        if !held {
+            local.swallowed.fill(false);
+        }
+        local.gesture.reset(held);
         local.seen_gen = generation;
     }
 }
@@ -696,34 +733,64 @@ fn apply_transition(
 ) -> Option<Ptt> {
     let now = Instant::now();
     let slot = (vk & 0xff) as usize;
+    let was_down = local.down[slot];
+    local.down[slot] = pressed;
+    if pressed && !was_down {
+        for key in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU,
+            VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN] {
+            if key != vk && local.down[key as usize] && !phys_down(key) {
+                local.down[key as usize] = false;
+            }
+        }
+    }
+    if pressed && !was_down && let Some((chord, request)) = crate::translation::matching(|chord| {
+        chord.vk == vk && chord.matches_profile(&local.down)
+            && !(chord.ctrl && chord.alt && local.down[VK_RMENU as usize] && local.down[VK_LCONTROL as usize])
+    }) && reconcile_modifiers(chord, vk, &mut local.down, &phys_down) {
+        if !local.gesture.select_mode(configured.blocks(chord)) { return Some(Ptt::BlockedSelector); }
+        local.active_chord = Some(chord);
+        armed.store(false, Ordering::Release);
+        return Some(Ptt::Switch(request));
+    }
+    if local.gesture.is_awaiting_release() {
+        let active = local.active_chord.unwrap_or(configured);
+        if !local.down.iter().enumerate().any(|(code, down)| *down && active.is_member(code as u16))
+        {
+            local.gesture.on_all_released();
+            local.active_chord = None;
+        }
+        return None;
+    }
     if pressed {
-        if local.down[slot] {
+        if was_down {
             return None;
         }
-        local.down[slot] = true;
         if vk == configured.vk && configured.matches(&local.down) {
             if !reconcile_modifiers(configured, vk, &mut local.down, phys_down) {
                 return None;
             }
-            if let Some(act) = local.gesture.on_chord_down(now) {
+            let prefix = crate::translation::matching(|chord| configured.blocks(*chord)).is_some();
+            if let Some(act) = local.gesture.primary_down(now, prefix) {
                 if matches!(act, GestureAction::Start | GestureAction::LockHandsFree) {
                     local.active_chord = Some(configured);
                     armed.store(true, Ordering::Release);
                 } else if matches!(act, GestureAction::Finish) {
-                    local.active_chord = None;
+                    if !local.gesture.is_awaiting_release() { local.active_chord = None; }
                     armed.store(false, Ordering::Release);
                 }
-                return Some(action_to_ptt(act, now));
+                return Some(if prefix && act == GestureAction::Start { Ptt::Prefix } else { action_to_ptt(act, now) });
             }
         }
     } else {
-        local.down[slot] = false;
         let active = local.active_chord.unwrap_or(configured);
         if active.is_member(vk)
             && let Some(act) = local.gesture.on_chord_up(now)
         {
             if matches!(act, GestureAction::Finish) {
-                local.active_chord = None;
+                if local.gesture.is_awaiting_release() && !local.down.iter().enumerate().any(|(code, down)| *down && active.is_member(code as u16)) {
+                    local.gesture.on_all_released();
+                }
+                if !local.gesture.is_awaiting_release() { local.active_chord = None; }
                 armed.store(false, Ordering::Release);
             }
             return Some(action_to_ptt(act, now));
@@ -740,16 +807,16 @@ fn keyboard_transition(
     pressed: bool,
     phys_down: impl Fn(u16) -> bool,
 ) -> (Option<Ptt>, bool) {
-    if local.swallowed_key == Some(vk) && pressed {
+    if local.swallowed[vk as usize] && pressed {
         return (None, true);
     }
     let event = apply_transition(local, configured, armed, vk, pressed, phys_down);
-    if pressed && event.is_some() && vk == configured.vk && !is_modifier(vk) {
-        local.swallowed_key = Some(vk);
+    if pressed && event.is_some() && (vk == configured.vk || matches!(event, Some(Ptt::Switch(_) | Ptt::BlockedSelector))) && !is_modifier(vk) {
+        local.swallowed[vk as usize] = true;
         return (event, true);
     }
-    if !pressed && local.swallowed_key == Some(vk) {
-        local.swallowed_key = None;
+    if !pressed && local.swallowed[vk as usize] {
+        local.swallowed[vk as usize] = false;
         return (event, true);
     }
     (event, false)
@@ -765,13 +832,13 @@ fn mouse_should_swallow(
     transition_event: Option<Ptt>,
 ) -> bool {
     if pressed {
-        if transition_event.is_some() && configured.vk == vk {
-            local.swallowed_mouse = vk;
+        if transition_event.is_some() && (configured.vk == vk || matches!(transition_event, Some(Ptt::Switch(_) | Ptt::BlockedSelector))) {
+            local.swallowed[vk as usize] = true;
             return true;
         }
         false
-    } else if local.swallowed_mouse == vk {
-        local.swallowed_mouse = 0;
+    } else if local.swallowed[vk as usize] {
+        local.swallowed[vk as usize] = false;
         true
     } else {
         false
@@ -812,16 +879,20 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             let mut local = cell.borrow_mut();
             sync_local(&mut local, state);
             if vk == VK_ESCAPE
-                && (local.gesture.is_active() || local.gesture.is_swallowing_escape())
-                && configured.vk != VK_ESCAPE
+                && (local.gesture.is_swallowing_escape()
+                    || (local.gesture.is_active() && configured.vk != VK_ESCAPE))
             {
                 let (act, sup) = local.gesture.on_escape(pressed);
                 if act.is_some() {
-                    local.active_chord = None;
+                    if !local.gesture.is_awaiting_release() { local.active_chord = None; }
                     state.armed.store(false, Ordering::Release);
                 }
                 let now = Instant::now();
                 (act.map(|a| action_to_ptt(a, now)), sup)
+            } else if vk == VK_ESCAPE && pressed && !configured.reserves_escape()
+                && !local.gesture.is_active() && crate::translation::invalidate() {
+                local.gesture.consume_escape();
+                (Some(Ptt::Cancel), true)
             } else {
                 keyboard_transition(
                     &mut local,
@@ -927,6 +998,57 @@ mod tests {
             down[k as usize] = true;
         }
         down
+    }
+
+    #[test]
+    fn selection_swallows_repeats_and_never_finishes_in_either_order() {
+        let primary = Chord::parse("RightCtrl").unwrap();
+        let profile = Chord::parse("Ctrl+Alt+B").unwrap();
+        crate::translation::install(vec![(profile, crate::translation::Mode::Cycle)]);
+        for order in [[profile.vk, VK_RCONTROL], [VK_RCONTROL, profile.vk]] {
+            let armed = AtomicBool::new(false);
+            let mut local = HookLocal::default();
+            local.down[VK_LWIN as usize] = true;
+            let mut key = |code, pressed| keyboard_transition(&mut local, primary, &armed, code, pressed, |key| key != VK_LWIN);
+            assert_eq!(key(VK_RCONTROL, true).0, Some(Ptt::Prefix));
+            assert_eq!(key(VK_LMENU, true).0, None);
+            assert!(matches!(key(profile.vk, true), (Some(Ptt::Switch(_)), true)));
+            assert_eq!(key(profile.vk, true), (None, true));
+            assert_eq!(key(profile.vk, false), (None, true));
+            assert!(matches!(key(profile.vk, true), (Some(Ptt::Switch(_)), true)));
+            assert_eq!(key(order[0], false).0, None);
+            assert_eq!(key(order[1], false).0, None);
+            assert_eq!(key(VK_LMENU, false).0, None);
+            assert_eq!(key(VK_RCONTROL, true).0, Some(Ptt::Prefix));
+        }
+        crate::translation::install(Vec::new());
+    }
+
+    #[test]
+    fn hands_free_finish_keeps_the_chord_for_watchdog_recovery() {
+        let chord = Chord::parse("F8").unwrap();
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        local.gesture.set_hands_free_enabled(true);
+        for pressed in [true, false, true, false, true] {
+            keyboard_transition(&mut local, chord, &armed, chord.vk, pressed, |_| true);
+        }
+        assert!(local.gesture.is_awaiting_release());
+        assert_eq!(local.active_chord, Some(chord));
+        assert!(!armed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn translation_requires_the_exact_modifier_set() {
+        let chord = Chord::parse("Ctrl+Alt+N").unwrap();
+        let mut keys = [false; 256];
+        keys[VK_LCONTROL as usize] = true;
+        keys[VK_LMENU as usize] = true;
+        keys[chord.vk as usize] = true;
+        assert!(chord.matches_profile(&keys));
+        assert!(!Chord::parse("N").unwrap().matches_profile(&keys));
+        keys[VK_LSHIFT as usize] = true;
+        assert!(!chord.matches_profile(&keys));
     }
 
     #[test]

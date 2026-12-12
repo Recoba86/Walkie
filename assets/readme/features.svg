@@ -59,7 +59,7 @@
     <text x="20" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">side mouse button. Double-tap to latch.</text>
   </g>
 
-  <!-- Row 2, Col 2: Per-App Styles + Optional AI -->
+  <!-- Row 2, Col 2: AI Polish & Live Translate -->
   <g transform="translate(326, 146)">
     <rect x="0.5" y="0.5" width="308" height="126" rx="16" fill="url(#tileBg)" stroke="#FFFFFF" stroke-opacity="0.08"/>
     <rect x="20" y="20" width="36" height="36" rx="10" fill="#38BDF8" fill-opacity="0.14"/>
@@ -68,10 +68,10 @@
     <circle cx="35" cy="33" r="2" fill="#101620" stroke="#38BDF8" stroke-width="1.6"/>
     <circle cx="41" cy="38" r="2" fill="#101620" stroke="#38BDF8" stroke-width="1.6"/>
     <circle cx="36" cy="43" r="2" fill="#101620" stroke="#38BDF8" stroke-width="1.6"/>
-    <text x="68" y="36" fill="#F4F7FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="700">Styles &amp; Optional AI</text>
-    <text x="68" y="53" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="600">Off by Default · BYOK / Ollama</text>
-    <text x="20" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">Per-app styles (As spoken, Clean, Formal)</text>
-    <text x="20" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">plus any OpenAI-compatible API or Ollama.</text>
+    <text x="68" y="36" fill="#F4F7FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="700">AI Polish &amp; Translate</text>
+    <text x="68" y="53" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="600">Fn+B Profiles · BYOK / Ollama</text>
+    <text x="20" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">Optional live translation (EN, PRO, DEV, AI)</text>
+    <text x="20" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">and dictation polish — strictly off by default.</text>
   </g>
 
   <!-- Row 2, Col 3: Native Desktop UI -->
@@ -83,7 +83,7 @@
     <path d="M29 35 H47" stroke="#A78BFA" stroke-width="1.5"/>
     <text x="68" y="36" fill="#F4F7FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="700">Native Desktop UI</text>
     <text x="68" y="53" fill="#A78BFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="600">Walkie Signal · Light &amp; Dark</text>
-    <text x="20" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">AppKit on macOS &amp; Win32 on Windows.</text>
-    <text x="20" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Floating HUD, local history &amp; 7-day stats.</text>
+    <text x="20" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">Unified 6-tab AppKit &amp; Win32 studio with</text>
+    <text x="20" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">dynamic tray color, HUD &amp; local history.</text>
   </g>
 </svg>
