@@ -10,6 +10,7 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -51,6 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::ai_polish::{self, AI_PRESETS, AiPolishConfig, AiProvider};
 use crate::app::{Cmd, Event, Settings, SmartRule};
 use crate::config::ThemeMode;
+use crate::platform::home;
 use crate::platform::hotkey::{self, Chord};
 use crate::platform::icon;
 
@@ -59,6 +61,7 @@ const CLASS_NAME: &str = "Walkie.Settings.Signal";
 const WM_CHORD: u32 = 0x8000 + 6;
 const WM_AI_TEST: u32 = 0x8000 + 7;
 const WM_PROFILE_SAVED: u32 = 0x8000 + 8;
+const WM_AI_CHECKED: u32 = 0x8000 + 9;
 
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_PASSWORD: u32 = 0x0020;
@@ -340,7 +343,7 @@ unsafe fn gdip_round_rect(
 }
 
 // ---------------------------------------------------------------------------
-// Low-level Capture State Machine (unchanged semantics — supports every key)
+// Low-level Capture State Machine (supports every key)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,7 +355,6 @@ pub enum Captured {
 struct Capture {
     hwnd: isize,
     notify_msg: u32,
-    paused_hotkey: bool,
     hook: isize,
     mouse: isize,
     result: Option<Captured>,
@@ -370,7 +372,6 @@ impl Capture {
         Capture {
             hwnd: 0,
             notify_msg: WM_CHORD,
-            paused_hotkey: false,
             hook: 0,
             mouse: 0,
             result: None,
@@ -384,12 +385,14 @@ impl Capture {
         }
     }
 
+    /// Releasing one side of a modifier leaves it set while the other side is down.
     fn set_modifier(&mut self, vk: u16, down: bool) {
+        let held = |keys: &[u16]| down || keys.iter().any(|&key| self.swallowed[key as usize]);
         match vk {
-            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => self.ctrl = down,
-            VK_MENU | VK_LMENU | VK_RMENU => self.alt = down,
-            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => self.shift = down,
-            VK_LWIN | VK_RWIN => self.win = down,
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => self.ctrl = held(&[VK_CONTROL, VK_LCONTROL, VK_RCONTROL]),
+            VK_MENU | VK_LMENU | VK_RMENU => self.alt = held(&[VK_MENU, VK_LMENU, VK_RMENU]),
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => self.shift = held(&[VK_SHIFT, VK_LSHIFT, VK_RSHIFT]),
+            VK_LWIN | VK_RWIN => self.win = held(&[VK_LWIN, VK_RWIN]),
             _ => {}
         }
     }
@@ -406,9 +409,14 @@ impl Capture {
                 return (true, true);
             }
             if hotkey::is_modifier(vk) {
+                if self.swallowed[slot] {
+                    return (false, true); // auto-repeat of a key that is already down
+                }
                 self.set_modifier(vk, true);
                 self.swallowed[slot] = true;
-                if !self.busy && self.lone == 0 {
+                // Windows reports AltGr as LeftCtrl followed by RightAlt.
+                let alt_gr = vk == VK_RMENU && self.lone == VK_LCONTROL;
+                if !self.busy && (self.lone == 0 || alt_gr) {
                     self.lone = vk;
                 } else {
                     self.busy = true;
@@ -428,6 +436,8 @@ impl Capture {
             self.result = Some(Captured::Chord(chord));
             (true, true)
         } else {
+            let swallow = self.swallowed[slot];
+            self.swallowed[slot] = false;
             if hotkey::is_modifier(vk) {
                 self.set_modifier(vk, false);
             }
@@ -443,9 +453,11 @@ impl Capture {
                 };
                 self.result = Some(Captured::Chord(chord));
                 notify = true;
+            } else if self.result.is_none() && !(self.ctrl || self.alt || self.shift || self.win) {
+                // Every modifier is up and nothing was chosen: start over.
+                self.lone = 0;
+                self.busy = false;
             }
-            let swallow = self.swallowed[slot];
-            self.swallowed[slot] = false;
             (notify, swallow)
         }
     }
@@ -493,6 +505,54 @@ fn invalidate_test() -> u64 {
     slot.revision = slot.revision.wrapping_add(1);
     slot.message = None;
     slot.revision
+}
+
+/// The background check of an endpoint that Save waits for (it may resolve DNS).
+struct AiCheck {
+    revision: u64,
+    result: Option<Result<AiPolishConfig, String>>,
+}
+
+static AI_CHECK: Mutex<AiCheck> = Mutex::new(AiCheck { revision: 0, result: None });
+
+fn invalidate_check() -> u64 {
+    let mut slot = AI_CHECK.lock().unwrap_or_else(|error| error.into_inner());
+    slot.revision = slot.revision.wrapping_add(1);
+    slot.result = None;
+    slot.revision
+}
+
+/// Whether the app will refuse to save `next` unless its endpoint is valid (the
+/// rule in `config::save_ai`). Anything else may be saved with no network.
+fn endpoint_must_be_valid(
+    saved: &AiPolishConfig,
+    translating: bool,
+    next: &AiPolishConfig,
+    new_key: bool,
+    clear_key: bool,
+) -> bool {
+    ((next.enabled || translating) && !clear_key)
+        || new_key
+        || next.endpoint != saved.endpoint
+        || next.provider != saved.provider
+}
+
+/// The open dialog, so a second click on its button can raise it.
+static OPEN_DIALOG: AtomicIsize = AtomicIsize::new(0);
+
+/// Raise the dialog that is already open, if any: opening another one would close
+/// it and lose what was typed there.
+pub fn focus_open() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindowAsync};
+    let hwnd = OPEN_DIALOG.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        ShowWindowAsync(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+    true
 }
 
 struct ProfileSave {
@@ -661,7 +721,6 @@ fn run(
     mode: SettingsMode,
     ready: Sender<Result<isize, String>>,
 ) {
-    hotkey::set_paused(true);
     let dpi = screen_dpi();
     let pal = palette(resolve_dark(theme));
     let (client_w, client_h, win_title) = match mode {
@@ -712,7 +771,6 @@ fn run(
             std::ptr::null_mut(),
         );
         if hwnd.is_null() {
-            hotkey::set_paused(false);
             let _ = ready.send(Err(String::from("could not create the settings window")));
             return;
         }
@@ -799,6 +857,7 @@ fn run(
         let raw = Box::into_raw(model);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         InvalidateRect(hwnd, std::ptr::null(), 1);
+        OPEN_DIALOG.store(hwnd as isize, Ordering::Relaxed);
 
         let _ = ready.send(Ok(hwnd as isize));
 
@@ -815,7 +874,6 @@ fn run(
             DispatchMessageW(&msg);
         }
     }
-    hotkey::set_paused(false);
 }
 
 unsafe fn add_ctl(
@@ -1087,7 +1145,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             m,
             0,
             "BUTTON",
-            "Enable AI Polish (8 s cap, silent offline fallback)",
+            "Enable AI Polish (1–60 s timeout, silent offline fallback)",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             32,
             82,
@@ -1565,12 +1623,8 @@ unsafe fn read_ai_from_dialog(m: &Model) -> (AiPolishConfig, String, bool) {
         model: unsafe { read_edit_text(m.ai_model) }.trim().to_owned(),
         api_key_env: unsafe { read_edit_text(m.ai_env) }.trim().to_owned(),
         enhance_clean: checked(m.ai_clean),
-        timeout_secs: m
-            .base
-            .ai_polish
-            .as_ref()
-            .map(|p| p.effective_timeout_secs())
-            .unwrap_or(crate::ai_polish::DEFAULT_POLISH_TIMEOUT_SECS),
+        // The timeout is edited in the main window, which stays usable meanwhile.
+        timeout_secs: home::polish_timeout_secs(),
     };
     if let Some(previous) = &m.base.ai_polish {
         cfg.discard_inherited_env(previous);
@@ -1649,7 +1703,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if model.capturing {
                     model.capturing = false;
                     unsafe {
-                        stop_capture();
+                        cancel_chord_capture(hwnd);
                         InvalidateRect(model.capture, std::ptr::null(), 1);
                     }
                 }
@@ -1689,7 +1743,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 {
                     if m.capturing {
                         m.capturing = false;
-                        unsafe { stop_capture() };
+                        unsafe { cancel_chord_capture(hwnd) };
                     }
                     m.chord = cfg.to_owned();
                     unsafe {
@@ -1769,6 +1823,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_AI_CHECKED => {
+            if !raw.is_null() {
+                unsafe { finish_ai_save(hwnd, raw) };
+            }
+            0
+        }
         WM_PROFILE_SAVED => {
             if raw.is_null() { return 0; }
             let save = {
@@ -1791,7 +1851,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_DESTROY => {
-            unsafe { stop_capture() };
+            // Only this dialog's own capture: the main window may be recording one.
+            unsafe { cancel_chord_capture(hwnd) };
+            let _ = OPEN_DIALOG.compare_exchange(hwnd as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+            invalidate_check();
             if let Ok(mut slot) = PROFILE_SAVE.lock() {
                 slot.take_if(|save| save.hwnd == hwnd as isize);
             }
@@ -1911,14 +1974,73 @@ unsafe fn submit(hwnd: HWND, raw: *mut Model) {
             }
             SettingsMode::AiPolish => {
                 let (ai_cfg, ai_key, clear_key) = unsafe { read_ai_from_dialog(m) };
-                Cmd::SaveAiPolish {
-                    config: Box::new(ai_cfg),
-                    api_key_update: (!ai_key.trim().is_empty()).then_some(ai_key),
-                    clear_api_key: clear_key,
+                let saved = m.base.ai_polish.clone().unwrap_or_default();
+                let new_key = !ai_key.trim().is_empty();
+                if endpoint_must_be_valid(&saved, m.base.translation.enabled, &ai_cfg, new_key, clear_key) {
+                    unsafe { check_ai_then_save(hwnd, m, ai_cfg) };
+                    return;
                 }
+                save_ai_command(ai_cfg, ai_key, clear_key)
             }
         };
         (command, m.tx.clone())
+    };
+    let _ = tx.send(Event::Cmd(command));
+    unsafe { DestroyWindow(hwnd) };
+}
+
+fn save_ai_command(config: AiPolishConfig, key: String, clear_api_key: bool) -> Cmd {
+    Cmd::SaveAiPolish {
+        config: Box::new(config),
+        api_key_update: (!key.trim().is_empty()).then_some(key),
+        clear_api_key,
+    }
+}
+
+/// Validate the endpoint off the UI thread and keep the dialog, with everything
+/// typed in it, until the answer arrives as `WM_AI_CHECKED`.
+unsafe fn check_ai_then_save(hwnd: HWND, m: &Model, config: AiPolishConfig) {
+    let revision = invalidate_check();
+    if config.model.is_empty() {
+        set_hint_hwnd(m.hint, "Please enter a model name.");
+        unsafe { SetFocus(m.ai_model) };
+        return;
+    }
+    set_hint_hwnd(m.hint, "Checking the endpoint…");
+    let target = hwnd as isize;
+    let worker = thread::Builder::new().name(String::from("walkie-ai-check")).spawn(move || {
+        let result = ai_polish::validate_endpoint(&config).map(|_| config);
+        let mut slot = AI_CHECK.lock().unwrap_or_else(|error| error.into_inner());
+        if slot.revision == revision {
+            slot.result = Some(result);
+            unsafe { PostMessageW(target as HWND, WM_AI_CHECKED, 0, 0) };
+        }
+    });
+    if let Err(error) = worker {
+        set_hint_hwnd(m.hint, &format!("Could not check the endpoint: {error}"));
+    }
+}
+
+unsafe fn finish_ai_save(hwnd: HWND, raw: *mut Model) {
+    let Some(result) = AI_CHECK.lock().unwrap_or_else(|error| error.into_inner()).result.take() else {
+        return;
+    };
+    let (command, tx) = {
+        let m = unsafe { &*raw };
+        let checked = match result {
+            Ok(config) => config,
+            Err(error) => {
+                set_hint_hwnd(m.hint, &error);
+                unsafe { SetFocus(m.ai_endpoint) };
+                return;
+            }
+        };
+        let (config, key, clear_key) = unsafe { read_ai_from_dialog(m) };
+        if (config.provider, &config.endpoint) != (checked.provider, &checked.endpoint) || config.model.is_empty() {
+            set_hint_hwnd(m.hint, "The settings changed. Click Save again.");
+            return;
+        }
+        (save_ai_command(config, key, clear_key), m.tx.clone())
     };
     let _ = tx.send(Event::Cmd(command));
     unsafe { DestroyWindow(hwnd) };
@@ -1933,14 +2055,18 @@ fn lock_capture() -> MutexGuard<'static, Capture> {
 
 /// Begin global low-level keyboard + mouse shortcut capture, posting `notify_msg`
 /// to `hwnd` once a chord/key/button is captured or `Esc` cancels.
-/// Automatically pauses the main dictation hotkey hook while active.
+/// Dictation is paused while the capture is active, and only then. A capture that
+/// another window owns ends, and that window is told.
 pub unsafe fn start_chord_capture(hwnd: HWND, notify_msg: u32) -> Result<(), String> {
-    unsafe { cancel_chord_capture() };
+    let (previous, previous_msg) = {
+        let cap = lock_capture();
+        (cap.hwnd as HWND, cap.notify_msg)
+    };
+    unsafe { cancel_chord_capture(previous) };
+    if !previous.is_null() && previous != hwnd {
+        unsafe { PostMessageW(previous, previous_msg, 0, 0) };
+    }
     let held = |key: u16| (unsafe { GetAsyncKeyState(key as i32) } as u16 & 0x8000) != 0;
-    let init_ctrl = held(VK_CONTROL);
-    let init_alt = held(VK_MENU);
-    let init_shift = held(VK_SHIFT);
-    let init_win = held(VK_LWIN) || held(VK_RWIN);
     let hook =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL as i32, Some(capture_hook), std::ptr::null_mut(), 0) };
     if hook.is_null() {
@@ -1949,60 +2075,42 @@ pub unsafe fn start_chord_capture(hwnd: HWND, notify_msg: u32) -> Result<(), Str
     let mouse =
         unsafe { SetWindowsHookExW(WH_MOUSE_LL as i32, Some(capture_mouse_hook), std::ptr::null_mut(), 0) };
     hotkey::set_paused(true);
-    {
-        let mut cap = lock_capture();
-        cap.hwnd = hwnd as isize;
-        cap.notify_msg = notify_msg;
-        cap.paused_hotkey = true;
-        cap.hook = hook as isize;
-        cap.mouse = mouse as isize;
-        cap.result = None;
-        cap.lone = 0;
-        cap.busy = false;
-        cap.ctrl = init_ctrl;
-        cap.alt = init_alt;
-        cap.shift = init_shift;
-        cap.win = init_win;
-        cap.swallowed = [false; 256];
-    }
+    *lock_capture() = Capture {
+        hwnd: hwnd as isize,
+        notify_msg,
+        hook: hook as isize,
+        mouse: mouse as isize,
+        ctrl: held(VK_CONTROL),
+        alt: held(VK_MENU),
+        shift: held(VK_SHIFT),
+        win: held(VK_LWIN) || held(VK_RWIN),
+        ..Capture::empty()
+    };
     Ok(())
 }
 
-/// Complete an active capture, unhook, resume the main hotkey hook, and return the result.
-pub unsafe fn finish_chord_capture() -> Option<Captured> {
-    let (result, resume) = {
+/// Complete the capture `owner` started: unhook, resume dictation, and return the
+/// result. A capture that belongs to another window is left alone.
+pub unsafe fn finish_chord_capture(owner: HWND) -> Option<Captured> {
+    let done = {
         let mut cap = lock_capture();
-        let result = cap.result.take();
-        let resume = cap.paused_hotkey;
-        cap.paused_hotkey = false;
-        cap.hwnd = 0;
-        cap.notify_msg = WM_CHORD;
-        cap.lone = 0;
-        cap.busy = false;
-        cap.ctrl = false;
-        cap.alt = false;
-        cap.shift = false;
-        cap.win = false;
-        cap.swallowed = [false; 256];
-        if cap.hook != 0 {
-            unsafe { UnhookWindowsHookEx(cap.hook as *mut core::ffi::c_void) };
-            cap.hook = 0;
+        if owner.is_null() || cap.hwnd != owner as isize {
+            return None;
         }
-        if cap.mouse != 0 {
-            unsafe { UnhookWindowsHookEx(cap.mouse as *mut core::ffi::c_void) };
-            cap.mouse = 0;
-        }
-        (result, resume)
+        std::mem::replace(&mut *cap, Capture::empty())
     };
-    if resume {
-        hotkey::set_paused(false);
+    for hook in [done.hook, done.mouse] {
+        if hook != 0 {
+            unsafe { UnhookWindowsHookEx(hook as *mut core::ffi::c_void) };
+        }
     }
-    result
+    hotkey::set_paused(false);
+    done.result
 }
 
-/// Cancel any active capture without returning a result.
-pub unsafe fn cancel_chord_capture() {
-    let _ = unsafe { finish_chord_capture() };
+/// Cancel the capture `owner` started, if it is still active, without a result.
+pub unsafe fn cancel_chord_capture(owner: HWND) {
+    let _ = unsafe { finish_chord_capture(owner) };
 }
 
 unsafe fn begin_capture(raw: *mut Model) {
@@ -2013,34 +2121,9 @@ unsafe fn begin_capture(raw: *mut Model) {
         }
         (m.hwnd, m.capture, m.hint)
     };
-    let held = |key: u16| (unsafe { GetAsyncKeyState(key as i32) } as u16 & 0x8000) != 0;
-    let init_ctrl = held(VK_CONTROL);
-    let init_alt = held(VK_MENU);
-    let init_shift = held(VK_SHIFT);
-    let init_win = held(VK_LWIN) || held(VK_RWIN);
-    let hook =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL as i32, Some(capture_hook), std::ptr::null_mut(), 0) };
-    if hook.is_null() {
-        set_hint_hwnd(hint_ctl, "Could not read the keyboard — a security tool may block it.");
+    if let Err(error) = unsafe { start_chord_capture(hwnd, WM_CHORD) } {
+        set_hint_hwnd(hint_ctl, &error);
         return;
-    }
-    let mouse =
-        unsafe { SetWindowsHookExW(WH_MOUSE_LL as i32, Some(capture_mouse_hook), std::ptr::null_mut(), 0) };
-    {
-        let mut cap = lock_capture();
-        cap.hwnd = hwnd as isize;
-        cap.notify_msg = WM_CHORD;
-        cap.paused_hotkey = false;
-        cap.hook = hook as isize;
-        cap.mouse = mouse as isize;
-        cap.result = None;
-        cap.lone = 0;
-        cap.busy = false;
-        cap.ctrl = init_ctrl;
-        cap.alt = init_alt;
-        cap.shift = init_shift;
-        cap.win = init_win;
-        cap.swallowed = [false; 256];
     }
     unsafe { (*raw).capturing = true };
     unsafe {
@@ -2050,27 +2133,7 @@ unsafe fn begin_capture(raw: *mut Model) {
 }
 
 unsafe fn finish_capture(raw: *mut Model) {
-    let result = {
-        let mut cap = lock_capture();
-        let result = cap.result.take();
-        cap.hwnd = 0;
-        cap.lone = 0;
-        cap.busy = false;
-        cap.ctrl = false;
-        cap.alt = false;
-        cap.shift = false;
-        cap.win = false;
-        cap.swallowed = [false; 256];
-        if cap.hook != 0 {
-            unsafe { UnhookWindowsHookEx(cap.hook as *mut core::ffi::c_void) };
-            cap.hook = 0;
-        }
-        if cap.mouse != 0 {
-            unsafe { UnhookWindowsHookEx(cap.mouse as *mut core::ffi::c_void) };
-            cap.mouse = 0;
-        }
-        result
-    };
+    let result = unsafe { finish_chord_capture((*raw).hwnd) };
     let (hint_ctl, capture_ctl, preset_ctl, hint_text, button_label, preset_sel) = {
         let m = unsafe { &mut *raw };
         m.capturing = false;
@@ -2090,8 +2153,7 @@ unsafe fn finish_capture(raw: *mut Model) {
                     Some("That key is not supported.")
                 }
             }
-            Some(Captured::Cancelled) => Some("Shortcut unchanged."),
-            None => None,
+            Some(Captured::Cancelled) | None => Some("Shortcut unchanged."),
         };
         let preset_sel = SHORTCUT_PRESETS
             .iter()
@@ -2112,27 +2174,6 @@ unsafe fn finish_capture(raw: *mut Model) {
 fn set_hint_hwnd(hint: HWND, text: &str) {
     if !hint.is_null() {
         unsafe { SetWindowTextW(hint, wide(text).as_ptr()) };
-    }
-}
-
-unsafe fn stop_capture() {
-    let mut cap = lock_capture();
-    cap.result = None;
-    cap.hwnd = 0;
-    cap.lone = 0;
-    cap.busy = false;
-    cap.ctrl = false;
-    cap.alt = false;
-    cap.shift = false;
-    cap.win = false;
-    cap.swallowed = [false; 256];
-    if cap.hook != 0 {
-        unsafe { UnhookWindowsHookEx(cap.hook as *mut core::ffi::c_void) };
-        cap.hook = 0;
-    }
-    if cap.mouse != 0 {
-        unsafe { UnhookWindowsHookEx(cap.mouse as *mut core::ffi::c_void) };
-        cap.mouse = 0;
     }
 }
 
@@ -2262,6 +2303,65 @@ mod tests {
         assert_eq!(cap.on_mouse(0x01, true), (false, false));
         assert_eq!(cap.result, None);
         assert_eq!(cap.on_key(0x41, false), (false, false));
+    }
+
+    fn lone(vk: u16) -> Option<Captured> {
+        Some(Captured::Chord(Chord { ctrl: false, alt: false, shift: false, win: false, vk, modifier_only: true }))
+    }
+
+    #[test]
+    fn a_held_modifier_is_captured_after_auto_repeat() {
+        let mut cap = Capture::empty();
+        assert_eq!(cap.on_key(VK_RCONTROL, true), (false, true));
+        assert_eq!(cap.on_key(VK_RCONTROL, true), (false, true));
+        assert_eq!(cap.on_key(VK_RCONTROL, false), (true, true));
+        assert_eq!(cap.result, lone(VK_RCONTROL));
+    }
+
+    #[test]
+    fn an_abandoned_combination_does_not_block_the_next_modifier() {
+        let mut cap = Capture::empty();
+        for (vk, pressed) in [(VK_LCONTROL, true), (VK_LMENU, true), (VK_LCONTROL, false), (VK_LMENU, false)] {
+            assert_eq!(cap.on_key(vk, pressed), (false, true));
+        }
+        assert_eq!(cap.result, None);
+        cap.on_key(VK_RCONTROL, true);
+        assert_eq!(cap.on_key(VK_RCONTROL, false), (true, true));
+        assert_eq!(cap.result, lone(VK_RCONTROL));
+    }
+
+    #[test]
+    fn alt_gr_is_right_alt() {
+        let mut cap = Capture::empty();
+        for _ in 0..2 {
+            cap.on_key(VK_LCONTROL, true);
+            cap.on_key(VK_RMENU, true);
+        }
+        assert_eq!(cap.on_key(VK_LCONTROL, false), (false, true));
+        assert_eq!(cap.on_key(VK_RMENU, false), (true, true));
+        assert_eq!(cap.result, lone(VK_RMENU));
+    }
+
+    #[test]
+    fn releasing_one_ctrl_keeps_the_other_in_the_chord() {
+        let mut cap = Capture::empty();
+        cap.on_key(VK_LCONTROL, true);
+        cap.on_key(VK_RCONTROL, true);
+        cap.on_key(VK_RCONTROL, false);
+        cap.on_key(0x44, true);
+        assert!(matches!(cap.result, Some(Captured::Chord(chord)) if chord.ctrl && chord.vk == 0x44));
+    }
+
+    #[test]
+    fn the_endpoint_is_checked_exactly_when_saving_needs_it() {
+        let saved = AiPolishConfig::default();
+        let must = |next: &AiPolishConfig, key, clear| endpoint_must_be_valid(&saved, false, next, key, clear);
+        assert!(!must(&saved, false, false));
+        assert!(!must(&AiPolishConfig { model: "other".into(), ..saved.clone() }, false, false));
+        assert!(must(&AiPolishConfig { endpoint: "invalid".into(), ..saved.clone() }, false, true));
+        assert!(must(&AiPolishConfig { enabled: true, ..saved.clone() }, false, false));
+        assert!(must(&saved, true, false));
+        assert!(endpoint_must_be_valid(&saved, true, &saved, false, false));
     }
 
     #[test]

@@ -23,10 +23,14 @@ pub fn http_get(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>
         .build();
     let config = Agent::config_builder()
         .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(300)))
+        // A pack is 30-40 MB: what must be bounded is a connection that stopped
+        // delivering, not how long a slow one takes. `timeout_recv_body` would be a
+        // budget for the whole body.
+        .timeout_global(Some(Duration::from_secs(60 * 60)))
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(30)))
-        .user_agent("Walkie/0.1")
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .user_agent(concat!("Walkie/", env!("CARGO_PKG_VERSION")))
         .build();
     let agent: Agent = config.into();
 

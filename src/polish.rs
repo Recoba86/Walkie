@@ -700,6 +700,9 @@ const MI_VERB_FORMS: &[&str] = &[
 pub struct PolishOptions<'a> {
     pub style: WritingStyle,
     pub category: AppCategory,
+    /// The language the words were spoken in. Arabic shares the script but not the
+    /// letters, prefixes and loanwords the Persian rules are about.
+    pub lang: &'a str,
     pub latinize_english_terms: bool,
     pub enabled_vocab_packs: &'a [String],
     pub custom_vocab: &'a [VocabRule],
@@ -713,21 +716,103 @@ pub fn apply_offline(raw: &str, opts: &PolishOptions<'_>) -> String {
     }
 
     // 1. Normalize Arabic Yeh/Kaf -> Persian Yeh/Kaf outside protected spans.
-    let protected = find_protected_spans(raw);
-    let normalized = normalize_arabic_letters(raw, &protected);
+    let arabic = opts.lang.split('-').next().is_some_and(|code| code.eq_ignore_ascii_case("ar"));
+    let normalized = if arabic {
+        raw.to_owned()
+    } else {
+        normalize_arabic_letters(raw, &find_protected_spans(raw))
+    };
 
     // 2. Single-pass deterministic replacements: Snippets -> Custom Vocab -> Enabled Packs.
-    let replaced = apply_single_pass_replacements(&normalized, opts);
+    //    A snippet's text is the user's own: it is held back until the cleanup is done,
+    //    so its line breaks, spacing and punctuation arrive exactly as written.
+    let mut held = Vec::new();
+    let replaced = apply_single_pass_replacements(&normalized, opts, !arabic, &mut held);
 
     // 3. Offline Persian typography & punctuation cleanup (skipping protected spans).
-    let cleaned = clean_persian_typography(&replaced);
+    let cleaned = clean_persian_typography(&replaced, !arabic);
 
     // 4. Terminal-only: strip a lone trailing sentence period `.` (not `...` or paths).
-    if opts.category == AppCategory::Terminal {
+    let finished = if opts.category == AppCategory::Terminal {
         strip_terminal_trailing_period(&cleaned)
     } else {
         cleaned
+    };
+    release_held(&finished, &held)
+}
+
+/// First of the private-use characters that stand in for held snippet texts.
+const HELD_BASE: u32 = 0xE000;
+const HELD_MAX: usize = 0x1900;
+
+fn hold(text: &str, held: &mut Vec<String>) -> Option<char> {
+    if held.len() >= HELD_MAX {
+        return None;
     }
+    let mark = char::from_u32(HELD_BASE + held.len() as u32)?;
+    held.push(text.to_owned());
+    Some(mark)
+}
+
+fn release_held(text: &str, held: &[String]) -> String {
+    if held.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match (ch as u32).checked_sub(HELD_BASE).and_then(|index| held.get(index as usize)) {
+            Some(expansion) => out.push_str(expansion),
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Built-in terms that are also everyday Persian words. The pack rule steps aside
+/// when the neighbouring words show the everyday meaning: `before` lists the word
+/// in front of the term, `after` what follows it.
+struct Homograph {
+    term: &'static str,
+    before: &'static [&'static str],
+    after: &'static [&'static str],
+}
+
+const HOMOGRAPHS: &[Homograph] = &[
+    Homograph {
+        term: "سانت",
+        before: &[
+            "یک", "یه", "دو", "سه", "چهار", "پنج", "شش", "شیش", "هفت", "هشت", "نه", "ده", "یازده",
+            "دوازده", "پانزده", "پونزده", "بیست", "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد",
+            "نود", "صد", "دویست", "نیم", "چند", "چندین", "هر",
+        ],
+        after: &[],
+    },
+    Homograph { term: "کش", before: &["خط", "آدم", "نفت", "زحمت"], after: &["مو", "شلوار", "تنبان", "تنبون", "لقمه", "اومد", "میاد", "می‌یاد", "دار"] },
+    Homograph { term: "ترمینال", before: &[], after: &["جنوب", "شرق", "غرب", "بیهقی", "آزادی", "اتوبوس", "مسافربری", "فرودگاه"] },
+    Homograph { term: "گیت", before: &[], after: &["فرودگاه", "پرواز", "مترو", "امنیتی", "بازرسی", "سوار"] },
+    Homograph { term: "آیفون", before: &[], after: &["تصویری", "خونه", "خانه", "رو بزن", "رو زد", "را بزن", "را زد", "زنگ"] },
+    Homograph { term: "کارگو", before: &["شلوار", "هواپیمای", "شرکت", "باربری"], after: &[] },
+    Homograph { term: "واکی", before: &[], after: &["تاکی"] },
+];
+
+fn is_everyday_word(term: &[char], before: &[char], after: &[char]) -> bool {
+    let term: String = term.iter().collect();
+    let Some(word) = HOMOGRAPHS.iter().find(|word| word.term == term) else { return false };
+    let before: String = before.iter().collect();
+    let previous = before.split_whitespace().next_back().unwrap_or("");
+    // «کلود سه و نیم سانت» is a model, however many numbers stand before it.
+    if term == "سانت" && before.split_whitespace().any(|w| ["کلود", "کلاود", "کلاد", "مدل", "claude"].contains(&w)) {
+        return false;
+    }
+    let after: String = after.iter().take(40).collect();
+    let after = after.trim_start();
+    word.before.contains(&previous)
+        || (term == "سانت" && previous.chars().next_back().is_some_and(char::is_numeric))
+        || word.after.iter().any(|next| {
+            after.strip_prefix(next).is_some_and(|rest| !rest.starts_with(is_word_char))
+                // Verbs take endings: «رو بزن», «رو بزنید», «رو زدم».
+                || (next.contains(' ') && after.starts_with(next))
+        })
 }
 
 fn is_word_char(c: char) -> bool {
@@ -829,7 +914,7 @@ fn compile_key(s: &str) -> Vec<char> {
     s.trim().chars().map(normalize_char).collect()
 }
 
-fn build_rules(opts: &PolishOptions<'_>) -> Vec<CompiledRule> {
+fn build_rules(opts: &PolishOptions<'_>, packs: bool) -> Vec<CompiledRule> {
     let mut rules = Vec::new();
     for s in opts.snippets {
         if !s.enabled {
@@ -860,7 +945,7 @@ fn build_rules(opts: &PolishOptions<'_>) -> Vec<CompiledRule> {
             });
         }
     }
-    if opts.latinize_english_terms {
+    if packs && opts.latinize_english_terms {
         for pack in VOCAB_PACKS {
             if !opts.enabled_vocab_packs.iter().any(|id| id == pack.id) {
                 continue;
@@ -888,8 +973,13 @@ fn overlaps_spans(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
     spans.iter().any(|&(s, e)| start < e && s < end)
 }
 
-fn apply_single_pass_replacements(text: &str, opts: &PolishOptions<'_>) -> String {
-    let rules = build_rules(opts);
+fn apply_single_pass_replacements(
+    text: &str,
+    opts: &PolishOptions<'_>,
+    packs: bool,
+    held: &mut Vec<String>,
+) -> String {
+    let rules = build_rules(opts, packs);
     if rules.is_empty() {
         return text.to_owned();
     }
@@ -927,9 +1017,14 @@ fn apply_single_pass_replacements(text: &str, opts: &PolishOptions<'_>) -> Strin
                 if overlaps_spans(byte_pos, span_end_byte, &protected) {
                     continue;
                 }
+                if rule.tier == 2 && is_everyday_word(&rule.norm_key, &norm[..i], &norm[after..]) {
+                    continue;
+                }
                 // Case A: exact word boundary immediately after key (ZWNJ is word-internal!).
                 if after == chars.len() || !is_word_or_zwnj(chars[after].1) {
-                    matched = Some((after, rule.replacement.clone()));
+                    let held_mark = (rule.tier == 0).then(|| hold(&rule.replacement, held)).flatten();
+                    let written = held_mark.map_or_else(|| rule.replacement.clone(), String::from);
+                    matched = Some((after, written));
                     break;
                 }
                 // Case B: Persian transliteration followed by ZWNJ + allowed enclitic,
@@ -995,7 +1090,24 @@ fn match_persian_suffix(chars: &[(usize, char)], norm: &[char], pos: usize) -> O
     None
 }
 
-fn clean_persian_typography(text: &str) -> String {
+/// `ها` closing a sentence after a verb is emphasis («یادت نره ها»), not a plural.
+fn is_emphatic_ha(previous: &str, ha: &str, last: bool) -> bool {
+    let verb = previous
+        .strip_prefix("نمی\u{200c}")
+        .or_else(|| previous.strip_prefix("می\u{200c}"))
+        .or_else(|| previous.strip_prefix('ن'));
+    ha.starts_with("ها")
+        && !ha.starts_with("های")
+        && (last || ha != "ها")
+        && verb.is_some_and(|stem| MI_VERB_FORMS.contains(&stem))
+}
+
+/// «می ده روز» is the month of May and a number, not the verb «می‌ده».
+fn is_may_and_number(verb: &str, next: Option<&str>) -> bool {
+    verb == "ده" && next.is_some_and(|word| ["روز", "نفر", "هزار", "میلیون", "درصد"].iter().any(|unit| word.starts_with(unit)))
+}
+
+fn clean_persian_typography(text: &str, persian: bool) -> String {
     let protected = find_protected_spans(text);
 
     // Step A: token-level Persian ZWNJ fixes (`می ` / `نمی ` + allowlisted verb,
@@ -1027,10 +1139,11 @@ fn clean_persian_typography(text: &str) -> String {
         if !joined.is_empty() {
             joined.push(' ');
         }
-        if !prot && (tok == "می" || tok == "نمی") && t + 1 < tokens.len() && !tokens[t + 1].1 {
+        let after_next = tokens.get(t + 2).map(|(word, _)| *word);
+        if persian && !prot && (tok == "می" || tok == "نمی") && t + 1 < tokens.len() && !tokens[t + 1].1 {
             let next_tok = tokens[t + 1].0;
             let trimmed_next = next_tok.trim_end_matches(['،', '؛', '؟', '.', '!', ',']);
-            if MI_VERB_FORMS.contains(&trimmed_next) {
+            if MI_VERB_FORMS.contains(&trimmed_next) && !is_may_and_number(next_tok, after_next) {
                 joined.push_str(tok);
                 joined.push('\u{200c}');
                 joined.push_str(next_tok);
@@ -1038,7 +1151,8 @@ fn clean_persian_typography(text: &str) -> String {
                 continue;
             }
         }
-        if !prot
+        if persian
+            && !prot
             && t + 1 < tokens.len()
             && !tokens[t + 1].1
             && tok
@@ -1049,7 +1163,9 @@ fn clean_persian_typography(text: &str) -> String {
         {
             let next_tok = tokens[t + 1].0;
             let trimmed_next = next_tok.trim_end_matches(['،', '؛', '؟', '.', '!', ',']);
-            if matches!(trimmed_next, "ها" | "های" | "هایی") {
+            if matches!(trimmed_next, "ها" | "های" | "هایی")
+                && !is_emphatic_ha(tok, next_tok, after_next.is_none())
+            {
                 joined.push_str(tok);
                 joined.push('\u{200c}');
                 joined.push_str(next_tok);
@@ -1115,6 +1231,7 @@ mod tests {
         PolishOptions {
             style: WritingStyle::Clean,
             category: AppCategory::Messaging,
+            lang: "fa",
             latinize_english_terms: true,
             enabled_vocab_packs: packs,
             custom_vocab: custom,
@@ -1128,6 +1245,7 @@ mod tests {
         let opts = PolishOptions {
             style: WritingStyle::AsSpoken,
             category: AppCategory::Terminal,
+            lang: "fa",
             latinize_english_terms: true,
             enabled_vocab_packs: &packs,
             custom_vocab: &[],
@@ -1190,6 +1308,7 @@ mod tests {
         let term_opts = PolishOptions {
             style: WritingStyle::Clean,
             category: AppCategory::Terminal,
+            lang: "fa",
             latinize_english_terms: true,
             enabled_vocab_packs: &packs,
             custom_vocab: &[],
@@ -1223,6 +1342,7 @@ mod tests {
         let opts = PolishOptions {
             style: WritingStyle::Clean,
             category: AppCategory::Code,
+            lang: "fa",
             latinize_english_terms: true,
             enabled_vocab_packs: &[],
             custom_vocab: &custom,
@@ -1245,5 +1365,67 @@ mod tests {
             apply_offline("مدل اوپوز روی یوآی و گیتاب عالی کار می‌کنه", &opts),
             "مدل Opus روی UI و GitHub عالی کار می‌کنه"
         );
+    }
+
+    #[test]
+    fn everyday_words_are_not_turned_into_product_names() {
+        let packs = default_vocab_packs();
+        let opts = default_opts(&packs, &[], &[]);
+        for same in [
+            "قدش ده سانت بلندتر شد",
+            "قدش 12 سانت بلندتر شد",
+            "خط کش رو بده",
+            "رفتم ترمینال جنوب",
+            "از گیت فرودگاه رد شدیم",
+            "آیفون رو بزن",
+            "آیفون رو بزنید لطفا",
+            "شلوار کارگو خریدم",
+            "واکی تاکی خریدیم",
+        ] {
+            assert_eq!(apply_offline(same, &opts), same);
+        }
+        for (said, written) in [
+            ("مدل سانت رو انتخاب کن", "مدل Sonnet رو انتخاب کن"),
+            ("کلود سه و نیم سانت", "Claude سه و نیم Sonnet"),
+            ("کش رو پاک کن", "cache رو پاک کن"),
+            ("ترمینال رو باز کن", "Terminal رو باز کن"),
+            ("با گیت پوش کن", "با Git پوش کن"),
+            ("آیفون جدید خریدم", "iPhone جدید خریدم"),
+            ("واکی رو باز کن", "Walkie رو باز کن"),
+        ] {
+            assert_eq!(apply_offline(said, &opts), written);
+        }
+    }
+
+    #[test]
+    fn arabic_keeps_its_letters_and_words() {
+        let packs = default_vocab_packs();
+        let opts = PolishOptions { lang: "ar", ..default_opts(&packs, &[], &[]) };
+        for same in ["هذا كتابي على المكتب", "انظر ها هو"] {
+            assert_eq!(apply_offline(same, &opts), same);
+        }
+        assert_eq!(apply_offline("ما هذا ؟", &opts), "ما هذا؟");
+    }
+
+    #[test]
+    fn snippets_are_typed_exactly_as_written() {
+        let expansion = "با احترام\nAmin  Test\n\nمی کنم ؟";
+        let snippets = [SnippetRule { trigger: "امضا".into(), expansion: expansion.into(), enabled: true }];
+        let opts = default_opts(&[], &[], &snippets);
+        assert_eq!(apply_offline("امضا", &opts), expansion);
+        assert_eq!(apply_offline("سلام  می کنم امضا", &opts), format!("سلام می‌کنم {expansion}"));
+        let terminal = PolishOptions { category: AppCategory::Terminal, ..opts };
+        assert_eq!(apply_offline("امضا.", &terminal), expansion);
+    }
+
+    #[test]
+    fn emphatic_ha_and_the_month_of_may_stay_separate_words() {
+        let opts = default_opts(&[], &[], &[]);
+        for same in ["یادت نره ها", "یادت نره ها!", "تا اول می ده روز مونده"] {
+            assert_eq!(apply_offline(same, &opts), same);
+        }
+        assert_eq!(apply_offline("کتاب ها رو آوردم", &opts), "کتاب‌ها رو آوردم");
+        assert_eq!(apply_offline("این خونه ها", &opts), "این خونه‌ها");
+        assert_eq!(apply_offline("اون می ده به من", &opts), "اون می‌ده به من");
     }
 }

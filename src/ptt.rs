@@ -55,6 +55,28 @@ pub enum Signal {
 /// how late the Up event is noticed.
 const POLL: Duration = Duration::from_millis(3);
 
+/// After key-up, how long to wait for audio captured before it that is still in
+/// the device's buffer or the resampler. Normally one buffer (10-20 ms).
+const TAIL_WAIT: Duration = Duration::from_millis(150);
+
+/// 16 kHz samples captured before `at`, for a stream whose first sample was
+/// captured at `from`.
+fn samples_until(at: Instant, from: Instant) -> usize {
+    (at.saturating_duration_since(from).as_secs_f64() * SR as f64).round() as usize
+}
+
+/// Wait until `arrived` reaches `need`, the source closes, or `limit` passes.
+fn await_tail(need: usize, limit: Duration, mut arrived: impl FnMut() -> (usize, bool)) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let (have, closed) = arrived();
+        if have >= need || closed || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(POLL);
+    }
+}
+
 pub struct Config {
     pub beam: usize,
     pub blocks_ms: usize,
@@ -193,6 +215,10 @@ pub fn record(
     mut poll: impl FnMut() -> Signal,
     mut on_live: impl FnMut(&str),
     mut on_level: impl FnMut(f32),
+    // Called once, before decoding, when recording ended without the user ending
+    // it (cap or lost device): the hook must forget this gesture before the next
+    // key-down, or it would disarm the recording that key-down starts.
+    mut on_ended_early: impl FnMut(),
 ) -> Result<Utterance, String> {
     let locked = cfg
         .lang_lock
@@ -283,8 +309,7 @@ pub fn record(
                 if !in_gap {
                     in_gap = true;
                     released_at = at;
-                    let max_pre = (at.saturating_duration_since(started).as_secs_f64() * SR as f64)
-                        .round() as usize;
+                    let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
                     stop_cutoff = Some(max_pre);
                 }
             }
@@ -309,8 +334,7 @@ pub fn record(
             Signal::Stop(at) => {
                 if !in_gap {
                     released_at = at;
-                    let max_pre = (at.saturating_duration_since(started).as_secs_f64() * SR as f64)
-                        .round() as usize;
+                    let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
                     stop_cutoff = Some(max_pre);
                 }
                 finished = true;
@@ -344,9 +368,7 @@ pub fn record(
                     if !in_gap {
                         in_gap = true;
                         released_at = at;
-                        let max_pre = (at.saturating_duration_since(started).as_secs_f64()
-                            * SR as f64)
-                            .round() as usize;
+                        let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
                         cutoff_samples = Some(max_pre);
                         stop_cutoff = Some(max_pre);
                     }
@@ -364,9 +386,7 @@ pub fn record(
                 Signal::Stop(at) => {
                     if !in_gap {
                         released_at = at;
-                        let max_pre = (at.saturating_duration_since(started).as_secs_f64()
-                            * SR as f64)
-                            .round() as usize;
+                        let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
                         cutoff_samples = Some(max_pre);
                         stop_cutoff = Some(max_pre);
                     }
@@ -441,6 +461,18 @@ pub fn record(
         if !finished {
             thread::sleep(POLL);
         }
+    }
+
+    if matches!(end, End::Capped | End::DeviceLost) {
+        on_ended_early();
+    }
+    // The last moments before key-up are still on their way from the device.
+    if end == End::Released
+        && let Some(need) = stop_cutoff
+    {
+        await_tail(need.saturating_sub(history.len()), TAIL_WAIT, || {
+            (consumer.available(), consumer.is_closed())
+        });
     }
 
     // Close the device cleanly before either discarding or finishing.
@@ -623,6 +655,26 @@ mod tests {
         // Persian punctuation from the model is content, not whitespace.
         assert_eq!(cleanup("سلام، دنیا؟"), "سلام، دنیا؟");
         assert_eq!(cleanup("   "), "");
+    }
+
+    #[test]
+    fn the_tail_before_key_up_is_waited_for_but_not_forever() {
+        // Two buffers arrive after key-up before the cutoff is covered.
+        let mut have = 0;
+        await_tail(320, Duration::from_secs(5), || {
+            have += 160;
+            (have, false)
+        });
+        assert_eq!(have, 320);
+        // A device that delivers nothing more, or is gone, cannot hold the text back.
+        let started = Instant::now();
+        await_tail(320, Duration::from_millis(20), || (0, false));
+        await_tail(320, Duration::from_secs(5), || (0, true));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let from = Instant::now();
+        assert_eq!(samples_until(from + Duration::from_millis(500), from), SR / 2);
+        assert_eq!(samples_until(from, from + Duration::from_millis(500)), 0);
     }
 
     #[test]

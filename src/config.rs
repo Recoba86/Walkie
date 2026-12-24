@@ -14,6 +14,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -291,6 +292,9 @@ pub struct LoadedConfig {
     pub first_run: bool,
     /// Optional one-time notice for the user (e.g. corrupt JSON moved aside).
     pub note: Option<String>,
+    /// The file exists but could not be read (locked, no permission). It may be
+    /// perfectly good, so the defaults in use must not be written over it.
+    pub keep_file: bool,
 }
 
 /// The product was named TinyPTT before. A config written under the old name is
@@ -356,28 +360,47 @@ pub fn load() -> (Config, Option<String>) {
 
 pub fn load_detailed() -> LoadedConfig {
     let path = path();
-    load_from(&path)
+    let loaded = load_from(&path);
+    UNREAD.store(loaded.keep_file, Ordering::Release);
+    loaded
+}
+
+/// Set while the file on disk holds settings that were never read.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+
+/// Keep a copy of a file that could not be read at startup before it is replaced;
+/// while even that is impossible, saving fails instead.
+fn set_unread_aside(path: &Path) -> Result<(), String> {
+    match fs::copy(path, path.with_file_name("config.unread.json")) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{} cannot be read, so it was not replaced: {e}", path.display())),
+    }
 }
 
 fn load_from(path: &Path) -> LoadedConfig {
     adopt_old_folder(path);
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return LoadedConfig { config: Config::default(), first_run: true, note: None };
+            return LoadedConfig { config: Config::default(), first_run: true, note: None, keep_file: false };
         }
         Err(e) => {
             return LoadedConfig {
                 config: Config::default(),
                 first_run: false,
                 note: Some(format!("could not read {}: {e}", path.display())),
+                keep_file: true,
             };
         }
     };
-    match serde_json::from_str::<Config>(&text) {
+    // Editors on Windows like to add a byte order mark. Anything else that is not
+    // UTF-8 JSON is set aside below, never overwritten.
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    match serde_json::from_slice::<Config>(json) {
         Ok(mut cfg) => {
             sanitize(&mut cfg);
-            LoadedConfig { config: cfg, first_run: false, note: None }
+            LoadedConfig { config: cfg, first_run: false, note: None, keep_file: false }
         }
         Err(e) => {
             let backup = path.with_file_name("config.bad.json");
@@ -393,12 +416,16 @@ fn load_from(path: &Path) -> LoadedConfig {
                     backup.display()
                 ),
             };
-            LoadedConfig { config: Config::default(), first_run: false, note: Some(note) }
+            LoadedConfig { config: Config::default(), first_run: false, note: Some(note), keep_file: false }
         }
     }
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
+    if UNREAD.load(Ordering::Acquire) {
+        set_unread_aside(&path())?;
+        UNREAD.store(false, Ordering::Release);
+    }
     save_to(&path(), cfg)
 }
 
@@ -432,7 +459,9 @@ fn save_ai_with(
     if current.translation.enabled && next.model.trim().is_empty() {
         return Err("Translation needs a model".into());
     }
-    if ((next.enabled || current.translation.enabled) && !clear) || key.is_some() || next.endpoint != current.ai_polish.endpoint
+    // Validating resolves the host, so it is only done for something new: turning
+    // AI Polish off, or changing its timeout, has to work offline too.
+    if (next.enabled && !current.ai_polish.enabled && !clear) || key.is_some() || next.endpoint != current.ai_polish.endpoint
         || next.provider != current.ai_polish.provider
     {
         crate::ai_polish::validate_endpoint(&next)?;
@@ -515,6 +544,46 @@ mod tests {
         assert!(save_ai_with(&mut config, next, Some("test-key"), false,
             |_| Err("full".into()), |_, _, _| panic!("unexpected credential update")).is_err());
         assert_eq!(config.ai_polish, before);
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_is_set_aside_and_a_byte_order_mark_is_read() {
+        let dir = std::env::temp_dir().join(format!("walkie-config-bytes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, [0xFF, 0xFE, b'{', 0]).unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.note.is_some() && !loaded.keep_file);
+        assert_eq!(fs::read(dir.join("config.bad.json")).unwrap(), [0xFF, 0xFE, b'{', 0]);
+
+        fs::write(&path, b"\xef\xbb\xbf{\"trailing_space\": true, \"beam\": 7}").unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.note.is_none());
+        assert_eq!(loaded.config.beam, 7);
+
+        // A folder in its place cannot be read, and must not be replaced either.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(load_from(&path).keep_file);
+        assert!(set_unread_aside(&path).is_err());
+        fs::remove_dir(&path).unwrap();
+        assert!(set_unread_aside(&path).is_ok());
+        fs::write(&path, "good").unwrap();
+        set_unread_aside(&path).unwrap();
+        assert_eq!(fs::read(dir.join("config.unread.json")).unwrap(), b"good");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn polish_can_be_switched_off_without_reaching_the_endpoint() {
+        let endpoint = String::from("https://walkie-test.invalid/v1");
+        let ai = AiPolishConfig { enabled: true, endpoint, model: "m".into(), ..Default::default() };
+        let mut config = Config { ai_polish: ai.clone(), ..Config::default() };
+        config.translation.enabled = true;
+        let off = AiPolishConfig { enabled: false, timeout_secs: 20, ..ai };
+        save_ai_with(&mut config, off, None, false, |_| Ok(()), |_, _, _| Ok(())).unwrap();
+        assert!(!config.ai_polish.enabled);
+        assert_eq!(config.ai_polish.timeout_secs, 20);
     }
 
     #[test]

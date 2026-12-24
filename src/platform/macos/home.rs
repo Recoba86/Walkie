@@ -17,6 +17,7 @@
 //   with `NSTrackingArea` hover states and proper RTL/LTR Persian+English alignment.
 
 use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::Sender;
 
 use dispatch2::DispatchQueue;
@@ -24,15 +25,18 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSControlTextEditingDelegate, NSCursor, NSEvent, NSFont,
+    NSAccessibility, NSAccessibilityButtonRole, NSAccessibilityCheckBoxRole, NSAccessibilityRadioButtonRole,
+    NSAccessibilityRadioGroupRole, NSAccessibilityRole, NSAccessibilityStaticTextRole, NSAccessibilitySwitchSubrole,
+    NSAccessibilityTabButtonSubrole, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSControlTextEditingDelegate, NSCursor, NSEvent,
+    NSEventModifierFlags, NSEventType, NSFont,
     NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
     NSParagraphStyleAttributeName, NSPopUpButton, NSScrollView, NSScrollerStyle,
     NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWritingDirection,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::ai_polish::{
@@ -264,7 +268,9 @@ fn set_bidi_label(field: &NSTextField, text: &str, size: f64) {
 // Flipped Containers (top-down y = 0 at top — eliminates AppKit y-math bugs)
 // ---------------------------------------------------------------------------
 
-struct CanvasIvars;
+struct CanvasIvars {
+    dark: Cell<bool>,
+}
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -284,13 +290,26 @@ define_class!(
             p.canvas.setFill();
             NSBezierPath::fillRect(self.bounds());
         }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            // `apply_view` itself sets the window appearance, so react only to a real
+            // light/dark flip and only after the current call has unwound.
+            let dark = is_dark_view(self);
+            if self.ivars().dark.replace(dark) != dark {
+                DispatchQueue::main().exec_async(reapply_last_view);
+            }
+        }
     }
 );
 
 impl CanvasView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(CanvasIvars);
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let this = mtm.alloc::<Self>().set_ivars(CanvasIvars { dark: Cell::new(false) });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.ivars().dark.set(is_dark_view(&v));
+        v
     }
 }
 
@@ -494,6 +513,78 @@ impl BrandMarkView {
     }
 }
 
+const KEY_RETURN: u16 = 36;
+const KEY_SPACE: u16 = 49;
+const KEY_ENTER: u16 = 76;
+const KEY_LEFT: u16 = 123;
+const KEY_RIGHT: u16 = 124;
+
+/// Same rule as stock AppKit buttons: reachable by Tab when macOS "Keyboard navigation"
+/// is on, and a mouse click never takes focus away from a text field.
+fn keyboard_focus_allowed(mtm: MainThreadMarker) -> bool {
+    let app = NSApplication::sharedApplication(mtm);
+    app.isFullKeyboardAccessEnabled()
+        && app.currentEvent().is_none_or(|e| e.r#type() != NSEventType::LeftMouseDown)
+}
+
+fn has_command_modifier(event: &NSEvent) -> bool {
+    event.modifierFlags().intersects(
+        NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option,
+    )
+}
+
+fn ax_setup(view: &NSView, role: &NSAccessibilityRole, label: &str) {
+    view.setAccessibilityElement(true);
+    view.setAccessibilityRole(Some(role));
+    view.setAccessibilityLabel(Some(&NSString::from_str(label)));
+    view.setAccessibilityEnabled(true);
+}
+
+fn ax_set_on(view: &NSView, on: bool) {
+    unsafe { view.setAccessibilityValue(Some(&NSNumber::new_bool(on))) };
+}
+
+fn ax_set_selected(view: &NSView, selected: bool) {
+    ax_set_on(view, selected);
+    view.setAccessibilitySelected(selected);
+}
+
+// Shared base of the custom controls: focus ring plus Space/Return, which run the
+// same `accessibilityPerformPress` that VoiceOver uses.
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    struct ControlView;
+
+    impl ControlView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            self.isAccessibilityEnabled() && keyboard_focus_allowed(self.mtm())
+        }
+
+        #[unsafe(method(focusRingMaskBounds))]
+        fn focus_ring_mask_bounds(&self) -> NSRect {
+            self.bounds()
+        }
+
+        #[unsafe(method(drawFocusRingMask))]
+        fn draw_focus_ring_mask(&self) {
+            let b = self.bounds();
+            let rad = (b.size.height * 0.5).min(9.0);
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, rad, rad).fill();
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let press = matches!(event.keyCode(), KEY_RETURN | KEY_SPACE | KEY_ENTER) && !has_command_modifier(event);
+            if press && self.accessibilityPerformPress() {
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+    }
+);
+
 struct TopNavItemIvars {
     idx: usize,
     title: &'static str,
@@ -502,7 +593,7 @@ struct TopNavItemIvars {
 }
 
 define_class!(
-    #[unsafe(super(NSView))]
+    #[unsafe(super(ControlView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = TopNavItemIvars]
     struct TopNavItemView;
@@ -564,13 +655,12 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            let idx = self.ivars().idx;
-            HOME.with(|cell| {
-                if let Some(state) = cell.borrow().as_ref() {
-                    state.target.ivars().tab.set(idx);
-                    apply_tab(state, idx);
-                }
-            });
+            self.press();
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            self.press()
         }
     }
 );
@@ -585,17 +675,32 @@ impl TopNavItemView {
         });
         let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         install_hover_tracking(&v);
+        ax_setup(&v, unsafe { NSAccessibilityRadioButtonRole }, title);
+        v.setAccessibilitySubrole(Some(unsafe { NSAccessibilityTabButtonSubrole }));
+        ax_set_selected(&v, false);
         v
+    }
+
+    fn press(&self) -> bool {
+        let idx = self.ivars().idx;
+        HOME.with(|cell| {
+            if let Some(state) = cell.borrow().as_ref() {
+                state.target.ivars().tab.set(idx);
+                apply_tab(state, idx);
+            }
+        });
+        true
     }
 
     fn set_selected(&self, selected: bool) {
         if self.ivars().selected.replace(selected) != selected {
+            ax_set_selected(self, selected);
             self.setNeedsDisplay(true);
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadgeTone {
     Ready,
     Listening,
@@ -613,7 +718,7 @@ struct StatusBadgeIvars {
 }
 
 define_class!(
-    #[unsafe(super(NSView))]
+    #[unsafe(super(ControlView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = StatusBadgeIvars]
     struct StatusBadgeView;
@@ -730,13 +835,19 @@ define_class!(
             let was_pressed = self.ivars().pressed.replace(false);
             let is_hov = self.ivars().hovered.get();
             self.setNeedsDisplay(true);
-            if was_pressed
-                && is_hov
-                && self.ivars().clickable.get()
-                && let Some(action) = self.ivars().action
-            {
-                dispatch_pill_action(action);
+            if was_pressed && is_hov {
+                self.press();
             }
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            self.ivars().action.is_some() && self.ivars().clickable.get() && keyboard_focus_allowed(self.mtm())
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            self.press()
         }
     }
 );
@@ -763,10 +874,22 @@ impl StatusBadgeView {
         if action.is_some() {
             install_hover_tracking(&v);
         }
+        ax_setup(&v, unsafe { NSAccessibilityStaticTextRole }, "Ready · Auto");
         v
     }
 
+    fn press(&self) -> bool {
+        if self.ivars().clickable.get()
+            && let Some(action) = self.ivars().action
+        {
+            dispatch_pill_action(action);
+            return true;
+        }
+        false
+    }
+
     fn update(&self, text: String, tone: BadgeTone) {
+        self.setAccessibilityLabel(Some(&NSString::from_str(&text)));
         *self.ivars().text.borrow_mut() = text;
         self.ivars().tone.set(tone);
         self.setNeedsDisplay(true);
@@ -779,6 +902,9 @@ impl StatusBadgeView {
             self.ivars().pressed.set(false);
         }
         if prev != clickable {
+            self.setAccessibilityRole(Some(unsafe {
+                if clickable { NSAccessibilityButtonRole } else { NSAccessibilityStaticTextRole }
+            }));
             if let Some(win) = self.window() {
                 win.invalidateCursorRectsForView(self);
             }
@@ -851,7 +977,7 @@ struct PillButtonIvars {
 }
 
 define_class!(
-    #[unsafe(super(NSView))]
+    #[unsafe(super(ControlView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = PillButtonIvars]
     struct PillButtonView;
@@ -951,13 +1077,22 @@ define_class!(
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
+        fn mouse_up(&self, event: &NSEvent) {
             let was_pressed = self.ivars().pressed.replace(false);
             let is_hov = self.ivars().hovered.get();
             self.setNeedsDisplay(true);
-            if was_pressed && is_hov && self.ivars().enabled.get() {
-                dispatch_pill_action(self.ivars().action);
+            // The list moves up after a removal, so the second half of a double-click
+            // would land on the next rule's Remove button.
+            let repeat_remove = event.clickCount() > 1
+                && matches!(self.ivars().action, PillAction::RemoveVocab(_) | PillAction::RemoveSnippet(_));
+            if was_pressed && is_hov && !repeat_remove {
+                self.press();
             }
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            self.press()
         }
     }
 );
@@ -980,16 +1115,27 @@ impl PillButtonView {
         });
         let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         install_hover_tracking(&v);
+        ax_setup(&v, unsafe { NSAccessibilityButtonRole }, title);
         v
+    }
+
+    fn press(&self) -> bool {
+        if !self.ivars().enabled.get() {
+            return false;
+        }
+        dispatch_pill_action(self.ivars().action);
+        true
     }
 
     fn set_title(&self, title: &str) {
         *self.ivars().title.borrow_mut() = title.to_owned();
+        self.setAccessibilityLabel(Some(&NSString::from_str(title)));
         self.setNeedsDisplay(true);
     }
 
     fn set_enabled(&self, enabled: bool) {
         if self.ivars().enabled.replace(enabled) != enabled {
+            self.setAccessibilityEnabled(enabled);
             self.setNeedsDisplay(true);
         }
     }
@@ -1004,14 +1150,66 @@ enum SegAction {
     HistoryFilter,
 }
 
+fn seg_action_label(action: SegAction) -> &'static str {
+    match action {
+        SegAction::QuickStyle => "Writing style",
+        SegAction::SmartSubtab => "Smart Text section",
+        SegAction::AiSubtab => "AI & Translate section",
+        SegAction::CategoryStyle(idx) => AppCategory::ALL.get(idx).map_or("Writing style", |c| c.short_label()),
+        SegAction::HistoryFilter => "History filter",
+    }
+}
+
+struct SegmentIvars {
+    idx: usize,
+}
+
+// Invisible accessibility child for one segment; mouse events fall through to the pill.
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SegmentIvars]
+    struct SegmentView;
+
+    impl SegmentView {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            self.press()
+        }
+    }
+);
+
+impl SegmentView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, idx: usize, label: &str, selected: bool) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(SegmentIvars { idx });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        ax_setup(&v, unsafe { NSAccessibilityRadioButtonRole }, label);
+        ax_set_selected(&v, selected);
+        v
+    }
+
+    fn press(&self) -> bool {
+        let parent = unsafe { self.superview() };
+        let Some(pill) = parent.and_then(|v| v.downcast::<SegmentedPillView>().ok()) else { return false };
+        pill.choose(self.ivars().idx);
+        true
+    }
+}
+
 struct SegmentedPillIvars {
+    segments: RefCell<Vec<Retained<SegmentView>>>,
     labels: Vec<&'static str>,
     selected: Cell<usize>,
     action: SegAction,
 }
 
 define_class!(
-    #[unsafe(super(NSView))]
+    #[unsafe(super(ControlView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = SegmentedPillIvars]
     struct SegmentedPillView;
@@ -1067,9 +1265,23 @@ define_class!(
             let idx = ((pt.x / self.bounds().size.width.max(1.0)) * count as f64)
                 .floor()
                 .clamp(0.0, (count - 1) as f64) as usize;
-            self.ivars().selected.set(idx);
-            self.setNeedsDisplay(true);
-            dispatch_seg_action(self.ivars().action, idx);
+            self.choose(idx);
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let sel = self.ivars().selected.get();
+            let next = match event.keyCode() {
+                KEY_LEFT => sel.checked_sub(1),
+                KEY_RIGHT => Some(sel + 1).filter(|&i| i < self.ivars().labels.len()),
+                _ => {
+                    let _: () = unsafe { msg_send![super(self), keyDown: event] };
+                    return;
+                }
+            };
+            if let Some(idx) = next {
+                self.choose(idx);
+            }
         }
     }
 );
@@ -1083,15 +1295,33 @@ impl SegmentedPillView {
         action: SegAction,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(SegmentedPillIvars {
+            segments: RefCell::new(Vec::new()),
             labels,
             selected: Cell::new(initial),
             action,
         });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        ax_setup(&v, unsafe { NSAccessibilityRadioGroupRole }, seg_action_label(action));
+        let seg_w = frame.size.width / v.ivars().labels.len().max(1) as f64;
+        for (i, &lbl) in v.ivars().labels.iter().enumerate() {
+            let rc = NSRect::new(NSPoint::new(i as f64 * seg_w, 0.0), NSSize::new(seg_w, frame.size.height));
+            let seg = SegmentView::new(mtm, rc, i, lbl, i == initial);
+            v.addSubview(&seg);
+            v.ivars().segments.borrow_mut().push(seg);
+        }
+        v
+    }
+
+    fn choose(&self, idx: usize) {
+        self.set_selected(idx);
+        dispatch_seg_action(self.ivars().action, idx);
     }
 
     fn set_selected(&self, idx: usize) {
         if self.ivars().selected.replace(idx) != idx {
+            for (i, seg) in self.ivars().segments.borrow().iter().enumerate() {
+                ax_set_selected(seg, i == idx);
+            }
             self.setNeedsDisplay(true);
         }
     }
@@ -1123,7 +1353,7 @@ struct ToggleSwitchIvars {
 }
 
 define_class!(
-    #[unsafe(super(NSView))]
+    #[unsafe(super(ControlView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ToggleSwitchIvars]
     struct ToggleSwitchView;
@@ -1185,19 +1415,18 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            if !self.ivars().enabled.get() {
-                return;
-            }
-            let next = !self.ivars().on.get();
-            self.ivars().on.set(next);
-            self.setNeedsDisplay(true);
-            dispatch_switch_action(self.ivars().action, next);
+            self.press();
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            self.press()
         }
     }
 );
 
 impl ToggleSwitchView {
-    fn new(mtm: MainThreadMarker, x: f64, y: f64, action: SwitchAction) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, x: f64, y: f64, label: &str, action: SwitchAction) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(ToggleSwitchIvars {
             on: Cell::new(false),
             enabled: Cell::new(true),
@@ -1208,7 +1437,20 @@ impl ToggleSwitchView {
             msg_send![super(this), initWithFrame: NSRect::new(NSPoint::new(x, y), NSSize::new(36.0, 20.0))]
         };
         install_hover_tracking(&v);
+        ax_setup(&v, unsafe { NSAccessibilityCheckBoxRole }, label);
+        v.setAccessibilitySubrole(Some(unsafe { NSAccessibilitySwitchSubrole }));
+        ax_set_on(&v, false);
         v
+    }
+
+    fn press(&self) -> bool {
+        if !self.ivars().enabled.get() {
+            return false;
+        }
+        let next = !self.ivars().on.get();
+        self.set_on(next);
+        dispatch_switch_action(self.ivars().action, next);
+        true
     }
 
     fn is_on(&self) -> bool {
@@ -1217,12 +1459,14 @@ impl ToggleSwitchView {
 
     fn set_on(&self, on: bool) {
         if self.ivars().on.replace(on) != on {
+            ax_set_on(self, on);
             self.setNeedsDisplay(true);
         }
     }
 
     fn set_enabled(&self, enabled: bool) {
         if self.ivars().enabled.replace(enabled) != enabled {
+            self.setAccessibilityEnabled(enabled);
             self.setNeedsDisplay(true);
         }
     }
@@ -1410,7 +1654,7 @@ struct HistoryRowIvars {
 }
 
 define_class!(
-    #[unsafe(super(NSView))]
+    #[unsafe(super(ControlView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = HistoryRowIvars]
     struct HistoryRowView;
@@ -1489,19 +1733,12 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            let id = self.ivars().entry_id;
-            HOME.with(|cell| {
-                if let Some(state) = cell.borrow().as_ref() {
-                    state.target.ivars().selected_history_id.set(Some(id));
-                    for row in state.target.ivars().history_row_views.borrow().iter() {
-                        let is_sel = row.ivars().entry_id == id;
-                        if row.ivars().selected.replace(is_sel) != is_sel {
-                            row.setNeedsDisplay(true);
-                        }
-                    }
-                    refresh_history_detail(state);
-                }
-            });
+            self.press();
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            self.press()
         }
     }
 );
@@ -1516,6 +1753,7 @@ impl HistoryRowView {
         ok: bool,
         selected: bool,
     ) -> Retained<Self> {
+        let label = format!("{meta}. {preview}");
         let this = mtm.alloc::<Self>().set_ivars(HistoryRowIvars {
             entry_id,
             meta,
@@ -1526,7 +1764,26 @@ impl HistoryRowView {
         });
         let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         install_hover_tracking(&v);
+        ax_setup(&v, unsafe { NSAccessibilityButtonRole }, &label);
+        v.setAccessibilitySelected(selected);
         v
+    }
+
+    fn press(&self) -> bool {
+        let id = self.ivars().entry_id;
+        HOME.with(|cell| {
+            if let Some(state) = cell.borrow().as_ref() {
+                select_history(state, Some(id));
+            }
+        });
+        true
+    }
+
+    fn set_selected(&self, selected: bool) {
+        if self.ivars().selected.replace(selected) != selected {
+            self.setAccessibilitySelected(selected);
+            self.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -1620,7 +1877,7 @@ struct ColorSwatchIvars {
 }
 
 define_class!(
-    #[unsafe(super(NSView))]
+    #[unsafe(super(ControlView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ColorSwatchIvars]
     struct ColorSwatchView;
@@ -1706,8 +1963,13 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _event: &NSEvent) {
             if self.ivars().hovered.get() {
-                dispatch_pill_action(PillAction::SetIconColor(self.ivars().index));
+                self.press();
             }
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            self.press()
         }
     }
 );
@@ -1741,11 +2003,19 @@ impl ColorSwatchView {
             )
         };
         view.addTrackingArea(&area);
+        ax_setup(&view, unsafe { NSAccessibilityRadioButtonRole }, &format!("Active icon color: {label}"));
+        ax_set_selected(&view, false);
         view
+    }
+
+    fn press(&self) -> bool {
+        dispatch_pill_action(PillAction::SetIconColor(self.ivars().index));
+        true
     }
 
     fn set_selected(&self, sel: bool) {
         if self.ivars().selected.replace(sel) != sel {
+            ax_set_selected(self, sel);
             self.setNeedsDisplay(true);
         }
     }
@@ -1772,6 +2042,18 @@ struct HomeTargetIvars {
     selected_history_id: Cell<Option<u64>>,
     filtered_history: RefCell<Vec<HistoryEntry>>,
     history_row_views: RefCell<Vec<Retained<HistoryRowView>>>,
+    // Fingerprints of the data each rebuilt list currently shows.
+    recent_key: Cell<Option<u64>>,
+    history_key: Cell<Option<u64>>,
+    detail_key: Cell<Option<u64>>,
+    activity_key: Cell<Option<u64>>,
+    vocab_key: Cell<Option<u64>>,
+    snippets_key: Cell<Option<u64>>,
+    // A Remove was sent and its row is still on screen: indexes are stale until the refresh.
+    vocab_removing: Cell<bool>,
+    snippet_removing: Cell<bool>,
+    /// API key draft sent with Save AI, kept until the save result arrives.
+    ai_key_sent: RefCell<Option<String>>,
     ai_fields_loaded: Cell<bool>,
     ai_timeout_loaded: Cell<Option<u64>>,
     // Inline Profiles state
@@ -1780,10 +2062,12 @@ struct HomeTargetIvars {
     prof_dirty: Cell<bool>,
     prof_saving: RefCell<Option<(u64, TranslationConfig)>>,
     prof_revision: Cell<u64>,
+    prof_status_ok: Cell<Option<bool>>,
     capture_revision: Cell<u64>,
     // Inline Settings state
     set_chord_loaded: RefCell<Option<String>>,
-    devices: RefCell<Vec<String>>,
+    /// Titles and devices of the rows in the microphone popup.
+    mic_rows: RefCell<Vec<(String, Option<String>)>>,
     recording: Cell<RecordTarget>,
     ax_prompted: Cell<bool>,
 }
@@ -1829,7 +2113,7 @@ define_class!(
         fn on_history_search(&self, _sender: Option<&AnyObject>) {
             HOME.with(|cell| {
                 if let Some(state) = cell.borrow().as_ref() {
-                    LAST_VIEW.with(|v| rebuild_history_list(state, &v.borrow()));
+                    LAST_VIEW.with(|v| rebuild_history_list(state, &v.borrow(), false));
                 }
             });
         }
@@ -1938,6 +2222,15 @@ impl HomeTarget {
             selected_history_id: Cell::new(None),
             filtered_history: RefCell::new(Vec::new()),
             history_row_views: RefCell::new(Vec::new()),
+            recent_key: Cell::new(None),
+            history_key: Cell::new(None),
+            detail_key: Cell::new(None),
+            activity_key: Cell::new(None),
+            vocab_key: Cell::new(None),
+            snippets_key: Cell::new(None),
+            vocab_removing: Cell::new(false),
+            snippet_removing: Cell::new(false),
+            ai_key_sent: RefCell::new(None),
             ai_fields_loaded: Cell::new(false),
             ai_timeout_loaded: Cell::new(None),
             prof_draft: RefCell::new(None),
@@ -1945,9 +2238,10 @@ impl HomeTarget {
             prof_dirty: Cell::new(false),
             prof_saving: RefCell::new(None),
             prof_revision: Cell::new(0),
+            prof_status_ok: Cell::new(None),
             capture_revision: Cell::new(0),
             set_chord_loaded: RefCell::new(None),
-            devices: RefCell::new(Vec::new()),
+            mic_rows: RefCell::new(Vec::new()),
             recording: Cell::new(RecordTarget::None),
             ax_prompted: Cell::new(false),
         });
@@ -1996,7 +2290,14 @@ fn dispatch_pill_action(action: PillAction) {
             }
             PillAction::DeleteSelectedHistory => {
                 if let Some(id) = s.target.ivars().selected_history_id.get() {
-                    s.target.ivars().selected_history_id.set(None);
+                    let next = {
+                        let mut list = s.target.ivars().filtered_history.borrow_mut();
+                        let next = neighbour_id(&list.iter().map(|e| e.id).collect::<Vec<_>>(), id);
+                        list.retain(|e| e.id != id);
+                        next
+                    };
+                    s.target.ivars().history_key.set(None);
+                    select_history(s, next);
                     let _ = tx.send(Event::Cmd(Cmd::DeleteHistory(id)));
                 }
             }
@@ -2048,9 +2349,11 @@ fn dispatch_pill_action(action: PillAction) {
                 let api_key_update = if draft.trim().is_empty() {
                     None
                 } else {
-                    s.ai_key_field.setStringValue(&NSString::from_str(""));
+                    // Cleared by `apply_view` once the save is confirmed.
+                    *s.target.ivars().ai_key_sent.borrow_mut() = Some(draft.clone());
                     Some(draft)
                 };
+                LAST_VIEW.with(|view| view.borrow_mut().ai_polish = cfg.clone());
                 let _ = tx.send(Event::Cmd(Cmd::SaveAiPolish {
                     config: Box::new(cfg),
                     api_key_update,
@@ -2061,14 +2364,8 @@ fn dispatch_pill_action(action: PillAction) {
                 let raw = s.ai_timeout_field.stringValue().to_string();
                 match parse_timeout_secs(&raw) {
                     Ok(secs) => {
-                        let mut cfg = LAST_VIEW.with(|view| view.borrow().ai_polish.clone());
-                        cfg.timeout_secs = secs;
                         s.ai_timeout_field.setStringValue(&NSString::from_str(&secs.to_string()));
-                        let _ = tx.send(Event::Cmd(Cmd::SaveAiPolish {
-                            config: Box::new(cfg),
-                            api_key_update: None,
-                            clear_api_key: false,
-                        }));
+                        save_ai_behavior(s, Some(secs), false);
                     }
                     Err(err) => {
                         let p = palette(is_dark_view(&s.console_card));
@@ -2079,12 +2376,7 @@ fn dispatch_pill_action(action: PillAction) {
             }
             PillAction::ClearAiKey => {
                 s.ai_key_field.setStringValue(&NSString::from_str(""));
-                let cfg = LAST_VIEW.with(|view| view.borrow().ai_polish.clone());
-                let _ = tx.send(Event::Cmd(Cmd::SaveAiPolish {
-                    config: Box::new(cfg),
-                    api_key_update: None,
-                    clear_api_key: true,
-                }));
+                save_ai_behavior(s, None, true);
             }
             PillAction::ClearAiActivity => {
                 let _ = tx.send(Event::Cmd(Cmd::ClearAiActivity));
@@ -2092,13 +2384,7 @@ fn dispatch_pill_action(action: PillAction) {
             PillAction::ApplySuggestedAiTimeout => {
                 let suggested = LAST_VIEW.with(|v| v.borrow().ai_activity_stats.recommended_timeout_secs);
                 if let Some(secs) = suggested {
-                    let mut cfg = LAST_VIEW.with(|v| v.borrow().ai_polish.clone());
-                    cfg.timeout_secs = secs.clamp(MIN_POLISH_TIMEOUT_SECS, MAX_POLISH_TIMEOUT_SECS);
-                    let _ = tx.send(Event::Cmd(Cmd::SaveAiPolish {
-                        config: Box::new(cfg),
-                        api_key_update: None,
-                        clear_api_key: false,
-                    }));
+                    save_ai_behavior(s, Some(secs.clamp(MIN_POLISH_TIMEOUT_SECS, MAX_POLISH_TIMEOUT_SECS)), false);
                 }
             }
             PillAction::AddVocab => {
@@ -2111,7 +2397,9 @@ fn dispatch_pill_action(action: PillAction) {
                 }
             }
             PillAction::RemoveVocab(idx) => {
-                let _ = tx.send(Event::Cmd(Cmd::RemoveVocab(idx)));
+                if !s.target.ivars().vocab_removing.replace(true) {
+                    let _ = tx.send(Event::Cmd(Cmd::RemoveVocab(idx)));
+                }
             }
             PillAction::AddSnippet => {
                 let trigger = s.snip_trigger_field.stringValue().to_string();
@@ -2123,7 +2411,9 @@ fn dispatch_pill_action(action: PillAction) {
                 }
             }
             PillAction::RemoveSnippet(idx) => {
-                let _ = tx.send(Event::Cmd(Cmd::RemoveSnippet(idx)));
+                if !s.target.ivars().snippet_removing.replace(true) {
+                    let _ = tx.send(Event::Cmd(Cmd::RemoveSnippet(idx)));
+                }
             }
             PillAction::DownloadPack(idx) => {
                 if let Some(pack) = langs::PACKS.get(idx) {
@@ -2256,7 +2546,7 @@ fn dispatch_seg_action(action: SegAction, idx: usize) {
             }
             SegAction::HistoryFilter => {
                 s.target.ivars().hist_category.set(idx);
-                LAST_VIEW.with(|v| rebuild_history_list(s, &v.borrow()));
+                LAST_VIEW.with(|v| rebuild_history_list(s, &v.borrow(), false));
             }
         }
     });
@@ -2293,19 +2583,7 @@ fn dispatch_switch_action(action: SwitchAction, on: bool) {
                     retention_days,
                 }));
             }
-            SwitchAction::AiEnable | SwitchAction::AiClean => {
-                let mut cfg = LAST_VIEW.with(|view| view.borrow().ai_polish.clone());
-                if matches!(action, SwitchAction::AiEnable) {
-                    cfg.enabled = on;
-                } else {
-                    cfg.enhance_clean = on;
-                }
-                let _ = tx.send(Event::Cmd(Cmd::SaveAiPolish {
-                    config: Box::new(cfg),
-                    api_key_update: None,
-                    clear_api_key: false,
-                }));
-            }
+            SwitchAction::AiEnable | SwitchAction::AiClean => save_ai_behavior(s, None, false),
             SwitchAction::VocabPack(idx) => {
                 if let Some(pack) = VOCAB_PACKS.get(idx) {
                     let _ = tx.send(Event::Cmd(Cmd::ToggleVocabPack(pack.id.to_owned())));
@@ -2325,14 +2603,96 @@ fn dispatch_switch_action(action: SwitchAction, on: bool) {
     });
 }
 
-fn read_ai_form(s: &HomeState) -> Result<AiPolishConfig, String> {
-    let enabled = s.ai_enable_sw.is_on();
-    let enhance_clean = s.ai_clean_sw.is_on();
-    let provider = if s.ai_provider_pop.indexOfSelectedItem() == 1 {
+/// Save the polish switches (and optionally the timeout) without the connection drafts.
+/// The result is also written to `LAST_VIEW`, so a second edit made before the next
+/// refresh builds on this one instead of reverting it.
+fn save_ai_behavior(s: &HomeState, timeout_secs: Option<u64>, clear_api_key: bool) {
+    let cfg = LAST_VIEW.with(|view| {
+        let cfg = &mut view.borrow_mut().ai_polish;
+        cfg.enabled = s.ai_enable_sw.is_on();
+        cfg.enhance_clean = s.ai_clean_sw.is_on();
+        if let Some(secs) = timeout_secs {
+            cfg.timeout_secs = secs;
+        }
+        cfg.clone()
+    });
+    let _ = s.target.ivars().tx.send(Event::Cmd(Cmd::SaveAiPolish {
+        config: Box::new(cfg),
+        api_key_update: None,
+        clear_api_key,
+    }));
+}
+
+fn ai_form_provider(s: &HomeState) -> AiProvider {
+    if s.ai_provider_pop.indexOfSelectedItem() == 1 {
         AiProvider::Ollama
     } else {
         AiProvider::OpenAiCompat
-    };
+    }
+}
+
+/// Whether the visible connection fields differ from what is saved.
+fn ai_connection_pending(s: &HomeState, saved: &AiPolishConfig) -> bool {
+    connection_differs(
+        saved,
+        ai_form_provider(s),
+        &s.ai_endpoint_field.stringValue().to_string(),
+        &s.ai_model_field.stringValue().to_string(),
+        &s.ai_env_field.stringValue().to_string(),
+        &s.ai_key_field.stringValue().to_string(),
+    )
+}
+
+fn connection_differs(
+    saved: &AiPolishConfig,
+    provider: AiProvider,
+    endpoint: &str,
+    model: &str,
+    key_env: &str,
+    key_draft: &str,
+) -> bool {
+    provider != saved.provider
+        || endpoint.trim() != saved.endpoint.trim()
+        || model.trim() != saved.model.trim()
+        || key_env.trim() != saved.api_key_env.trim()
+        || !key_draft.trim().is_empty()
+}
+
+const AI_EDITS_PENDING: &str = "Connection edits not saved yet — click Save AI Settings.";
+
+/// Never show a "saved" message while the connection fields still hold unsaved edits.
+fn ai_status_line(status: &str, edits_pending: bool) -> &str {
+    let saved = status.starts_with("✓ Saved") || status.starts_with("✓ AI Polish settings saved");
+    if saved && edits_pending { AI_EDITS_PENDING } else { status }
+}
+
+/// Outcome of a Save AI that carried an API key, read from the refresh that follows it.
+/// `None` means this refresh was caused by something else.
+fn key_save_outcome(status: &str, detail: &str, ai_status: Option<&str>) -> Option<bool> {
+    if status == "Not saved" {
+        Some(false)
+    } else if detail == "AI Polish settings saved" && ai_status.is_some_and(|s| s.starts_with("✓ Saved with API key")) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// `Some(true)` for success messages, `Some(false)` for errors, `None` for plain text.
+fn message_ok(text: &str) -> Option<bool> {
+    if text.starts_with('✓') {
+        Some(true)
+    } else if text.starts_with('✕') || text.starts_with("Error") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn read_ai_form(s: &HomeState) -> Result<AiPolishConfig, String> {
+    let enabled = s.ai_enable_sw.is_on();
+    let enhance_clean = s.ai_clean_sw.is_on();
+    let provider = ai_form_provider(s);
     let endpoint = s.ai_endpoint_field.stringValue().to_string().trim().to_owned();
     let model = s.ai_model_field.stringValue().to_string().trim().to_owned();
     let api_key_env = s.ai_env_field.stringValue().to_string().trim().to_owned();
@@ -2410,6 +2770,7 @@ struct HomeState {
     hist_scroll: Retained<NSScrollView>,
     hist_detail_meta: Retained<NSTextField>,
     hist_detail_text: Retained<NSTextField>,
+    hist_detail_scroll: Retained<NSScrollView>,
     hist_detail_note: Retained<NSTextField>,
 
     // Smart Text subpanes
@@ -2571,7 +2932,7 @@ fn add_switch_row(
         0.0,
         &NSColor::labelColor(),
     );
-    let sw = ToggleSwitchView::new(mtm, x + w - 36.0, y, action);
+    let sw = ToggleSwitchView::new(mtm, x + w - 36.0, y, title, action);
     parent.addSubview(&lbl);
     parent.addSubview(&sw);
     sw
@@ -2661,6 +3022,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setTitlebarAppearsTransparent(true);
         window.setMovableByWindowBackground(true);
+        window.setAutorecalculatesKeyViewLoop(true);
         unsafe { window.setReleasedWhenClosed(false) };
         window.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*target)));
         window.center();
@@ -3128,9 +3490,14 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             0.25,
             &muted,
         );
+        let hist_detail_scroll = make_scroll(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 62.0), NSSize::new(det_w - 20.0, body_h - 170.0)),
+        );
+        // 12 pt narrower than the scroll view so the overlay scroller never covers Persian text.
         let hist_detail_text = make_label(
             mtm,
-            NSRect::new(NSPoint::new(16.0, 62.0), NSSize::new(det_w - 32.0, body_h - 170.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(det_w - 32.0, body_h - 170.0)),
             "",
             14.5,
             0.0,
@@ -3138,6 +3505,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         );
         hist_detail_text.setMaximumNumberOfLines(0);
         hist_detail_text.setSelectable(true);
+        hist_detail_scroll.setDocumentView(Some(&hist_detail_text));
         let hist_detail_note = make_label(
             mtm,
             NSRect::new(NSPoint::new(16.0, body_h - 98.0), NSSize::new(det_w - 32.0, 34.0)),
@@ -3148,7 +3516,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         );
         hist_detail_note.setMaximumNumberOfLines(2);
         detail_card.addSubview(&hist_detail_meta);
-        detail_card.addSubview(&hist_detail_text);
+        detail_card.addSubview(&hist_detail_scroll);
         detail_card.addSubview(&hist_detail_note);
         detail_card.addSubview(&PillButtonView::new(
             mtm,
@@ -3364,7 +3732,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
                 0.0,
                 &muted,
             ));
-            let sw = ToggleSwitchView::new(mtm, pack_col_w - 50.0, 19.0, SwitchAction::VocabPack(i));
+            let sw = ToggleSwitchView::new(mtm, pack_col_w - 50.0, 19.0, pack.name, SwitchAction::VocabPack(i));
             card.addSubview(&sw);
             sp_vocab.addSubview(&card);
             pack_sws.push(sw);
@@ -4789,6 +5157,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             hist_scroll,
             hist_detail_meta,
             hist_detail_text,
+            hist_detail_scroll,
             hist_detail_note,
             smart_subpanes,
             style_segs,
@@ -4892,6 +5261,7 @@ fn apply_tab(state: &HomeState, idx: usize) {
         item.set_selected(i == clamped);
     }
     if clamped == TAB_SETTINGS {
+        let _ = state.target.ivars().tx.send(Event::Cmd(Cmd::RefreshDevices));
         refresh_inline_permissions(state);
     }
 }
@@ -5014,12 +5384,32 @@ fn start_inline_capture(state: &HomeState, which: RecordTarget) {
     }
 }
 
+/// Rows of the microphone popup and the selected one. A saved microphone that is not
+/// connected keeps its own row, so applying another setting never replaces it.
+fn mic_choices(devices: &[String], saved: Option<&str>) -> (Vec<(String, Option<String>)>, usize) {
+    let mut rows = vec![(String::from("System Default"), None)];
+    for dev in devices {
+        // `NSPopUpButton` drops an earlier row with the same title.
+        if !rows.iter().any(|(title, _)| title == dev) {
+            rows.push((dev.clone(), Some(dev.clone())));
+        }
+    }
+    let Some(saved) = saved else { return (rows, 0) };
+    if let Some(idx) = rows.iter().position(|(_, dev)| dev.as_deref() == Some(saved)) {
+        return (rows, idx);
+    }
+    rows.push((format!("{saved} (not connected)"), Some(saved.to_owned())));
+    let last = rows.len() - 1;
+    (rows, last)
+}
+
 fn selected_microphone(state: &HomeState) -> Option<String> {
-    let mic_idx = state.set_mic_pop.indexOfSelectedItem();
-    if mic_idx <= 0 {
-        None
-    } else {
-        state.target.ivars().devices.borrow().get((mic_idx - 1) as usize).cloned()
+    let row = usize::try_from(state.set_mic_pop.indexOfSelectedItem())
+        .ok()
+        .and_then(|idx| state.target.ivars().mic_rows.borrow().get(idx).cloned());
+    match row {
+        Some((_, device)) => device,
+        None => LAST_VIEW.with(|v| v.borrow().device.clone()),
     }
 }
 
@@ -5072,9 +5462,13 @@ fn refresh_inline_permissions(state: &HomeState) {
 }
 
 fn set_prof_status(state: &HomeState, text: &str, ok: Option<bool>) {
-    let p = palette(is_dark_view(&state.console_card));
     state.prof_status_lbl.setStringValue(&NSString::from_str(text));
-    let col = match ok {
+    state.target.ivars().prof_status_ok.set(ok);
+    tint_prof_status(state, &palette(is_dark_view(&state.console_card)));
+}
+
+fn tint_prof_status(state: &HomeState, p: &Palette) {
+    let col = match state.target.ivars().prof_status_ok.get() {
         Some(true) => &p.ready_text,
         Some(false) => &p.danger,
         None => &p.text_secondary,
@@ -5371,6 +5765,20 @@ fn apply_theme(window: &NSWindow, theme: ThemeMode) {
     }
 }
 
+/// Badge tone for a published status: failures must never look like a green "Ready".
+fn status_tone(status: &str, needs_permission: bool) -> BadgeTone {
+    const PROBLEMS: &[&str] = &[
+        "Permissions", "Could not", "disconnected", "needed", "Not saved", "stopped", "error",
+    ];
+    if needs_permission || PROBLEMS.iter().any(|p| status.contains(p)) {
+        BadgeTone::Warning
+    } else if status.starts_with("Listening") {
+        BadgeTone::Listening
+    } else {
+        BadgeTone::Ready
+    }
+}
+
 fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     apply_theme(&state.window, v.theme);
 
@@ -5379,18 +5787,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     } else {
         v.lang_mode.as_str()
     };
-    let tone = if v.permission_note.is_some()
-        || v.status.contains("Permissions")
-        || v.status.contains("Could not")
-        || v.status.contains("disconnected")
-        || v.status.contains("needed")
-    {
-        BadgeTone::Warning
-    } else if v.status.starts_with("Listening") {
-        BadgeTone::Listening
-    } else {
-        BadgeTone::Ready
-    };
+    let tone = status_tone(&v.status, v.permission_note.is_some());
     let perm_clickable = tone == BadgeTone::Warning && v.permission_note.is_some();
     let short_status = if perm_clickable {
         String::from("Permissions needed ›")
@@ -5446,7 +5843,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     // History
     state.hist_enable_sw.set_on(v.history_enabled);
     state.hist_raw_sw.set_on(v.store_raw_text);
-    rebuild_history_list(state, v);
+    rebuild_history_list(state, v, true);
 
     // Styles & AI summary
     for (i, cat) in AppCategory::ALL.iter().enumerate() {
@@ -5513,6 +5910,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     for lbl in &state.accent_labels {
         lbl.setTextColor(Some(&p.accent_text));
     }
+    tint_prof_status(state, &p);
     if v.ai_has_saved_key {
         state
             .ai_key_badge
@@ -5526,15 +5924,22 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         state.ai_key_badge.setTextColor(Some(&NSColor::secondaryLabelColor()));
         state.ai_clear_key_btn.set_enabled(false);
     }
-    if let Some(status) = &v.ai_test_status {
-        state.ai_test_lbl.setStringValue(&NSString::from_str(status));
-        if status.starts_with('✓') {
-            state.ai_test_lbl.setTextColor(Some(&p.ready_text));
-        } else if status.starts_with('✕') {
-            state.ai_test_lbl.setTextColor(Some(&p.danger));
-        } else {
-            state.ai_test_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    if let Some(saved) = key_save_outcome(&v.status, &v.detail, v.ai_test_status.as_deref()) {
+        let sent = state.target.ivars().ai_key_sent.borrow_mut().take();
+        // Keep the field if the save failed or another key was typed meanwhile.
+        if saved && sent.is_some_and(|key| state.ai_key_field.stringValue().to_string() == key) {
+            state.ai_key_field.setStringValue(&NSString::from_str(""));
         }
+    }
+    if let Some(status) = &v.ai_test_status {
+        let line = ai_status_line(status, ai_connection_pending(state, &v.ai_polish));
+        state.ai_test_lbl.setStringValue(&NSString::from_str(line));
+    }
+    let shown = state.ai_test_lbl.stringValue().to_string();
+    if shown == AI_EDITS_PENDING {
+        state.ai_test_lbl.setTextColor(Some(&p.warn_text));
+    } else {
+        set_message_color(&state.ai_test_lbl, message_ok(&shown), &p);
     }
 
     // AI Activity subtab
@@ -5616,17 +6021,15 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     {
         state.set_chord_field.setStringValue(&NSString::from_str(&v.chord));
     }
-    *state.target.ivars().devices.borrow_mut() = v.devices.clone();
-    state.set_mic_pop.removeAllItems();
-    state.set_mic_pop.addItemWithTitle(&NSString::from_str("System Default"));
-    let mut mic_sel = 0isize;
-    for (i, dev) in v.devices.iter().enumerate() {
-        state.set_mic_pop.addItemWithTitle(&NSString::from_str(dev));
-        if v.device.as_deref().is_some_and(|d| d == dev) {
-            mic_sel = (i + 1) as isize;
+    let (mic_rows, mic_sel) = mic_choices(&v.devices, v.device.as_deref());
+    if *state.target.ivars().mic_rows.borrow() != mic_rows {
+        state.set_mic_pop.removeAllItems();
+        for (title, _) in &mic_rows {
+            state.set_mic_pop.addItemWithTitle(&NSString::from_str(title));
         }
+        *state.target.ivars().mic_rows.borrow_mut() = mic_rows;
     }
-    state.set_mic_pop.selectItemAtIndex(mic_sel);
+    state.set_mic_pop.selectItemAtIndex(mic_sel as isize);
     refresh_inline_permissions(state);
     state.set_hands_free_sw.set_on(v.hands_free_double_tap);
     state.set_sound_sw.set_on(v.sound_cues);
@@ -5658,15 +6061,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     state.set_model_update_btn.set_enabled(show_model_update);
     if let Some(upd) = &v.model_update_status {
         state.set_model_update_lbl.setStringValue(&NSString::from_str(upd));
-        if upd.starts_with('✓') {
-            state.set_model_update_lbl.setTextColor(Some(&p.ready_text));
-        } else if upd.starts_with('✕') {
-            state.set_model_update_lbl.setTextColor(Some(&p.danger));
-        } else {
-            state
-                .set_model_update_lbl
-                .setTextColor(Some(&NSColor::secondaryLabelColor()));
-        }
+        set_message_color(&state.set_model_update_lbl, message_ok(upd), &p);
     } else {
         state
             .set_model_update_lbl
@@ -5675,6 +6070,69 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
             .set_model_update_lbl
             .setTextColor(Some(&NSColor::secondaryLabelColor()));
     }
+}
+
+fn set_message_color(field: &NSTextField, ok: Option<bool>, p: &Palette) {
+    match ok {
+        Some(true) => field.setTextColor(Some(&p.ready_text)),
+        Some(false) => field.setTextColor(Some(&p.danger)),
+        None => field.setTextColor(Some(&NSColor::secondaryLabelColor())),
+    }
+}
+
+fn fingerprint(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Everything the window shows about one dictation.
+fn entry_fingerprint(e: &HistoryEntry) -> u64 {
+    fingerprint((
+        e.id, e.ts, &e.app_name, e.category, e.style, &e.raw_text, &e.final_text, e.words, e.ok, &e.note,
+    ))
+}
+
+/// Swap a rebuilt list in, keeping the reader's scroll position when asked.
+fn replace_document(scroll: &NSScrollView, doc: &NSView, keep_scroll: bool) {
+    let clip = scroll.contentView();
+    let old_y = if keep_scroll { clip.bounds().origin.y } else { 0.0 };
+    scroll.setDocumentView(Some(doc));
+    let max_y = (doc.frame().size.height - clip.bounds().size.height).max(0.0);
+    clip.scrollToPoint(NSPoint::new(0.0, old_y.clamp(0.0, max_y)));
+    scroll.reflectScrolledClipView(&clip);
+}
+
+/// The row that takes the selection when `removed` goes away: the one below, else the one above.
+fn neighbour_id(ids: &[u64], removed: u64) -> Option<u64> {
+    let pos = ids.iter().position(|&id| id == removed)?;
+    ids.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|i| ids.get(i))).copied()
+}
+
+/// `spoken → written` for a left-to-right label. The isolates keep a Persian side from
+/// reordering the arrow or the other side.
+fn rule_text(spoken: &str, written: &str) -> String {
+    let isolate = |s: &str| format!("\u{2068}{}\u{2069}", s.replace(['\r', '\n'], " "));
+    format!("{}  →  {}", isolate(spoken), isolate(written))
+}
+
+fn make_rule_label(mtm: MainThreadMarker, frame: NSRect, spoken: &str, written: &str) -> Retained<NSTextField> {
+    let text = rule_text(spoken, written);
+    let lbl = make_label(mtm, frame, &text, 13.0, 0.0, &NSColor::labelColor());
+    if polish::has_persian(&text) {
+        lbl.setFont(Some(&crate::platform::macos::persian_font(13.0)));
+    }
+    lbl.setBaseWritingDirection(NSWritingDirection::LeftToRight);
+    lbl.setAlignment(NSTextAlignment::Left);
+    lbl
+}
+
+fn select_history(state: &HomeState, id: Option<u64>) {
+    state.target.ivars().selected_history_id.set(id);
+    for row in state.target.ivars().history_row_views.borrow().iter() {
+        row.set_selected(Some(row.ivars().entry_id) == id);
+    }
+    refresh_history_detail(state);
 }
 
 fn rebuild_recent_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
@@ -5692,7 +6150,16 @@ fn rebuild_recent_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
 
     let items: Vec<&HistoryEntry> = v.history.iter().rev().take(10).collect();
     let row_h = 52.0;
-    let w = state.recent_scroll.frame().size.width;
+    let size = state.recent_scroll.frame().size;
+    let key = fingerprint((
+        size.width.to_bits(),
+        size.height.to_bits(),
+        items.iter().map(|e| entry_fingerprint(e)).collect::<Vec<_>>(),
+    ));
+    if state.target.ivars().recent_key.replace(Some(key)) == Some(key) {
+        return;
+    }
+    let w = size.width;
     let total_h = ((items.len() as f64) * row_h).max(state.recent_scroll.frame().size.height);
     let doc = SurfaceCardView::with_tone(
         mtm,
@@ -5732,10 +6199,10 @@ fn rebuild_recent_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
             PillAction::CopyRecent(i),
         ));
     }
-    state.recent_scroll.setDocumentView(Some(&doc));
+    replace_document(&state.recent_scroll, &doc, true);
 }
 
-fn rebuild_history_list(state: &HomeState, v: &View) {
+fn rebuild_history_list(state: &HomeState, v: &View, keep_scroll: bool) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let query = state.hist_search_field.stringValue().to_string().trim().to_ascii_lowercase();
     let cat_idx = state.target.ivars().hist_category.get();
@@ -5745,7 +6212,7 @@ fn rebuild_history_list(state: &HomeState, v: &View) {
         AppCategory::ALL.get(cat_idx - 1).copied()
     };
 
-    let filtered: Vec<HistoryEntry> = v
+    let filtered: Vec<&HistoryEntry> = v
         .history
         .iter()
         .rev()
@@ -5755,18 +6222,23 @@ fn rebuild_history_list(state: &HomeState, v: &View) {
                 || e.final_text.to_ascii_lowercase().contains(&query)
                 || e.app_name.to_ascii_lowercase().contains(&query)
         })
-        .cloned()
         .collect();
 
     let sel_id = state.target.ivars().selected_history_id.get();
     let active_sel = if sel_id.is_some_and(|id| filtered.iter().any(|x| x.id == id)) {
         sel_id
     } else {
-        let first = filtered.first().map(|e| e.id);
-        state.target.ivars().selected_history_id.set(first);
-        first
+        filtered.first().map(|e| e.id)
     };
-    *state.target.ivars().filtered_history.borrow_mut() = filtered.clone();
+    let key = fingerprint((v.history_enabled, filtered.iter().map(|e| entry_fingerprint(e)).collect::<Vec<_>>()));
+    if state.target.ivars().history_key.replace(Some(key)) == Some(key) {
+        if active_sel != sel_id {
+            select_history(state, active_sel);
+        }
+        return;
+    }
+    state.target.ivars().selected_history_id.set(active_sel);
+    *state.target.ivars().filtered_history.borrow_mut() = filtered.iter().map(|&e| e.clone()).collect();
 
     let row_h = 60.0;
     let frame_w = state.hist_scroll.frame().size.width;
@@ -5817,7 +6289,7 @@ fn rebuild_history_list(state: &HomeState, v: &View) {
         }
     }
     *state.target.ivars().history_row_views.borrow_mut() = row_views;
-    state.hist_scroll.setDocumentView(Some(&doc));
+    replace_document(&state.hist_scroll, &doc, keep_scroll);
     refresh_history_detail(state);
 }
 
@@ -5918,6 +6390,10 @@ fn rebuild_ai_activity_list(mtm: MainThreadMarker, state: &HomeState, v: &View, 
     }
     state.act_clear_btn.set_enabled(!v.ai_activity.is_empty());
 
+    let key = fingerprint((p.dark, format!("{:?}", v.ai_activity)));
+    if state.target.ivars().activity_key.replace(Some(key)) == Some(key) {
+        return;
+    }
     let frame_w = state.act_scroll.frame().size.width;
     let row_h = 54.0;
     let total_h = ((v.ai_activity.len().max(1) as f64) * row_h + 6.0)
@@ -6021,13 +6497,19 @@ fn rebuild_ai_activity_list(mtm: MainThreadMarker, state: &HomeState, v: &View, 
             doc.addSubview(&row);
         }
     }
-    state.act_scroll.setDocumentView(Some(&doc));
+    replace_document(&state.act_scroll, &doc, true);
 }
 
 fn refresh_history_detail(state: &HomeState) {
     let sel = state.target.ivars().selected_history_id.get();
     let list = state.target.ivars().filtered_history.borrow();
-    if let Some(e) = sel.and_then(|id| list.iter().find(|x| x.id == id)) {
+    let entry = sel.and_then(|id| list.iter().find(|x| x.id == id));
+    // Leave the text (scroll position, selection) alone while it shows the same entry.
+    let key = fingerprint(entry.map(entry_fingerprint));
+    if state.target.ivars().detail_key.replace(Some(key)) == Some(key) {
+        return;
+    }
+    if let Some(e) = entry {
         let meta = format!(
             "{} ({}) · {} · {} word(s) · {}",
             e.app_name,
@@ -6051,10 +6533,27 @@ fn refresh_history_detail(state: &HomeState) {
         state.hist_detail_text.setStringValue(&NSString::from_str(""));
         state.hist_detail_note.setStringValue(&NSString::from_str(""));
     }
+    let clip = state.hist_detail_scroll.contentView();
+    let width = state.hist_detail_text.frame().size.width;
+    let fit = state.hist_detail_text.sizeThatFits(NSSize::new(width, 1.0e6)).height.ceil();
+    state
+        .hist_detail_text
+        .setFrameSize(NSSize::new(width, fit.max(clip.bounds().size.height)));
+    clip.scrollToPoint(NSPoint::new(0.0, 0.0));
+    state.hist_detail_scroll.reflectScrolledClipView(&clip);
 }
 
 fn rebuild_vocab_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     let row_h = 44.0;
+    let key = fingerprint(format!("{:?}", v.custom_vocab));
+    // The removal failed, so the same rows stay and may be tried again.
+    if v.status == "Not saved" {
+        state.target.ivars().vocab_removing.set(false);
+    }
+    if state.target.ivars().vocab_key.replace(Some(key)) == Some(key) {
+        return;
+    }
+    state.target.ivars().vocab_removing.set(false);
     let w = state.vocab_scroll.frame().size.width;
     let total_h = ((v.custom_vocab.len().max(1) as f64) * row_h + 4.0).max(state.vocab_scroll.frame().size.height);
     let doc = SurfaceCardView::new(
@@ -6074,19 +6573,12 @@ fn rebuild_vocab_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         doc.set_hairlines((1..v.custom_vocab.len()).map(|i| i as f64 * row_h).collect());
         for (i, rule) in v.custom_vocab.iter().enumerate() {
             let y = (i as f64) * row_h;
-            let rule_txt = format!("{}  →  {}", rule.from, rule.to);
-            let lbl = make_label(
+            doc.addSubview(&make_rule_label(
                 mtm,
                 NSRect::new(NSPoint::new(16.0, y + 12.0), NSSize::new(w - 132.0, 20.0)),
-                &rule_txt,
-                13.0,
-                0.0,
-                &NSColor::labelColor(),
-            );
-            if polish::has_persian(&rule_txt) {
-                lbl.setFont(Some(&crate::platform::macos::persian_font(13.0)));
-            }
-            doc.addSubview(&lbl);
+                &rule.from,
+                &rule.to,
+            ));
             doc.addSubview(&PillButtonView::new(
                 mtm,
                 NSRect::new(NSPoint::new(w - 106.0, y + 8.0), NSSize::new(76.0, 28.0)),
@@ -6096,11 +6588,19 @@ fn rebuild_vocab_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
             ));
         }
     }
-    state.vocab_scroll.setDocumentView(Some(&doc));
+    replace_document(&state.vocab_scroll, &doc, true);
 }
 
 fn rebuild_snippets_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     let row_h = 46.0;
+    let key = fingerprint(format!("{:?}", v.snippets));
+    if v.status == "Not saved" {
+        state.target.ivars().snippet_removing.set(false);
+    }
+    if state.target.ivars().snippets_key.replace(Some(key)) == Some(key) {
+        return;
+    }
+    state.target.ivars().snippet_removing.set(false);
     let w = state.snip_scroll.frame().size.width;
     let total_h = ((v.snippets.len().max(1) as f64) * row_h + 4.0).max(state.snip_scroll.frame().size.height);
     let doc = SurfaceCardView::new(
@@ -6120,19 +6620,12 @@ fn rebuild_snippets_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         doc.set_hairlines((1..v.snippets.len()).map(|i| i as f64 * row_h).collect());
         for (i, rule) in v.snippets.iter().enumerate() {
             let y = (i as f64) * row_h;
-            let rule_txt = format!("{}  →  {}", rule.trigger, rule.expansion);
-            let lbl = make_label(
+            doc.addSubview(&make_rule_label(
                 mtm,
                 NSRect::new(NSPoint::new(16.0, y + 13.0), NSSize::new(w - 132.0, 20.0)),
-                &rule_txt,
-                13.0,
-                0.0,
-                &NSColor::labelColor(),
-            );
-            if polish::has_persian(&rule_txt) {
-                lbl.setFont(Some(&crate::platform::macos::persian_font(13.0)));
-            }
-            doc.addSubview(&lbl);
+                &rule.trigger,
+                &rule.expansion,
+            ));
             doc.addSubview(&PillButtonView::new(
                 mtm,
                 NSRect::new(NSPoint::new(w - 106.0, y + 9.0), NSSize::new(76.0, 28.0)),
@@ -6142,7 +6635,7 @@ fn rebuild_snippets_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
             ));
         }
     }
-    state.snip_scroll.setDocumentView(Some(&doc));
+    replace_document(&state.snip_scroll, &doc, true);
 }
 
 pub fn open_tab(tx: Sender<Event>, tab: usize) {
@@ -6192,6 +6685,16 @@ pub fn refresh(view: View) {
     });
 }
 
+fn reapply_last_view() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let view = LAST_VIEW.with(|v| v.borrow().clone());
+    HOME.with(|cell| {
+        if let Some(state) = cell.borrow().as_ref() {
+            apply_view(mtm, state, &view);
+        }
+    });
+}
+
 pub fn teardown() {
     DispatchQueue::main().exec_async(|| {
         HOME.with(|cell| {
@@ -6200,4 +6703,87 @@ pub fn teardown() {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disconnected_saved_microphone_stays_selected() {
+        let devices = vec![String::from("Built-in"), String::from("USB"), String::from("USB")];
+        let (rows, sel) = mic_choices(&devices, Some("AirPods"));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[sel], ("AirPods (not connected)".into(), Some("AirPods".into())));
+        let (rows, sel) = mic_choices(&devices, Some("USB"));
+        assert_eq!((rows.len(), sel), (3, 2));
+        assert_eq!(rows[sel].1.as_deref(), Some("USB"));
+        let (rows, sel) = mic_choices(&devices, None);
+        assert_eq!(rows[sel], ("System Default".into(), None));
+    }
+
+    #[test]
+    fn deleting_history_selects_the_adjacent_row() {
+        assert_eq!(neighbour_id(&[9, 7, 5], 7), Some(5));
+        assert_eq!(neighbour_id(&[9, 7, 5], 9), Some(7));
+        assert_eq!(neighbour_id(&[9, 7, 5], 5), Some(7));
+        assert_eq!(neighbour_id(&[9], 9), None);
+        assert_eq!(neighbour_id(&[9, 7], 1), None);
+    }
+
+    #[test]
+    fn problem_statuses_never_look_ready() {
+        for (status, permission, tone) in [
+            ("Ready", false, BadgeTone::Ready),
+            ("Translating…", false, BadgeTone::Ready),
+            ("Listening…", false, BadgeTone::Listening),
+            ("Ready", true, BadgeTone::Warning),
+            ("Not saved", false, BadgeTone::Warning),
+            ("Translation stopped", false, BadgeTone::Warning),
+            ("History storage error", false, BadgeTone::Warning),
+            ("Could not record", false, BadgeTone::Warning),
+            ("Could not retry", false, BadgeTone::Warning),
+            ("Microphone needed", false, BadgeTone::Warning),
+            ("Microphone disconnected", false, BadgeTone::Warning),
+            ("Permissions needed", false, BadgeTone::Warning),
+        ] {
+            assert_eq!(status_tone(status, permission), tone, "{status}");
+        }
+    }
+
+    #[test]
+    fn rules_isolate_both_sides() {
+        assert_eq!(rule_text("واکی", "Walkie"), "\u{2068}واکی\u{2069}  →  \u{2068}Walkie\u{2069}");
+        assert_eq!(rule_text("امضا", "a\nb"), "\u{2068}امضا\u{2069}  →  \u{2068}a b\u{2069}");
+    }
+
+    #[test]
+    fn unsaved_connection_edits_are_reported() {
+        let saved = AiPolishConfig::default();
+        let differs = |provider, endpoint: &str, model: &str, key: &str| {
+            connection_differs(&saved, provider, endpoint, model, "", key)
+        };
+        assert!(!differs(saved.provider, &format!(" {} ", saved.endpoint), &saved.model, " "));
+        assert!(differs(AiProvider::OpenAiCompat, &saved.endpoint, &saved.model, ""));
+        assert!(differs(saved.provider, "https://example.com", &saved.model, ""));
+        assert!(differs(saved.provider, &saved.endpoint, "other", ""));
+        assert!(differs(saved.provider, &saved.endpoint, &saved.model, "sk-draft"));
+
+        assert_eq!(ai_status_line("✓ AI Polish settings saved", true), AI_EDITS_PENDING);
+        assert_eq!(ai_status_line("✓ AI Polish settings saved", false), "✓ AI Polish settings saved");
+        assert_eq!(ai_status_line("Error: disk full", true), "Error: disk full");
+        assert_eq!(message_ok("Error: disk full"), Some(false));
+        assert_eq!(message_ok("✕ bad key"), Some(false));
+        assert_eq!(message_ok("Testing connection…"), None);
+    }
+
+    #[test]
+    fn only_a_confirmed_save_clears_the_key_draft() {
+        let ok = Some("✓ Saved with API key stored securely");
+        assert_eq!(key_save_outcome("Ready", "AI Polish settings saved", ok), Some(true));
+        assert_eq!(key_save_outcome("Not saved", "disk full", Some("Error: disk full")), Some(false));
+        // An unrelated refresh may still carry an older success message.
+        assert_eq!(key_save_outcome("Ready", "Downloading language pack…", ok), None);
+        assert_eq!(key_save_outcome("Ready", "AI Polish settings saved", Some("✓ AI Polish settings saved")), None);
+    }
 }

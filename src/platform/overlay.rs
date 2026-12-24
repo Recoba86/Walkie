@@ -199,6 +199,20 @@ fn units(text: &str) -> Vec<String> {
     out
 }
 
+/// Break each unit that is wider than a line into its characters, so text written
+/// without spaces, such as Chinese, wraps instead of running off the card.
+fn break_wide(units: Vec<String>, too_wide: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(units.len());
+    for unit in units {
+        if too_wide(&unit) {
+            out.extend(unit.chars().map(String::from));
+        } else {
+            out.push(unit);
+        }
+    }
+    out
+}
+
 fn measure_text(hdc: HDC, text: &str) -> i32 {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     if utf16.is_empty() {
@@ -292,7 +306,7 @@ fn shape(hdc: HDC, text: &str, rtl: bool) -> Line {
 /// through here, so the card always matches its contents.
 fn layout(hdc: HDC, text: &str, width: i32, max_lines: usize) -> Vec<Line> {
     let rtl = is_rtl(text);
-    let all = units(text);
+    let all = break_wide(units(text), |unit| measure_text(hdc, unit) > width);
     // A line may not start with a space, so leading spaces are skipped.
     let mut start = 0usize;
     while start < all.len() && all[start] == " " {
@@ -316,8 +330,8 @@ fn layout(hdc: HDC, text: &str, width: i32, max_lines: usize) -> Vec<Line> {
             let mut j = i;
             while j < rest.len() {
                 let candidate_width = measure_text(hdc, &format!("{line}{}", rest[j]));
-                // A single over-wide word is taken anyway: breaking inside a word
-                // would be worse than letting it touch the edge.
+                // The first unit is taken even if it is too wide, so every line moves
+                // on: only a character or the `…` mark can still touch the edge.
                 if candidate_width > width && !line.trim().is_empty() {
                     break;
                 }
@@ -720,11 +734,14 @@ mod tests {
         assert_eq!(units("سلام دنیا"), vec!["سلام", " ", "دنیا"]);
     }
 
-    /// Text taller than `MAX_LINES` used to lay out to no lines at all, so a long
-    /// utterance showed an empty card. It must keep the end of the sentence and
-    /// mark that the head was dropped.
     #[test]
-    fn a_text_too_tall_for_the_card_keeps_its_newest_words() {
+    fn only_units_wider_than_a_line_are_broken() {
+        let parts = break_wide(units("ab 你好吗"), |unit| unit.chars().count() > 2);
+        assert_eq!(parts, vec!["ab", " ", "你", "好", "吗"]);
+    }
+
+    /// Run `test` with a memory DC that has the card's Latin font selected.
+    fn with_dc(test: impl FnOnce(HDC)) {
         use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
         let hdc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
         if hdc.is_null() {
@@ -754,17 +771,39 @@ mod tests {
         } else {
             unsafe { SelectObject(hdc, font) }
         };
-        let text = (1..=200).map(|i| format!("w{i} ")).collect::<String>();
-        let lines = layout(hdc, &text, 200, 2);
+        test(hdc);
         if !font.is_null() {
             unsafe { SelectObject(hdc, old) };
             unsafe { DeleteObject(font) };
         }
         unsafe { DeleteDC(hdc) };
+    }
 
-        assert_eq!(lines.len(), 2, "a long text must still fill the card");
-        assert!(lines[0].text.starts_with('…'), "the cut must be marked: {:?}", lines[0].text);
-        assert!(lines[1].text.contains("w200"), "the newest words must stay: {:?}", lines[1].text);
-        assert!(lines.iter().all(|l| l.width > 0), "every line must be shaped");
+    #[test]
+    fn text_without_spaces_wraps_between_characters() {
+        with_dc(|hdc| {
+            let text = "你".repeat(199) + "好";
+            let lines = layout(hdc, &text, 400, 4);
+            assert!(lines.len() > 1, "the text must wrap");
+            assert!(lines[lines.len() - 1].text.ends_with('好'), "the newest words must stay");
+            for line in &lines[1..] {
+                assert!(measure_text(hdc, &line.text) <= 400, "too wide: {:?}", line.text);
+            }
+        });
+    }
+
+    /// Text taller than `MAX_LINES` used to lay out to no lines at all, so a long
+    /// utterance showed an empty card. It must keep the end of the sentence and
+    /// mark that the head was dropped.
+    #[test]
+    fn a_text_too_tall_for_the_card_keeps_its_newest_words() {
+        with_dc(|hdc| {
+            let text = (1..=200).map(|i| format!("w{i} ")).collect::<String>();
+            let lines = layout(hdc, &text, 200, 2);
+            assert_eq!(lines.len(), 2, "a long text must still fill the card");
+            assert!(lines[0].text.starts_with('…'), "the cut must be marked: {:?}", lines[0].text);
+            assert!(lines[1].text.contains("w200"), "the newest words must stay: {:?}", lines[1].text);
+            assert!(lines.iter().all(|l| l.width > 0), "every line must be shaped");
+        });
     }
 }

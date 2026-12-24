@@ -21,6 +21,7 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 #[cfg(not(test))]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,19 +44,42 @@ fn default_polish_timeout_secs() -> u64 {
     DEFAULT_POLISH_TIMEOUT_SECS
 }
 
-static WORKERS: Mutex<[Option<Request>; 2]> = Mutex::new([None, None]);
+static WORKERS: Mutex<[Option<Request>; 3]> = Mutex::new([None, None, None]);
+
+/// Counts the times polishing was cancelled; a request from before the last one is
+/// abandoned and must not keep the next sentence from being polished.
+static POLISH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn abandon_polish() {
+    POLISH_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
 
 struct Request {
     deadline: Instant,
+    /// `Some` for a translation, `None` for a polish.
     session: Option<Session>,
+    epoch: u64,
 }
 
 impl Request {
+    fn new(deadline: Instant, session: Option<Session>) -> Self {
+        Request { deadline, session, epoch: POLISH_EPOCH.load(Ordering::Acquire) }
+    }
+
+    fn is_live(&self, now: Instant, epoch: u64) -> bool {
+        self.deadline > now
+            && match self.session {
+                Some(session) => session.check().is_ok(),
+                None => self.epoch == epoch,
+            }
+    }
+
     fn reserve(self, workers: &mut [Option<Self>]) -> Result<usize, String> {
         if let Some(session) = self.session { session.check()?; }
         let now = Instant::now();
+        // One polish and one translation may run side by side, never two of a kind.
         if workers.iter().flatten().any(|worker| {
-            worker.deadline > now && worker.session.is_none_or(|session| session.check().is_ok())
+            worker.session.is_some() == self.session.is_some() && worker.is_live(now, self.epoch)
         }) {
             return Err("Another AI request is active".into());
         }
@@ -772,7 +796,7 @@ fn bounded_request(
 ) -> Result<String, String> {
     let cfg_owned = cfg.clone();
     let deadline = std::time::Instant::now() + timeout;
-    let slot = WorkerSlot(Request { deadline, session }.reserve(&mut *WORKERS.lock().unwrap_or_else(|err| err.into_inner()))?);
+    let slot = WorkerSlot(Request::new(deadline, session).reserve(&mut *WORKERS.lock().unwrap_or_else(|err| err.into_inner()))?);
     let (tx, rx) = mpsc::channel::<(u64, Result<String, String>)>();
 
     let spawned = thread::Builder::new()
@@ -785,7 +809,7 @@ fn bounded_request(
                     .filter(|d| *d >= Duration::from_millis(50))
                     .ok_or_else(|| String::from("AI polish timed out during DNS — request not sent"))?;
                 if let Some(token) = session { token.check()?; }
-                parse(&post_json(&endpoint, bearer.as_deref(), &body, remaining)?)
+                parse(&post_chat(&endpoint, bearer.as_deref(), &body, remaining)?)
             });
             drop(slot);
             let _ = tx.send((session_id, res));
@@ -922,6 +946,31 @@ Keep the same language as the input (never translate). \
     chat_body(model, &sys, input)
 }
 
+/// Send a chat request. Reasoning models refuse any temperature but their own with
+/// HTTP 400, so such a refusal is retried once without it, in the same time budget.
+fn post_chat(
+    ep: &ValidatedEndpoint,
+    bearer: Option<&str>,
+    body: &str,
+    remaining: Duration,
+) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + remaining;
+    let first = post_json(ep, bearer, body, remaining);
+    let left = deadline.saturating_duration_since(Instant::now());
+    match (&first, without_temperature(body)) {
+        (Err(error), Some(plain)) if *error == http_error(400) && left >= Duration::from_millis(100) => {
+            post_json(ep, bearer, &plain, left)
+        }
+        _ => first,
+    }
+}
+
+fn without_temperature(body: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.as_object_mut()?.remove("temperature")?;
+    serde_json::to_string(&value).ok()
+}
+
 fn chat_body(model: &str, sys: &str, input: &str) -> Result<String, String> {
     let body = serde_json::json!({
         "model": model,
@@ -970,7 +1019,7 @@ fn execute_request(
     remaining: Duration,
 ) -> Result<String, String> {
     let body = build_request_body(model, input, style, category, latinize_english_terms)?;
-    let resp = post_json(ep, bearer, &body, remaining)?;
+    let resp = post_chat(ep, bearer, &body, remaining)?;
     parse_chat_completion(&resp)
 }
 
@@ -1174,7 +1223,13 @@ fn post_json(
     let receive = winhttp_timeout_ms(deadline.saturating_duration_since(Instant::now()));
     if ok == 0 || receive < 1 || unsafe { WinHttpSetTimeouts(req.0, receive, receive, receive, receive) } == 0
         || unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
-        return Err(String::from("AI request failed or timed out"));
+        const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return Err(if receive < 1 || code == ERROR_WINHTTP_TIMEOUT {
+            String::from("AI request timed out")
+        } else {
+            format!("Could not reach the AI endpoint (WinHTTP error {code})")
+        });
     }
     let mut status: u32 = 0;
     let mut slen = std::mem::size_of::<u32>() as u32;
@@ -1194,11 +1249,11 @@ fn post_json(
     let mut out = Vec::new();
     loop {
         let Some(rem_read) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return Err(String::from("AI response exceeded wall-clock deadline"));
+            return Err(String::from("AI response timed out"));
         };
         let rem_read_ms = winhttp_timeout_ms(rem_read);
         if rem_read_ms < 1 {
-            return Err(String::from("AI response exceeded wall-clock deadline"));
+            return Err(String::from("AI response timed out"));
         }
         if unsafe { WinHttpSetTimeouts(req.0, rem_read_ms, rem_read_ms, rem_read_ms, rem_read_ms) }
             == 0
@@ -1311,10 +1366,32 @@ mod tests {
     }
 
     #[test]
+    fn polish_and_translation_run_side_by_side_but_never_two_of_a_kind() {
+        let mut workers = [None, None, None];
+        let deadline = Instant::now() + AI_TIMEOUT;
+        let polish = |epoch| Request { deadline, session: None, epoch };
+        assert_eq!(polish(7).reserve(&mut workers), Ok(0));
+        assert!(polish(7).reserve(&mut workers).is_err());
+        // Cancelled with `Esc`: the abandoned request no longer blocks the next one.
+        assert_eq!(polish(8).reserve(&mut workers), Ok(1));
+        assert!(polish(8).reserve(&mut workers).is_err());
+    }
+
+    #[test]
+    fn a_refused_temperature_is_dropped_and_nothing_else_changes() {
+        let body = chat_body("o4-mini", "system", "سلام").unwrap();
+        let plain: serde_json::Value = serde_json::from_str(&without_temperature(&body).unwrap()).unwrap();
+        assert!(plain.get("temperature").is_none());
+        assert_eq!(plain["model"], "o4-mini");
+        assert_eq!(plain["messages"][1]["content"], "سلام");
+        assert!(without_temperature(&plain.to_string()).is_none());
+    }
+
+    #[test]
     fn expired_worker_allows_one_replacement_without_unbounded_growth() {
         let mut workers = [None, None];
-        let expired = || Request { deadline: Instant::now(), session: None };
-        let live = || Request { deadline: Instant::now() + AI_TIMEOUT, session: None };
+        let expired = || Request { deadline: Instant::now(), session: None, epoch: 0 };
+        let live = || Request { deadline: Instant::now() + AI_TIMEOUT, session: None, epoch: 0 };
         assert_eq!(expired().reserve(&mut workers), Ok(0));
         assert_eq!(live().reserve(&mut workers), Ok(1));
         workers[0] = None;

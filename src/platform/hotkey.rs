@@ -25,18 +25,19 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, INPUT, SendInput};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetTimer,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NULL, WM_QUIT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
     WM_XBUTTONUP,
 };
 
 pub use crate::app::Ptt;
 use crate::gesture::{GestureAction, GestureReducer};
+use crate::platform::inject::vk_input;
 
 const VK_ESCAPE: u16 = 0x1B;
 
@@ -52,6 +53,12 @@ const VK_LMENU: u16 = 0xA4;
 const VK_RMENU: u16 = 0xA5;
 const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
+
+/// The keys whose lone tap opens a menu: Alt the menu bar, Win the Start menu.
+const MENU_KEYS: [u16; 5] = [VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN];
+/// Unassigned key sent between such a key's down and up, so Windows and the
+/// target see a combination instead of a lone tap.
+const VK_MENU_MASK: u16 = 0xE8;
 
 // Mouse buttons carry virtual-key codes too, so one chord type and one `down`
 // array serve both the keyboard hook and the mouse hook.
@@ -350,6 +357,12 @@ fn parse_key(name: &str) -> Option<u16> {
     Some(named)
 }
 
+/// Does holding this chord look like a lone Alt or Win tap to everyone else? Its
+/// modifiers pass through while its trigger key is swallowed.
+fn needs_menu_mask(chord: Chord) -> bool {
+    chord.alt || chord.win || MENU_KEYS.contains(&chord.vk)
+}
+
 /// Is this virtual key a modifier on its own?
 pub fn is_modifier(vk: u16) -> bool {
     matches!(
@@ -440,7 +453,13 @@ struct State {
 struct HookLocal {
     down: [bool; 256],
     active_chord: Option<Chord>,
+    /// Keys whose down was swallowed. Windows never saw it, so `GetAsyncKeyState`
+    /// reports them up while they are held: only the hook's own key-up may clear one.
     swallowed: [bool; 256],
+    /// Passed-through keys the watchdog has seen physically down since their press.
+    seen_down: [bool; 256],
+    /// An Alt or Win chord completed and `VK_MENU_MASK` is still to be sent.
+    menu_mask: bool,
     seen_gen: u64,
     gesture: GestureReducer,
 }
@@ -451,6 +470,8 @@ impl Default for HookLocal {
             down: [false; 256],
             active_chord: None,
             swallowed: [false; 256],
+            seen_down: [false; 256],
+            menu_mask: false,
             seen_gen: 0,
             gesture: GestureReducer::new(false),
         }
@@ -604,41 +625,21 @@ fn pump(chord: Chord, hands_free: bool, tx: Sender<Ptt>, ready: Sender<Result<u3
         {
             let ptt = LOCAL.with(|cell| {
                 let mut local = cell.borrow_mut();
-                sync_local(&mut local, state);
-                if local.gesture.is_swallowing_escape() {
-                    local.gesture.reconcile_escape(is_physically_down(VK_ESCAPE));
-                }
-                if local.gesture.is_awaiting_release() {
-                    let chord = local.active_chord.unwrap_or_else(|| current_chord(state));
-                    for (code, held) in local.down.iter_mut().enumerate() {
-                        if *held && chord.is_member(code as u16) && !is_physically_down(code as u16) {
-                            *held = false;
-                        }
-                    }
-                    if !local.down.iter().enumerate().any(|(code, held)| *held && chord.is_member(code as u16)) {
-                        local.gesture.on_all_released();
-                        local.active_chord = None;
-                    }
-                }
-                if !local.gesture.is_active() {
-                    for slot in 0..local.swallowed.len() {
-                        if local.swallowed[slot] && !is_physically_down(slot as u16) {
-                            local.swallowed[slot] = false;
-                            local.down[slot] = false;
-                        }
-                    }
-                }
-                let now = Instant::now();
-                let act = local.gesture.on_tick(now);
-                if matches!(act, Some(GestureAction::Finish)) {
-                    local.active_chord = None;
-                    state.armed.store(false, Ordering::Release);
-                }
-                act.map(|a| action_to_ptt(a, now))
+                sync_local(&mut local, state, is_physically_down);
+                sweep(&mut local, current_chord(state), &state.armed, is_physically_down)
             });
             if let Some(ev) = ptt {
                 let _ = state.tx.send(ev);
             }
+        }
+        // Sent from here and not from the hook: an event injected inside the hook
+        // lands before the key being handled. `LOCAL` must not be borrowed, because
+        // `SendInput` can run the hook callbacks.
+        if LOCAL.with(|cell| take_menu_mask(&mut cell.borrow_mut(), is_physically_down)) {
+            let inputs = [vk_input(VK_MENU_MASK, false), vk_input(VK_MENU_MASK, true)];
+            unsafe {
+                SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+            };
         }
         unsafe {
             TranslateMessage(&msg);
@@ -665,7 +666,83 @@ fn is_physically_down(vk: u16) -> bool {
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
-fn sync_local(local: &mut HookLocal, state: &State) {
+/// One watchdog pass over the key state, run on the 50 ms timer.
+///
+/// `phys_down` is wrong for a swallowed key, so no pass here ever clears
+/// `swallowed`. A gesture does not wait for such a key either: `swallowed` alone
+/// keeps its repeats away, and a key-up lost to the secure desktop then costs one
+/// press of that key instead of blocking every other shortcut.
+fn sweep(
+    local: &mut HookLocal,
+    configured: Chord,
+    armed: &AtomicBool,
+    phys_down: impl Fn(u16) -> bool,
+) -> Option<Ptt> {
+    let chord = local.active_chord.unwrap_or(configured);
+    if local.gesture.is_holding() {
+        // A UAC prompt, the lock screen or an elevated window takes the key-up away
+        // from the hook. A key counts as released only after it was seen down, so a
+        // press still on its way, or eaten by another program's hook, is not cut off.
+        for vk in 0..local.down.len() as u16 {
+            let slot = vk as usize;
+            if !local.down[slot] || local.swallowed[slot] || !chord.is_member(vk) {
+                continue;
+            }
+            if phys_down(vk) {
+                local.seen_down[slot] = true;
+            } else if local.seen_down[slot] {
+                return apply_transition(local, configured, armed, vk, false, phys_down);
+            }
+        }
+    }
+    if local.gesture.is_awaiting_release() {
+        for (code, held) in local.down.iter_mut().enumerate() {
+            if *held && chord.is_member(code as u16) && !phys_down(code as u16) {
+                *held = false;
+            }
+        }
+        if !local.down.iter().enumerate().any(|(code, held)| *held && chord.is_member(code as u16)) {
+            local.gesture.on_all_released();
+            local.active_chord = None;
+        }
+    }
+    if !local.gesture.is_active() {
+        for slot in 0..local.swallowed.len() {
+            if local.swallowed[slot] && !phys_down(slot as u16) {
+                local.down[slot] = false;
+            }
+        }
+    }
+    let now = Instant::now();
+    let act = local.gesture.on_tick(now);
+    if matches!(act, Some(GestureAction::Finish)) {
+        local.active_chord = None;
+        armed.store(false, Ordering::Release);
+    }
+    act.map(|a| action_to_ptt(a, now))
+}
+
+/// Is it time to send the menu mask? Only once Windows itself has the Alt or Win
+/// key down, because a mask that arrives before it masks nothing.
+fn take_menu_mask(local: &mut HookLocal, phys_down: impl Fn(u16) -> bool) -> bool {
+    if !local.menu_mask {
+        return false;
+    }
+    let due = MENU_KEYS.iter().any(|&key| phys_down(key));
+    if due || !MENU_KEYS.iter().any(|&key| local.down[key as usize]) {
+        local.menu_mask = false;
+    }
+    due
+}
+
+/// Have the pump send a pending menu mask as soon as this callback returns.
+fn wake_for_menu_mask(local: &HookLocal) {
+    if local.menu_mask {
+        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0) };
+    }
+}
+
+fn sync_local(local: &mut HookLocal, state: &State, phys_down: impl Fn(u16) -> bool) {
     local
         .gesture
         .set_hands_free_enabled(state.hands_free.load(Ordering::Acquire));
@@ -674,14 +751,19 @@ fn sync_local(local: &mut HookLocal, state: &State) {
         let paused = PAUSED.load(Ordering::Acquire);
         let chord = local.active_chord.unwrap_or_else(|| current_chord(state));
         for (index, held) in local.down.iter_mut().enumerate() {
-            *held = !paused && chord.is_member(index as u16) && is_physically_down(index as u16);
+            *held = !paused && chord.is_member(index as u16) && phys_down(index as u16);
         }
         let held = local.down.iter().any(|down| *down);
         local.active_chord = held.then_some(chord);
-        if !held {
+        // While paused the hook sees no key-up, so nothing may stay swallowed.
+        if paused {
             local.swallowed.fill(false);
         }
+        let escape_held = !paused && local.gesture.is_swallowing_escape();
         local.gesture.reset(held);
+        if escape_held {
+            local.gesture.consume_escape();
+        }
         local.seen_gen = generation;
     }
 }
@@ -736,6 +818,7 @@ fn apply_transition(
     let was_down = local.down[slot];
     local.down[slot] = pressed;
     if pressed && !was_down {
+        local.seen_down[slot] = false;
         for key in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU,
             VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN] {
             if key != vk && local.down[key as usize] && !phys_down(key) {
@@ -747,6 +830,7 @@ fn apply_transition(
         chord.vk == vk && chord.matches_profile(&local.down)
             && !(chord.ctrl && chord.alt && local.down[VK_RMENU as usize] && local.down[VK_LCONTROL as usize])
     }) && reconcile_modifiers(chord, vk, &mut local.down, &phys_down) {
+        local.menu_mask |= needs_menu_mask(chord);
         if !local.gesture.select_mode(configured.blocks(chord)) { return Some(Ptt::BlockedSelector); }
         local.active_chord = Some(chord);
         armed.store(false, Ordering::Release);
@@ -769,6 +853,7 @@ fn apply_transition(
             if !reconcile_modifiers(configured, vk, &mut local.down, phys_down) {
                 return None;
             }
+            local.menu_mask |= needs_menu_mask(configured);
             let prefix = crate::translation::matching(|chord| configured.blocks(*chord)).is_some();
             if let Some(act) = local.gesture.primary_down(now, prefix) {
                 if matches!(act, GestureAction::Start | GestureAction::LockHandsFree) {
@@ -810,6 +895,13 @@ fn keyboard_transition(
     if local.swallowed[vk as usize] && pressed {
         return (None, true);
     }
+    // Repeats of a lone Alt or Win shortcut would follow the menu mask and make the
+    // hold look like a lone tap again.
+    if pressed && local.down[vk as usize] && MENU_KEYS.contains(&vk)
+        && local.active_chord.is_some_and(|chord| chord.vk == vk)
+    {
+        return (None, true);
+    }
     let event = apply_transition(local, configured, armed, vk, pressed, phys_down);
     if pressed && event.is_some() && (vk == configured.vk || matches!(event, Some(Ptt::Switch(_) | Ptt::BlockedSelector))) && !is_modifier(vk) {
         local.swallowed[vk as usize] = true;
@@ -836,6 +928,9 @@ fn mouse_should_swallow(
             local.swallowed[vk as usize] = true;
             return true;
         }
+        // Buttons do not repeat: a new press means the last release was missed, and
+        // the release of a press that passed through must pass through too.
+        local.swallowed[vk as usize] = false;
         false
     } else if local.swallowed[vk as usize] {
         local.swallowed[vk as usize] = false;
@@ -877,7 +972,7 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let configured = current_chord(state);
         let (ptt, swallow) = LOCAL.with(|cell| {
             let mut local = cell.borrow_mut();
-            sync_local(&mut local, state);
+            sync_local(&mut local, state, is_physically_down);
             if vk == VK_ESCAPE
                 && (local.gesture.is_swallowing_escape()
                     || (local.gesture.is_active() && configured.vk != VK_ESCAPE))
@@ -890,18 +985,20 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 let now = Instant::now();
                 (act.map(|a| action_to_ptt(a, now)), sup)
             } else if vk == VK_ESCAPE && pressed && !configured.reserves_escape()
-                && !local.gesture.is_active() && crate::translation::invalidate() {
+                && !local.gesture.is_active() && crate::translation::cancel_pending() {
                 local.gesture.consume_escape();
                 (Some(Ptt::Cancel), true)
             } else {
-                keyboard_transition(
+                let outcome = keyboard_transition(
                     &mut local,
                     configured,
                     &state.armed,
                     vk,
                     pressed,
                     is_physically_down,
-                )
+                );
+                wake_for_menu_mask(&local);
+                outcome
             }
         });
         if let Some(ptt) = ptt {
@@ -976,10 +1073,11 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
     let configured = current_chord(state);
     let (ptt, swallow) = LOCAL.with(|cell| {
         let mut local = cell.borrow_mut();
-        sync_local(&mut local, state);
+        sync_local(&mut local, state, is_physically_down);
         let ptt =
             apply_transition(&mut local, configured, &state.armed, vk, pressed, is_physically_down);
         let swallow = mouse_should_swallow(&mut local, configured, vk, pressed, ptt);
+        wake_for_menu_mask(&local);
         (ptt, swallow)
     });
     if let Some(ptt) = ptt {
@@ -1169,14 +1267,7 @@ mod tests {
     #[test]
     fn redundant_resume_preserves_active_hold_and_release() {
         let chord = Chord::parse("a").unwrap();
-        let (tx, rx) = mpsc::channel();
-        let state = State {
-            tx,
-            chord: AtomicU32::new(chord.to_bits()),
-            armed: AtomicBool::new(false),
-            hands_free: AtomicBool::new(false),
-            reset_gen: AtomicU64::new(0),
-        };
+        let (state, rx) = test_state(chord);
         let paused = AtomicBool::new(false);
         let mut local = HookLocal::default();
         let key = |local: &mut HookLocal, pressed| {
@@ -1184,7 +1275,7 @@ mod tests {
         };
         assert_eq!(key(&mut local, true), (Some(Ptt::Down), true));
         change_pause(&paused, Some(&state), false);
-        sync_local(&mut local, &state);
+        sync_local(&mut local, &state, |_| true);
         assert!(matches!(key(&mut local, false), (Some(Ptt::Up(_)), true)));
         assert_eq!(key(&mut local, true), (Some(Ptt::Down), true));
         change_pause(&paused, Some(&state), true);
@@ -1274,5 +1365,155 @@ mod tests {
         let ptt = apply_transition(&mut local, chord, &armed, VK_XBUTTON2, false, |_| false);
         assert_eq!(ptt, None);
         assert!(mouse_should_swallow(&mut local, chord, VK_XBUTTON2, false, ptt));
+    }
+
+    fn test_state(chord: Chord) -> (State, mpsc::Receiver<Ptt>) {
+        let (tx, rx) = mpsc::channel();
+        let state = State {
+            tx,
+            chord: AtomicU32::new(chord.to_bits()),
+            armed: AtomicBool::new(false),
+            hands_free: AtomicBool::new(false),
+            reset_gen: AtomicU64::new(0),
+        };
+        (state, rx)
+    }
+
+    #[test]
+    fn swallowed_trigger_stays_swallowed_after_its_modifier_is_released() {
+        let chord = Chord::parse("ctrl+alt+d").unwrap();
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        // Windows never saw D go down, so it is reported up throughout.
+        let key = |local: &mut HookLocal, vk, pressed| {
+            keyboard_transition(local, chord, &armed, vk, pressed, |key| key != chord.vk)
+        };
+        key(&mut local, VK_LCONTROL, true);
+        key(&mut local, VK_LMENU, true);
+        assert_eq!(key(&mut local, chord.vk, true), (Some(Ptt::Down), true));
+        assert!(matches!(key(&mut local, VK_LCONTROL, false), (Some(Ptt::Up(_)), false)));
+        assert_eq!(sweep(&mut local, chord, &armed, |key| key == VK_LMENU), None);
+        assert_eq!(key(&mut local, chord.vk, true), (None, true));
+        assert_eq!(key(&mut local, chord.vk, false), (None, true));
+        // Released for real: D types again.
+        assert_eq!(key(&mut local, chord.vk, true), (None, false));
+    }
+
+    #[test]
+    fn held_single_key_does_not_restart_after_finish_or_microphone_error() {
+        let chord = Chord::parse("f8").unwrap();
+        let (state, _rx) = test_state(chord);
+        let mut local = HookLocal::default();
+        let key = |local: &mut HookLocal, pressed| {
+            keyboard_transition(local, chord, &state.armed, chord.vk, pressed, |_| false)
+        };
+        assert_eq!(key(&mut local, true), (Some(Ptt::Down), true));
+        // The microphone did not open: the core loop ends the session.
+        state.reset_gen.fetch_add(1, Ordering::AcqRel);
+        sync_local(&mut local, &state, |_| false);
+        sweep(&mut local, chord, &state.armed, |_| false);
+        assert_eq!(key(&mut local, true), (None, true));
+        assert_eq!(key(&mut local, false), (None, true));
+
+        local.gesture.set_hands_free_enabled(true);
+        for pressed in [true, false, true, false, true] {
+            key(&mut local, pressed);
+        }
+        assert!(local.gesture.is_awaiting_release());
+        sweep(&mut local, chord, &state.armed, |_| false);
+        assert_eq!(key(&mut local, true), (None, true));
+        assert_eq!(key(&mut local, false), (None, true));
+        assert_eq!(key(&mut local, true), (Some(Ptt::Down), true));
+    }
+
+    #[test]
+    fn missed_key_up_costs_one_press_at_most() {
+        let chord = Chord::parse("f8").unwrap();
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        local.swallowed[chord.vk as usize] = true;
+        local.down[chord.vk as usize] = true;
+        sweep(&mut local, chord, &armed, |_| false);
+        let mut key = |pressed| keyboard_transition(&mut local, chord, &armed, chord.vk, pressed, |_| false);
+        assert_eq!(key(true), (None, true));
+        assert_eq!(key(false), (None, true));
+        assert_eq!(key(true), (Some(Ptt::Down), true));
+
+        // A button does not repeat, so its next press works at once, and the release
+        // of a press that passed through is never swallowed.
+        let chord = Chord::parse("ctrl+mouse5").unwrap();
+        let mut local = HookLocal::default();
+        local.swallowed[chord.vk as usize] = true;
+        assert!(!mouse_should_swallow(&mut local, chord, chord.vk, true, None));
+        assert!(!mouse_should_swallow(&mut local, chord, chord.vk, false, None));
+    }
+
+    #[test]
+    fn held_escape_stays_swallowed_across_sweep_and_session_end() {
+        let chord = Chord::parse("rightctrl").unwrap();
+        let (state, _rx) = test_state(chord);
+        let mut local = HookLocal::default();
+        keyboard_transition(&mut local, chord, &state.armed, chord.vk, true, |_| true);
+        assert_eq!(local.gesture.on_escape(true), (Some(GestureAction::Cancel), true));
+        sweep(&mut local, chord, &state.armed, |key| key == chord.vk);
+        state.reset_gen.fetch_add(1, Ordering::AcqRel);
+        sync_local(&mut local, &state, |key| key == chord.vk);
+        assert_eq!(local.gesture.on_escape(true), (None, true));
+        assert_eq!(local.gesture.on_escape(false), (None, true));
+        assert_eq!(local.gesture.on_escape(true), (None, false));
+    }
+
+    #[test]
+    fn missed_release_of_a_passed_through_key_ends_the_hold() {
+        let chord = Chord::parse("rightctrl").unwrap();
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        assert_eq!(keyboard_transition(&mut local, chord, &armed, chord.vk, true, |_| false), (Some(Ptt::Down), false));
+        // Not seen down yet: the press is still on its way to Windows.
+        assert_eq!(sweep(&mut local, chord, &armed, |_| false), None);
+        assert_eq!(sweep(&mut local, chord, &armed, |_| true), None);
+        assert!(matches!(sweep(&mut local, chord, &armed, |_| false), Some(Ptt::Up(_))));
+        assert!(!armed.load(Ordering::Acquire));
+        assert_eq!(sweep(&mut local, chord, &armed, |_| false), None);
+
+        // A swallowed key always reads as up and must not end its own hold.
+        let chord = Chord::parse("f8").unwrap();
+        let mut local = HookLocal::default();
+        keyboard_transition(&mut local, chord, &armed, chord.vk, true, |_| false);
+        for down in [false, true, false] {
+            assert_eq!(sweep(&mut local, chord, &armed, |_| down), None);
+        }
+        assert!(local.gesture.is_holding());
+    }
+
+    #[test]
+    fn alt_and_win_chords_need_a_menu_mask() {
+        for name in ["rightalt", "leftalt", "leftwin", "rightwin", "ctrl+alt+d", "win+f9", "alt+mouse5"] {
+            assert!(needs_menu_mask(Chord::parse(name).unwrap()), "{name}");
+        }
+        for name in ["rightctrl", "f8", "ctrl+shift+d", "mouse5"] {
+            assert!(!needs_menu_mask(Chord::parse(name).unwrap()), "{name}");
+        }
+    }
+
+    #[test]
+    fn menu_mask_is_sent_once_after_the_key_is_down_and_repeats_do_not_follow_it() {
+        let chord = Chord::parse("rightalt").unwrap();
+        let armed = AtomicBool::new(false);
+        let mut local = HookLocal::default();
+        let key = |local: &mut HookLocal, pressed| {
+            keyboard_transition(local, chord, &armed, chord.vk, pressed, |_| false)
+        };
+        assert_eq!(key(&mut local, true), (Some(Ptt::Down), false));
+        assert!(!take_menu_mask(&mut local, |_| false));
+        assert!(take_menu_mask(&mut local, |key| key == VK_RMENU));
+        assert!(!take_menu_mask(&mut local, |_| true));
+        assert_eq!(key(&mut local, true), (None, true));
+        assert!(matches!(key(&mut local, false), (Some(Ptt::Up(_)), false)));
+        // Released before the mask could be sent: too late to help, so drop it.
+        assert_eq!(key(&mut local, true), (Some(Ptt::Down), false));
+        key(&mut local, false);
+        assert!(!take_menu_mask(&mut local, |_| false));
+        assert!(!local.menu_mask);
     }
 }

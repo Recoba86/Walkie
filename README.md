@@ -73,10 +73,10 @@ xattr -cr /Applications/Walkie.app
 
 به‌صورت پیش‌فرض **کاملاً خاموش** است و موتور آفلاین <code dir="ltr">Clean</code> بدون اینترنت نیم‌فاصله‌ها و اصطلاحات فنی (<code dir="ltr">GitHub</code>، <code dir="ltr">Opus</code>، <code dir="ltr">PR</code> و…) را اصلاح می‌کند.
 
-- **اتصال و بازنویسی (<code dir="ltr">AI & Translate → Provider & Polish</code>):** آدرس سرویس (OpenAI-compatible یا Ollama)، مدل و مهلت زمانی دلخواه (<code dir="ltr">Timeout: 1–60 s</code>) را تنظیم و با **Test Connection** بررسی کنید. کلید API به‌صورت جداگانه برای هر سرویس و آدرس در فایل امن (<code dir="ltr">0600</code>) خارج از <code dir="ltr">config.json</code> ذخیره می‌شود. وقتی AI Polish روشن است، مدل مستقیماً اصطلاحات فنی انگلیسی را لاتین می‌کند و پک‌های ثابت فقط برای حالت آفلاین یا پشتیبان (خطا یا Timeout) به کار می‌روند.
+- **اتصال و بازنویسی (<code dir="ltr">AI & Translate → Provider & Polish</code>):** آدرس سرویس (OpenAI-compatible یا Ollama)، مدل و مهلت زمانی دلخواه (<code dir="ltr">Timeout: 1–60 s</code>) را تنظیم و با **Test Connection** بررسی کنید. کلید API به‌صورت جداگانه برای هر سرویس و آدرس خارج از <code dir="ltr">config.json</code> (در مک فایل امن <code dir="ltr">0600</code> و در ویندوز <code dir="ltr">Credential Manager</code>) ذخیره می‌شود. وقتی AI Polish روشن است، مدل مستقیماً اصطلاحات فنی انگلیسی را لاتین می‌کند و پک‌های ثابت فقط برای حالت آفلاین یا پشتیبان (خطا یا Timeout) به کار می‌روند.
 - **گزارش سرعت و وضعیت (<code dir="ltr">AI & Translate → Activity</code>):** نمایش میانگین زمان پاسخ، نرخ موفقیت، تعداد Timeout/خطا، پیشنهاد هوشمند Timeout و فهرست ۱۰۰ درخواست اخیر (فقط متادیتا — بدون ذخیرهٔ متن گفتاری یا کلید API).
 - **ترجمهٔ زنده (<code dir="ltr">AI & Translate → Translation</code>):** مستقل از بازنویسی عادی است. پس از فعال‌سازی و **Save Profiles**، در مک <code dir="ltr">Fn+B</code> و در ویندوز <code dir="ltr">Ctrl+Alt+B</code> بزنید تا بین <code dir="ltr">DICT</code> (دیکتهٔ عادی) و پروفایل‌های <code dir="ltr">EN</code>، <code dir="ltr">PRO</code>، <code dir="ltr">DEV</code>، <code dir="ltr">AI</code>، <code dir="ltr">S</code> یا پروفایل‌های سفارشی (<code dir="ltr">C1</code>) جابه‌جا شوید. سپس مثل همیشه کلید دیکته (<code dir="ltr">Fn</code>) را نگه دارید؛ فقط متن برای اصلاح و ترجمه فرستاده می‌شود (نه صدا) و نتیجهٔ نهایی تایپ می‌شود.
-- **ایمنی و بازیابی:** با <code dir="ltr">Esc</code> درج متن لغو می‌شود؛ در فیلدهای رمز/محافظت‌شده متنی ارسال یا در تاریخچه ذخیره نمی‌شود. در صورت خطای سرویس، تا ۶۰ ثانیه می‌توانید از منوی برنامه **Retry Translation** را بزنید یا نتیجه را از **History** کپی کنید.
+- **ایمنی و بازیابی:** با <code dir="ltr">Esc</code> درج متن لغو می‌شود، حتی وقتی پاسخ AI هنوز در راه است؛ در فیلدهای رمز/محافظت‌شده متنی ارسال یا در تاریخچه ذخیره نمی‌شود. در ویندوز فقط فیلدهای رمز استاندارد Win32 تشخیص داده می‌شوند، نه فیلد رمز داخل مرورگرها و برنامه‌های Electron. در صورت خطای سرویس، تا ۶۰ ثانیه می‌توانید از منوی برنامه **Retry Translation** را بزنید یا نتیجه را از **History** کپی کنید.
 
 </details>
 
@@ -84,10 +84,10 @@ xattr -cr /Applications/Walkie.app
 <summary><strong>میانبرها، خط فرمان و مسیر تنظیمات</strong></summary>
 
 - **تاریخچه:** روشن کردن ذخیره‌سازی فقط روی دیکته‌های بعدی اثر دارد. متن‌های موقت قبلی روی دیسک نوشته نمی‌شوند.
-- **متن هوشمند:** در تب **Smart Text** با **Add rule** جایگزینی واژه و با **Add snippet** میانبر صوتی بسازید.
+- **متن هوشمند:** در تب **Smart Text** جایگزینی واژه (**Add rule**) و میانبر صوتی (**Add snippet**) بسازید. متن میانبر دقیقاً همان‌طور که نوشته‌اید، با خط‌های جدید، تایپ می‌شود.
 - **به‌روزرسانی مدل‌های گفتار (<code dir="ltr">Settings → Check Model Updates</code>):** بررسی و آپدیت یک‌کلیکی مدل‌های <code dir="ltr">tinyasr</code> از GitHub همراه با راستی‌آزمایی هش و لود فوری بدون ری‌استارت، و مدل جدید فارسی نسخهٔ ۲ (<code dir="ltr">fa.tzf</code>).
 
-- **میانبرهای پشتیبانی‌شده (مک و ویندوز):** هر کلید تکی کیبورد (<code dir="ltr">Fn</code>، <code dir="ltr">RightCtrl</code>، <code dir="ltr">RightOpt</code>، <code dir="ltr">PgUp/PgDn</code>، <code dir="ltr">F1–F24</code> و…)، میانبرهای ترکیبی با Modifier و دکمه‌های جانبی ماوس (<code dir="ltr">Mouse3–Mouse5</code>). کلید <code dir="ltr">Esc</code> ضبط را لغو می‌کند.
+- **میانبرهای پشتیبانی‌شده (مک و ویندوز):** هر کلید تکی کیبورد (<code dir="ltr">Fn</code>، <code dir="ltr">RightCtrl</code>، <code dir="ltr">RightOpt</code>، <code dir="ltr">PgUp/PgDn</code>، <code dir="ltr">F1–F20</code> در مک و <code dir="ltr">F1–F24</code> در ویندوز و…)، میانبرهای ترکیبی با Modifier و دکمه‌های جانبی ماوس (<code dir="ltr">Mouse3–Mouse5</code>). کلید <code dir="ltr">Esc</code> ضبط را لغو می‌کند.
 - **خط فرمان:** برای مشاهدهٔ فلگ‌های اختیاری دستور <code dir="ltr">Walkie --help</code> را اجرا کنید.
 - **مسیر تنظیمات و مدل‌ها:**
   - ویندوز: <code dir="ltr">%APPDATA%\Walkie</code>
@@ -108,7 +108,7 @@ xattr -cr /Applications/Walkie.app
 bash tools/fetch-models.sh
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
 cargo test --release --lib
-VERSION=v0.3.3 bash tools/bundle-macos.sh
+bash tools/bundle-macos.sh
 ```
 
 </div>

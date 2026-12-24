@@ -23,6 +23,8 @@ pub mod ai_polish;
 pub mod app;
 pub mod capture;
 pub mod config;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod dictation;
 pub mod engine;
 pub mod gesture;
 pub mod history;

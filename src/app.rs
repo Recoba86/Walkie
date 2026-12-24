@@ -132,6 +132,8 @@ pub enum Cmd {
     SetTheme(ThemeMode),
     SetActiveIconColor(String),
     SetMicrophone(Option<String>),
+    /// List the input devices again: one may have been plugged in since launch.
+    RefreshDevices,
     SetShortcutAndDevice {
         chord: String,
         device: Option<String>,
@@ -244,10 +246,13 @@ pub enum Event {
         got: u64,
         bytes_total: u64,
     },
-    /// Completion of applying verified model updates.
-    ModelsUpdated(Result<Vec<String>, String>),
+    /// Verified model updates ended: the files that were replaced (also when a
+    /// later one failed), and the failure.
+    ModelsUpdated { files: Vec<String>, error: Option<String> },
     /// Result of an interactive "Test Connection" check for Custom AI Polish.
     AiTested(Result<String, String>),
+    /// AI Polish answered for the dictation with this id.
+    Polished(u64, Result<String, String>),
     Translated(u64, Result<String, String>),
     ExpireTranslation(u64),
     DevicesLoaded(Vec<String>),

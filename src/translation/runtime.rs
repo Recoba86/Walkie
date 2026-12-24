@@ -4,6 +4,7 @@ use crate::ai_polish::{self, AiPolishConfig};
 use crate::app::Event;
 use crate::config::{self, Config};
 use crate::history::HistoryStore;
+use crate::langs;
 #[cfg(target_os = "macos")]
 use crate::platform::macos::{inject, tray};
 #[cfg(windows)]
@@ -148,12 +149,38 @@ fn retry_allowed(
         && cfg.translation.profiles.contains(profile)
 }
 
+/// Words that were spoken but could not be typed stay available in History, unless
+/// they were meant for a protected field.
+#[allow(clippy::too_many_arguments)]
+fn keep_undelivered(
+    history: &mut HistoryStore,
+    cfg: &Config,
+    target: &inject::Target,
+    source: &str,
+    text: &str,
+    lang: String,
+    held_ms: f64,
+    reason: &str,
+) {
+    if text.trim().is_empty() || !target.allows_history() {
+        return;
+    }
+    let words = text.split_whitespace().count();
+    let style = cfg.styles.get(target.category);
+    history.record(
+        target.app_name.clone(), target.category, lang, style, source, text.to_owned(), words,
+        held_ms / 1000.0, 0.0, false, reason.to_owned(),
+    );
+}
+
 struct Job {
     target: inject::Target,
     utterance: Utterance,
     profile: Profile,
     provider: AiPolishConfig,
     started: Instant,
+    /// The source text is already in History from an earlier failed attempt.
+    kept: bool,
 }
 
 #[derive(Default)]
@@ -190,42 +217,59 @@ impl Pipeline {
         utterance: Utterance,
         target: inject::Target,
         cfg: &Config,
+        history: &mut HistoryStore,
         tx: &Sender<Event>,
         dry: bool,
     ) -> Result<(), String> {
         if dry {
             return Err("Dry run — translation not sent".into());
         }
-        if utterance.end != End::Released || utterance.text.trim().is_empty() {
-            return Err("No complete dictation to translate".into());
-        }
-        if selection.revision
-            != super::BINDINGS
-                .read()
-                .unwrap_or_else(|err| err.into_inner())
-                .0
-        {
-            return Err("Translation shortcuts changed — try again".into());
-        }
-        let profile = cfg
-            .translation
-            .profiles
-            .get(selection.index)
-            .filter(|profile| cfg.translation.enabled && profile.enabled)
-            .ok_or("Translation profile is no longer enabled")?
-            .clone();
+        let spoken = |history: &mut HistoryStore, utterance: &Utterance, target: &inject::Target, error: &str| {
+            // After `Esc` nothing is kept, exactly like a cancelled dictation.
+            if selection.session.check().is_ok() {
+                let lang = langs::label(&utterance.lang).to_owned();
+                keep_undelivered(history, cfg, target, &utterance.text, &utterance.text, lang, utterance.held_ms, error);
+            }
+        };
+        let profile = match Self::admit(selection, &utterance, cfg) {
+            Ok(profile) => profile,
+            Err(error) => {
+                spoken(history, &utterance, &target, &error);
+                return Err(error);
+            }
+        };
         let job = Job {
             target,
             utterance,
             profile,
             provider: cfg.ai_polish.clone(),
             started: Instant::now(),
+            kept: false,
         };
-        Self::dispatch(selection.session, &job, cfg, tx)?;
+        if let Err(error) = Self::dispatch(selection.session, &job, cfg, tx) {
+            spoken(history, &job.utterance, &job.target, &error);
+            return Err(error);
+        }
         self.generation = selection.session.0;
         self.pending = Some(job);
         tray::set_active(true);
         Ok(())
+    }
+
+    /// The profile to translate with, if this recording may be translated at all.
+    fn admit(selection: super::Selection, utterance: &Utterance, cfg: &Config) -> Result<Profile, String> {
+        if utterance.end != End::Released || utterance.text.trim().is_empty() {
+            return Err("No complete dictation to translate".into());
+        }
+        if selection.revision != revision() {
+            return Err("Translation shortcuts changed — try again".into());
+        }
+        cfg.translation
+            .profiles
+            .get(selection.index)
+            .filter(|profile| cfg.translation.enabled && profile.enabled)
+            .cloned()
+            .ok_or_else(|| "Translation profile is no longer enabled".into())
     }
 
     pub fn retry(&mut self, cfg: &Config, tx: &Sender<Event>) -> Result<(), String> {
@@ -315,6 +359,14 @@ impl Pipeline {
         let text = match result {
             Ok(text) => text,
             Err(error) => {
+                let source = &job.utterance;
+                if !job.kept {
+                    keep_undelivered(
+                        history, cfg, &job.target, &source.text, &source.text,
+                        langs::label(&source.lang).into(), source.held_ms, &format!("Not translated: {error}"),
+                    );
+                    job.kept = true;
+                }
                 let sender = tx.clone();
                 job.started = Instant::now();
                 self.retry = Some(job);
@@ -330,6 +382,13 @@ impl Pipeline {
         };
         if let Err(error) = inject::validate_for_send(&job.target, 0).and_then(|_| session.check())
         {
+            if session.check().is_err() {
+                return Some(Err(error));
+            }
+            keep_undelivered(
+                history, cfg, &job.target, &job.utterance.text, &text,
+                job.profile.target, job.utterance.held_ms, &error,
+            );
             return Some(Err(error));
         }
         job.target.translation = Some(session);

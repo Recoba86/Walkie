@@ -21,21 +21,31 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DT_CALCRECT, DT_EDITCONTROL,
+    DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW, FW_NORMAL, GetDC, GetMonitorInfoW,
+    HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromRect, OUT_TT_PRECIS, ReleaseDC, SelectObject,
+};
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics, HTCAPTION,
     IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
-    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
 };
 
 use crate::ai_polish::{
@@ -70,6 +80,7 @@ const WIN_SHORTCUT_PRESETS: &[(&str, &str)] = &[
     ("RightCtrl", "rightctrl"),
     ("RightAlt", "rightalt"),
     ("F9", "f9"),
+    ("PageDown", "pagedown"),
     ("Mouse4", "mouse4"),
     ("Mouse5", "mouse5"),
 ];
@@ -85,6 +96,8 @@ const PAD_X: i32 = 20;
 const CONTENT_Y: i32 = HEADER_H + 14; // 72
 const CONTENT_W: i32 = CARD_W - PAD_X * 2; // 920
 const CONTENT_H: i32 = CARD_H - CONTENT_Y - 18; // 566
+/// Top of the custom vocabulary list, below `CONTENT_Y`.
+const VOCAB_LIST_Y: i32 = 312;
 
 // ---------------------------------------------------------------------------
 // Adaptive Walkie Signal Palette (Light & Dark, COLORREF 0x00BBGGRR)
@@ -367,6 +380,11 @@ pub fn update(change: impl FnOnce(&mut View)) {
     }
 }
 
+/// The AI Polish timeout as the window shows it now.
+pub fn polish_timeout_secs() -> u64 {
+    lock_view().ai_polish.effective_timeout_secs()
+}
+
 pub fn add_log(row: LogRow) {
     update(move |view| {
         view.log.push(row);
@@ -626,7 +644,9 @@ enum Kind {
 struct Model {
     tx: Sender<Event>,
     dpi: i32,
+    // `fonts` stands before `families` so that it is freed first.
     fonts: Fonts,
+    families: Families,
     page: Page,
     smart_subtab: usize,
     ai_subtab: usize,
@@ -642,6 +662,10 @@ struct Model {
     tracking: bool,
     // Inline editing & profile draft state
     focus: Option<EditField>,
+    /// First half of an emoji: it arrives as two `WM_CHAR`s.
+    high_surrogate: Option<u16>,
+    /// When a rule was last removed, to tell a double-click from a second click.
+    last_remove: Option<Instant>,
     capture_target: Option<CaptureTarget>,
     chord_draft: String,
     chord_loaded: Option<String>,
@@ -664,7 +688,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn screen_dpi() -> i32 {
-    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSY, ReleaseDC};
+    use windows_sys::Win32::Graphics::Gdi::{GetDeviceCaps, LOGPIXELSY};
     let hdc = unsafe { GetDC(std::ptr::null_mut()) };
     if hdc.is_null() {
         return 96;
@@ -672,6 +696,25 @@ fn screen_dpi() -> i32 {
     let dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) };
     unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
     if dpi <= 0 { 96 } else { dpi }
+}
+
+/// The part of a monitor that the taskbar leaves free.
+fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcWork)
+}
+
+/// The largest scale, up to `dpi`, at which the whole card fits the work area.
+fn fit_dpi(dpi: i32, work: &RECT) -> i32 {
+    dpi.min((work.right - work.left) * 96 / CARD_W).min((work.bottom - work.top) * 96 / CARD_H).max(48)
+}
+
+/// Where a new window goes: centred, a little above the middle when there is room.
+fn start_position(work: &RECT, width: i32, height: i32) -> (i32, i32) {
+    let spare = work.bottom - work.top - height;
+    let top = if spare < 0 { spare / 2 } else { spare / 3 };
+    (work.left + (work.right - work.left - width) / 2, work.top + top)
 }
 
 fn px(value: i32, dpi: i32) -> i32 {
@@ -737,6 +780,11 @@ fn active_history_id(m: &Model, filtered: &[&HistoryEntry]) -> Option<u64> {
 // Hit-Test Zones (1:1 with Painting)
 // ---------------------------------------------------------------------------
 
+/// How far a list of `rows` that starts `top` below `CONTENT_Y` can scroll.
+fn list_max_scroll(rows: usize, row_h: i32, top: i32) -> i32 {
+    (rows as i32 * row_h - (CONTENT_H - top)).max(0)
+}
+
 fn max_scroll_for(m: &Model, view: &View) -> i32 {
     match m.page {
         Page::History => {
@@ -751,9 +799,7 @@ fn max_scroll_for(m: &Model, view: &View) -> i32 {
             (content - viewport).max(0)
         }
         Page::Smart if m.smart_subtab == 1 => {
-            let content = view.custom_vocab.len() as i32 * 40;
-            let viewport = (CONTENT_Y + CONTENT_H) - (CONTENT_Y + 292);
-            (content - viewport).max(0)
+            list_max_scroll(view.custom_vocab.len(), 40, VOCAB_LIST_Y)
         }
         Page::Smart if m.smart_subtab == 2 => {
             let content = view.snippets.len() as i32 * 44;
@@ -900,7 +946,7 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                         ));
                     }
                     out.push((Zone::AddRule(SmartRule::Vocabulary), rect(dpi, x0 + pw - 106, sy + 236, x0 + pw, sy + 264)));
-                    let list_top = sy + 268;
+                    let list_top = y0 + VOCAB_LIST_Y;
                     let list_bot = y0 + ph;
                     for i in 0..view.custom_vocab.len() {
                         let ry = list_top - m.scroll_vocab + (i as i32) * 40;
@@ -1005,7 +1051,9 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                 );
                 if !downloading {
                     if !installed {
-                        out.push((Zone::DownloadPack(i), btn));
+                        if !pack_download_busy(view) {
+                            out.push((Zone::DownloadPack(i), btn));
+                        }
                     } else if removable {
                         out.push((Zone::RemovePack(i), btn));
                     }
@@ -1087,7 +1135,14 @@ pub fn spawn(tx: Sender<Event>, start_hidden: bool) -> Result<Home, String> {
 }
 
 fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String>>) {
-    let dpi = screen_dpi();
+    let work = work_area(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })
+        .unwrap_or_else(|| RECT {
+            left: 0,
+            top: 0,
+            right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+            bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+        });
+    let dpi = fit_dpi(screen_dpi(), &work);
     let Some(families) = Families::new() else {
         let _ = ready.send(Err(String::from("GDI+ is not available, so the window cannot draw")));
         return;
@@ -1112,8 +1167,7 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
 
         let width = px(W, dpi);
         let height = px(H, dpi);
-        let x = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2).max(0);
-        let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 3).max(8);
+        let (x, y) = start_position(&work, width, height);
         let title = wide("Walkie");
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW | WS_EX_LAYERED,
@@ -1139,6 +1193,7 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
             tx,
             dpi,
             fonts: Fonts::new(&families, dpi),
+            families,
             page: Page::Studio,
             smart_subtab: 0,
             ai_subtab: 0,
@@ -1153,6 +1208,8 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
             pressed: None,
             tracking: false,
             focus: None,
+            high_surrogate: None,
+            last_remove: None,
             capture_target: None,
             chord_draft: String::new(),
             chord_loaded: None,
@@ -1194,7 +1251,6 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
             DispatchMessageW(&msg);
         }
     }
-    drop(families);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1234,23 +1290,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_HOME_REFRESH => {
             if !raw.is_null() {
                 let m = unsafe { &mut *raw };
-                let limit = {
-                    let view = lock_view();
-                    sync_model_from_view(m, &view);
-                    max_scroll_for(m, &view)
-                };
-                match m.page {
-                    Page::History => m.scroll_history = m.scroll_history.clamp(0, limit),
-                    Page::Languages => m.scroll_langs = m.scroll_langs.clamp(0, limit),
-                    Page::Smart if m.smart_subtab == 1 => m.scroll_vocab = m.scroll_vocab.clamp(0, limit),
-                    Page::Smart if m.smart_subtab == 2 => {
-                        m.scroll_snippets = m.scroll_snippets.clamp(0, limit);
-                    }
-                    Page::Ai if m.ai_subtab == 2 => {
-                        m.scroll_ai_activity = m.scroll_ai_activity.clamp(0, limit);
-                    }
-                    _ => {}
-                }
+                let view = lock_view();
+                sync_model_from_view(m, &view);
+                clamp_scroll(m, &view);
             }
             unsafe { redraw(hwnd) };
             0
@@ -1295,10 +1337,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN => {
             if !raw.is_null() {
-                let m = unsafe { &mut *raw };
                 let vk = wparam as u32;
+                let down = |key: i32| unsafe { GetKeyState(key) } < 0;
+                // Ctrl+V (AltGr counts as Ctrl+Alt) or Shift+Insert. The clipboard is
+                // read before the model is borrowed: its owner may answer slowly.
+                let paste = (vk == 0x56 && down(0x11) && !down(0x12)) || (vk == 0x2D && down(0x10));
+                let pasted = if paste && unsafe { (*raw).focus.is_some() } { clipboard_text(hwnd) } else { None };
+                let m = unsafe { &mut *raw };
                 if let Some(field) = m.focus {
                     let changed = match vk {
+                        _ if paste => pasted.is_some_and(|text| type_into_field(m, field, &text)),
                         0x1B => { m.focus = None; true } // VK_ESCAPE
                         0x0D => { // VK_RETURN
                             if field == EditField::SetChord {
@@ -1331,22 +1379,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if !raw.is_null() {
                 let m = unsafe { &mut *raw };
                 if let Some(field) = m.focus
-                    && let Some(ch) = char::from_u32(wparam as u32)
+                    && let Some(ch) = pair_utf16(&mut m.high_surrogate, wparam as u16)
                     && !ch.is_control()
+                    && type_into_field(m, field, ch.encode_utf8(&mut [0; 4]))
                 {
-                    let max_len = match field {
-                        EditField::ProfInstruction => 600,
-                        _ => 64,
-                    };
-                    if let Some(target) = active_field_mut(m, field)
-                        && target.chars().count() < max_len
-                    {
-                        target.push(ch);
-                        if field != EditField::SetChord {
-                            profile_edited(m);
-                        }
-                        unsafe { redraw(hwnd) };
-                    }
+                    unsafe { redraw(hwnd) };
+                }
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            if !raw.is_null() && lparam != 0 {
+                let suggested = unsafe { *(lparam as *const RECT) };
+                let asked = (wparam & 0xffff) as i32;
+                let monitor = unsafe { MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST) };
+                let dpi = work_area(monitor).map_or(asked, |work| fit_dpi(asked, &work));
+                {
+                    let m = unsafe { &mut *raw };
+                    m.fonts = Fonts::new(&m.families, dpi);
+                    m.dpi = dpi;
+                }
+                // The suggested place; the size differs from it only when the scale is
+                // capped, and then the window keeps the same centre line.
+                let width = px(W, dpi);
+                let left = suggested.left + (suggested.right - suggested.left - width) / 2;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        left,
+                        suggested.top,
+                        width,
+                        px(H, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    redraw(hwnd);
                 }
             }
             0
@@ -1553,7 +1620,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_DESTROY => {
-            unsafe { settings::cancel_chord_capture() };
+            unsafe { settings::cancel_chord_capture(hwnd) };
             HWND_SLOT.store(0, Ordering::Relaxed);
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -1580,6 +1647,19 @@ fn point_of(lparam: LPARAM) -> POINT {
 fn scroll_next(current: i32, wheel_delta: i32, limit: i32) -> i32 {
     const WHEEL_STEP_DIP: i32 = 56;
     (current - wheel_delta * WHEEL_STEP_DIP / 120).clamp(0, limit)
+}
+
+/// A list that got shorter must not stay scrolled past its end.
+fn clamp_scroll(m: &mut Model, view: &View) {
+    let limit = max_scroll_for(m, view);
+    match m.page {
+        Page::History => m.scroll_history = m.scroll_history.clamp(0, limit),
+        Page::Languages => m.scroll_langs = m.scroll_langs.clamp(0, limit),
+        Page::Smart if m.smart_subtab == 1 => m.scroll_vocab = m.scroll_vocab.clamp(0, limit),
+        Page::Smart if m.smart_subtab == 2 => m.scroll_snippets = m.scroll_snippets.clamp(0, limit),
+        Page::Ai if m.ai_subtab == 2 => m.scroll_ai_activity = m.scroll_ai_activity.clamp(0, limit),
+        _ => {}
+    }
 }
 
 fn sync_model_from_view(m: &mut Model, view: &View) {
@@ -1633,6 +1713,73 @@ fn active_field_mut(m: &mut Model, field: EditField) -> Option<&mut String> {
     }
 }
 
+/// Join the UTF-16 units that `WM_CHAR` delivers one at a time.
+fn pair_utf16(pending: &mut Option<u16>, unit: u16) -> Option<char> {
+    let high = pending.take();
+    match unit {
+        0xD800..=0xDBFF => {
+            *pending = Some(unit);
+            None
+        }
+        0xDC00..=0xDFFF => char::decode_utf16([high?, unit]).next()?.ok(),
+        _ => char::from_u32(u32::from(unit)),
+    }
+}
+
+/// Append typed or pasted text, up to `max_len` characters. A single-line field
+/// turns line breaks into spaces. Returns whether anything was added.
+fn append_text(target: &mut String, text: &str, multiline: bool, max_len: usize) -> bool {
+    let room = max_len.saturating_sub(target.chars().count());
+    let before = target.len();
+    let text = text.replace("\r\n", "\n");
+    let text = if multiline { text.as_str() } else { text.trim_end_matches(['\n', '\r']) };
+    target.extend(
+        text.chars()
+            .filter_map(|ch| match ch {
+                '\n' | '\r' if multiline => Some('\n'),
+                '\n' | '\r' | '\t' => Some(' '),
+                _ if ch.is_control() => None,
+                _ => Some(ch),
+            })
+            .take(room),
+    );
+    target.len() != before
+}
+
+fn type_into_field(m: &mut Model, field: EditField, text: &str) -> bool {
+    let (multiline, max_len) = match field {
+        EditField::ProfInstruction => (true, 600),
+        _ => (false, 64),
+    };
+    let changed = active_field_mut(m, field).is_some_and(|target| append_text(target, text, multiline, max_len));
+    if changed && field != EditField::SetChord {
+        profile_edited(m);
+    }
+    changed
+}
+
+/// The text on the clipboard; no field takes more than its first few thousand units.
+fn clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT as u32);
+        let data = if handle.is_null() { std::ptr::null() } else { GlobalLock(handle) as *const u16 };
+        let text = if data.is_null() {
+            None
+        } else {
+            let units = std::slice::from_raw_parts(data, (GlobalSize(handle) / 2).min(4096));
+            let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]);
+            GlobalUnlock(handle);
+            Some(text)
+        };
+        CloseClipboard();
+        text
+    }
+}
+
 fn start_inline_capture(m: &mut Model, target: CaptureTarget) {
     if m.capture_target == Some(target) {
         cancel_inline_capture(m);
@@ -1673,7 +1820,7 @@ fn start_inline_capture(m: &mut Model, target: CaptureTarget) {
 
 fn cancel_inline_capture(m: &mut Model) {
     if let Some(prev) = m.capture_target.take() {
-        unsafe { settings::cancel_chord_capture() };
+        unsafe { settings::cancel_chord_capture(HWND_SLOT.load(Ordering::Relaxed) as HWND) };
         match prev {
             CaptureTarget::HoldToTalk => {
                 m.chord_hint = Some(String::from("Recording cancelled."));
@@ -1687,7 +1834,7 @@ fn cancel_inline_capture(m: &mut Model) {
 }
 
 fn finish_inline_capture(m: &mut Model) {
-    let result = unsafe { settings::finish_chord_capture() };
+    let result = unsafe { settings::finish_chord_capture(HWND_SLOT.load(Ordering::Relaxed) as HWND) };
     let Some(target) = m.capture_target.take() else {
         return;
     };
@@ -1728,14 +1875,14 @@ fn finish_inline_capture(m: &mut Model) {
                 }
             }
         }
-        Some(Captured::Cancelled) => match target {
+        // `None`: a dialog took the recorder over.
+        Some(Captured::Cancelled) | None => match target {
             CaptureTarget::HoldToTalk => m.chord_hint = Some(String::from("Shortcut unchanged.")),
             CaptureTarget::ProfCycle | CaptureTarget::ProfDirect => {
                 m.prof_status = String::from("Shortcut unchanged.");
                 m.prof_status_ok = None;
             }
         },
-        None => {}
     }
 }
 
@@ -1771,6 +1918,106 @@ fn rgb_cr((r, g, b): (u8, u8, u8)) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
 }
 
+/// The command for a control whose new value depends on the one shown now. The
+/// view takes that value at once: the core loop may be busy for as long as a
+/// dictation lasts, and the next click must build on this one. The view the core
+/// publishes afterwards replaces it, so a failed change does not stay on screen.
+fn view_command(view: &mut View, zone: Zone) -> Option<Cmd> {
+    match zone {
+        Zone::HandsFree => {
+            view.hands_free = !view.hands_free;
+            return Some(Cmd::SetHandsFree(view.hands_free));
+        }
+        Zone::Latinize => {
+            view.latinize_english_terms = !view.latinize_english_terms;
+            return Some(Cmd::SetLatinize(view.latinize_english_terms));
+        }
+        Zone::SoundCues => {
+            view.sound_cues = !view.sound_cues;
+            return Some(Cmd::SetSoundCues(view.sound_cues));
+        }
+        Zone::HistoryPersist | Zone::HistoryRaw => {
+            if zone == Zone::HistoryPersist {
+                view.history_enabled = !view.history_enabled;
+            } else {
+                view.store_raw_text = !view.store_raw_text;
+            }
+            return Some(Cmd::SetHistoryPolicy {
+                enabled: view.history_enabled,
+                store_raw: view.store_raw_text,
+                retention_days: view.retention_days,
+            });
+        }
+        Zone::RemoveVocab(idx) => {
+            if idx >= view.custom_vocab.len() {
+                return None;
+            }
+            view.custom_vocab.remove(idx);
+            return Some(Cmd::RemoveVocab(idx));
+        }
+        Zone::RemoveSnippet(idx) => {
+            if idx >= view.snippets.len() {
+                return None;
+            }
+            view.snippets.remove(idx);
+            return Some(Cmd::RemoveSnippet(idx));
+        }
+        Zone::CycleLangMode => {
+            let next = match view.lang_mode.to_ascii_lowercase().as_str() {
+                "auto" => "fa",
+                "fa" => "en",
+                "en" => "ar",
+                "ar" => "ru",
+                "ru" => "zh-Hans",
+                "zh" | "zh-hans" => "es",
+                "es" => "fr",
+                "fr" => "de",
+                "de" => "tr",
+                _ => "auto",
+            };
+            view.lang_mode = next.to_owned();
+            return Some(Cmd::SetLangMode(next.to_owned()));
+        }
+        Zone::SetMicCycle => {
+            // Not listed yet, or nothing is plugged in: keep the saved microphone.
+            if view.devices.is_empty() {
+                return None;
+            }
+            let mut choices: Vec<Option<String>> = vec![None];
+            choices.extend(view.devices.iter().cloned().map(Some));
+            let pos = choices.iter().position(|d| *d == view.device).unwrap_or(0);
+            view.device = choices[(pos + 1) % choices.len()].clone();
+            return Some(Cmd::SetMicrophone(view.device.clone()));
+        }
+        Zone::AiToggle => view.ai_polish.enabled = !view.ai_polish.enabled,
+        Zone::AiEnhanceClean => view.ai_polish.enhance_clean = !view.ai_polish.enhance_clean,
+        Zone::AiTimeoutDown | Zone::AiTimeoutUp => {
+            let cur = view.ai_polish.effective_timeout_secs();
+            let next = step_timeout_secs(cur, zone == Zone::AiTimeoutUp);
+            if next == cur {
+                return None;
+            }
+            view.ai_polish.timeout_secs = next;
+        }
+        Zone::AiActivityApplySuggested => {
+            let rec = view.ai_activity_stats.recommended_timeout_secs?;
+            view.ai_polish.timeout_secs = rec.clamp(MIN_POLISH_TIMEOUT_SECS, MAX_POLISH_TIMEOUT_SECS);
+        }
+        _ => return None,
+    }
+    Some(Cmd::SaveAiPolish {
+        config: Box::new(view.ai_polish.clone()),
+        api_key_update: None,
+        clear_api_key: false,
+    })
+}
+
+/// A pack or model download is running, so the app would ignore another one. The
+/// language detector downloads on its own and blocks nothing.
+fn pack_download_busy(view: &View) -> bool {
+    view.model_updating || view.download.as_ref().is_some_and(|(file, _, _)| file != langs::DETECTOR)
+}
+
 fn act(m: &mut Model, zone: Zone) -> bool {
     if !matches!(zone, Zone::Edit(_)) {
         m.focus = None;
@@ -1787,6 +2034,9 @@ fn act(m: &mut Model, zone: Zone) -> bool {
     match zone {
         Zone::Close => return true,
         Zone::Tab(page) => {
+            if page == Page::Settings {
+                send(Cmd::RefreshDevices);
+            }
             m.page = page;
             let view = lock_view();
             sync_model_from_view(m, &view);
@@ -1810,11 +2060,16 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             }
         }
         Zone::OpenSettingsDlg => {
+            send(Cmd::RefreshDevices);
             m.page = Page::Settings;
             let view = lock_view();
             sync_model_from_view(m, &view);
         }
-        Zone::AiConfigure => send(Cmd::OpenAiSettings),
+        Zone::AiConfigure => {
+            if !settings::focus_open() {
+                send(Cmd::OpenAiSettings);
+            }
+        }
         Zone::Edit(field) => {
             let view = lock_view();
             sync_model_from_view(m, &view);
@@ -1823,17 +2078,36 @@ fn act(m: &mut Model, zone: Zone) -> bool {
         }
         Zone::CopyLast => send(Cmd::CopyLast),
         Zone::Live => send(Cmd::ToggleLive),
-        Zone::HandsFree => {
-            let cur = lock_view().hands_free;
-            send(Cmd::SetHandsFree(!cur));
+        Zone::HandsFree
+        | Zone::Latinize
+        | Zone::SoundCues
+        | Zone::HistoryPersist
+        | Zone::HistoryRaw
+        | Zone::AiToggle
+        | Zone::AiEnhanceClean
+        | Zone::AiTimeoutDown
+        | Zone::AiTimeoutUp
+        | Zone::AiActivityApplySuggested
+        | Zone::CycleLangMode
+        | Zone::SetMicCycle => {
+            let command = view_command(&mut lock_view(), zone);
+            if let Some(command) = command {
+                send(command);
+            }
         }
-        Zone::Latinize => {
-            let cur = lock_view().latinize_english_terms;
-            send(Cmd::SetLatinize(!cur));
-        }
-        Zone::SoundCues => {
-            let cur = lock_view().sound_cues;
-            send(Cmd::SetSoundCues(!cur));
+        Zone::RemoveVocab(_) | Zone::RemoveSnippet(_) => {
+            // The next rule moves under the pointer at once, and the second half of a
+            // double-click must not remove it as well.
+            let pause = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+            if m.last_remove.is_some_and(|at| at.elapsed() < pause) {
+                return false;
+            }
+            let mut view = lock_view();
+            if let Some(command) = view_command(&mut view, zone) {
+                send(command);
+                m.last_remove = Some(Instant::now());
+                clamp_scroll(m, &view);
+            }
         }
         Zone::Autostart => send(Cmd::ToggleAutostart),
         Zone::QuickStyle(idx) => {
@@ -1851,22 +2125,6 @@ fn act(m: &mut Model, zone: Zone) -> bool {
         Zone::HistoryClear => {
             m.selected_history_id = None;
             send(Cmd::ClearHistory);
-        }
-        Zone::HistoryPersist => {
-            let v = lock_view();
-            send(Cmd::SetHistoryPolicy {
-                enabled: !v.history_enabled,
-                store_raw: v.store_raw_text,
-                retention_days: v.retention_days,
-            });
-        }
-        Zone::HistoryRaw => {
-            let v = lock_view();
-            send(Cmd::SetHistoryPolicy {
-                enabled: v.history_enabled,
-                store_raw: !v.store_raw_text,
-                retention_days: v.retention_days,
-            });
         }
         Zone::HistoryCat(idx) => {
             m.hist_category = idx;
@@ -1905,73 +2163,15 @@ fn act(m: &mut Model, zone: Zone) -> bool {
                 send(Cmd::ToggleVocabPack(pack.id.to_owned()));
             }
         }
-        Zone::AddRule(kind) => send(Cmd::OpenSmartRule(kind)),
-        Zone::RemoveVocab(idx) => send(Cmd::RemoveVocab(idx)),
-        Zone::RemoveSnippet(idx) => send(Cmd::RemoveSnippet(idx)),
-        Zone::AiToggle => {
-            let mut ai = lock_view().ai_polish.clone();
-            ai.enabled = !ai.enabled;
-            send(Cmd::SaveAiPolish {
-                config: Box::new(ai),
-                api_key_update: None,
-                clear_api_key: false,
-            });
-        }
-        Zone::AiEnhanceClean => {
-            let mut ai = lock_view().ai_polish.clone();
-            ai.enhance_clean = !ai.enhance_clean;
-            send(Cmd::SaveAiPolish {
-                config: Box::new(ai),
-                api_key_update: None,
-                clear_api_key: false,
-            });
-        }
-        Zone::AiTimeoutDown | Zone::AiTimeoutUp => {
-            let mut ai = lock_view().ai_polish.clone();
-            let cur = ai.effective_timeout_secs();
-            let next = step_timeout_secs(cur, matches!(zone, Zone::AiTimeoutUp));
-            if next != cur {
-                ai.timeout_secs = next;
-                send(Cmd::SaveAiPolish {
-                    config: Box::new(ai),
-                    api_key_update: None,
-                    clear_api_key: false,
-                });
-            }
-        }
-        Zone::AiActivityApplySuggested => {
-            let view = lock_view();
-            if let Some(rec) = view.ai_activity_stats.recommended_timeout_secs {
-                let mut ai = view.ai_polish.clone();
-                ai.timeout_secs = rec.clamp(MIN_POLISH_TIMEOUT_SECS, MAX_POLISH_TIMEOUT_SECS);
-                drop(view);
-                send(Cmd::SaveAiPolish {
-                    config: Box::new(ai),
-                    api_key_update: None,
-                    clear_api_key: false,
-                });
+        Zone::AddRule(kind) => {
+            if !settings::focus_open() {
+                send(Cmd::OpenSmartRule(kind));
             }
         }
         Zone::AiActivityClear => send(Cmd::ClearAiActivity),
         Zone::AiTest => {
             let ai = lock_view().ai_polish.clone();
             send(Cmd::TestAiPolish { config: Box::new(ai), draft_api_key: None });
-        }
-        Zone::CycleLangMode => {
-            let cur = lock_view().lang_mode.clone();
-            let next = match cur.to_ascii_lowercase().as_str() {
-                "auto" => "fa",
-                "fa" => "en",
-                "en" => "ar",
-                "ar" => "ru",
-                "ru" => "zh-Hans",
-                "zh" | "zh-hans" => "es",
-                "es" => "fr",
-                "fr" => "de",
-                "de" => "tr",
-                _ => "auto",
-            };
-            send(Cmd::SetLangMode(next.to_owned()));
         }
         Zone::DownloadPack(i) => {
             if let Some(pack) = langs::PACKS.get(i) {
@@ -2010,16 +2210,6 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             m.chord_hint = Some(format!("Selected {label} — click Apply to activate."));
         }
         Zone::SetApplyShortcut => apply_win_shortcut(m),
-        Zone::SetMicCycle => {
-            let view = lock_view().clone();
-            let mut choices: Vec<Option<String>> = vec![None];
-            for dev in &view.devices {
-                choices.push(Some(dev.clone()));
-            }
-            let pos = choices.iter().position(|d| *d == view.device).unwrap_or(0);
-            let next_dev = choices[(pos + 1) % choices.len()].clone();
-            send(Cmd::SetMicrophone(next_dev));
-        }
         Zone::SetIconColor(idx) => {
             if let Some((_, val, _)) = config::ACTIVE_ICON_PRESETS.get(idx) {
                 send(Cmd::SetActiveIconColor((*val).to_owned()));
@@ -2870,7 +3060,7 @@ fn draw_smart(m: &Model, c: &Canvas, p: &Palette, view: &View) {
 
             c.text("CUSTOM VOCABULARY (CLEAN & FORMAL · OFFLINE AND BEFORE AI)", &rect(dpi, x0, sy + 242, x0 + 520, sy + 258), f.overline.as_ref(), p.accent_text, Align::Left);
             draw_button(c, p, dpi, x0 + pw - 106, sy + 236, x0 + pw, sy + 264, "+ Add rule", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::AddRule(SmartRule::Vocabulary)));
-            let list_top = sy + 268;
+            let list_top = y0 + VOCAB_LIST_Y;
             let list_bot = y0 + CONTENT_H;
             draw_surface_card(c, p, dpi, x0, list_top, x0 + pw, list_bot);
             if view.custom_vocab.is_empty() {
@@ -3246,11 +3436,85 @@ fn draw_languages(m: &Model, c: &Canvas, p: &Palette, view: &View) {
             if removable {
                 draw_button(c, p, dpi, x0 + pw - 114, top + 15, x0 + pw - 16, top + 45, "Remove", f.small_bold.as_ref(), Kind::DangerGhost, m.hover == Some(Zone::RemovePack(i)));
             }
+        } else if pack_download_busy(view) {
+            c.text("Download", &rect(dpi, x0 + pw - 114, top + 15, x0 + pw - 16, top + 45), f.small_bold.as_ref(), p.text_tertiary, Align::Center);
         } else {
             draw_button(c, p, dpi, x0 + pw - 114, top + 15, x0 + pw - 16, top + 45, "Download", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::DownloadPack(i)));
         }
     }
     c.unclip(saved);
+}
+
+/// The longest tail of `text` that `fits`: a field being typed into keeps its end,
+/// where the caret is, in sight.
+fn tail_that_fits(text: &str, mut fits: impl FnMut(&str) -> bool) -> &str {
+    if fits(text) {
+        return text;
+    }
+    let cuts: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
+    let first = cuts.partition_point(|&at| !fits(&text[at..]));
+    cuts.get(first).map_or("", |&at| &text[at..])
+}
+
+/// Measures text in the face of `Fonts::small`.
+struct Ruler {
+    dc: HDC,
+    font: HGDIOBJ,
+    old: HGDIOBJ,
+}
+
+impl Ruler {
+    fn new(dpi: i32) -> Option<Ruler> {
+        let dc = unsafe { GetDC(std::ptr::null_mut()) };
+        if dc.is_null() {
+            return None;
+        }
+        let face = wide("Segoe UI");
+        let font = unsafe {
+            CreateFontW(
+                -px(12, dpi),
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_TT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                face.as_ptr(),
+            )
+        };
+        if font.is_null() {
+            unsafe { ReleaseDC(std::ptr::null_mut(), dc) };
+            return None;
+        }
+        let old = unsafe { SelectObject(dc, font) };
+        Some(Ruler { dc, font, old })
+    }
+
+    /// Whether `text` fits `area`. GDI+ draws slightly wider than GDI measures.
+    fn fits(&self, text: &str, area: &RECT, multiline: bool) -> bool {
+        let width = (area.right - area.left) * 94 / 100;
+        let mut size = RECT { left: 0, top: 0, right: width, bottom: 0 };
+        let how = if multiline { DT_WORDBREAK | DT_EDITCONTROL } else { DT_SINGLELINE };
+        let mut text = wide(text);
+        unsafe { DrawTextW(self.dc, text.as_mut_ptr(), -1, &mut size, how | DT_CALCRECT | DT_NOPREFIX) };
+        size.right <= width && size.bottom <= area.bottom - area.top
+    }
+}
+
+impl Drop for Ruler {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.font);
+            ReleaseDC(std::ptr::null_mut(), self.dc);
+        }
+    }
 }
 
 fn draw_input_box(
@@ -3276,17 +3540,22 @@ fn draw_input_box(
     c.round(&rc, px(7, dpi) as f32, Some(p.surface_inset), border);
     let inner = rect(dpi, l + 8, t + 3, r - 8, b - 3);
     let shown = if focused {
-        format!("{value}|")
+        let typed = format!("{value}|");
+        match Ruler::new(dpi) {
+            Some(ruler) => tail_that_fits(&typed, |text| ruler.fits(text, &inner, multiline)).to_owned(),
+            None => typed,
+        }
     } else if value.is_empty() {
         placeholder.to_owned()
     } else {
         value.to_owned()
     };
     let col = if value.is_empty() && !focused { p.text_tertiary } else { p.text_primary };
+    // Persian and Arabic read from the right; the face stays the one `Ruler` measures.
     if multiline {
-        c.text_wrap(&shown, &inner, f.small.as_ref(), col, Align::Left);
+        c.text_wrap_bidi(&shown, &inner, f.small.as_ref(), None, col);
     } else {
-        c.text(&shown, &inner, f.small.as_ref(), col, Align::Left);
+        c.text_bidi(&shown, &inner, f.small.as_ref(), None, col);
     }
 }
 
@@ -3461,7 +3730,7 @@ fn draw_settings(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     let hint_txt = m
         .chord_hint
         .as_deref()
-        .unwrap_or("Click Record Shortcut, pick a preset (RightCtrl / PgDn / Mouse4), or type a chord and click Apply.");
+        .unwrap_or("Click Record Shortcut, pick a preset (RightCtrl / PageDown / Mouse4), or type a chord and click Apply.");
     let hint_col = if recording_main { p.accent_text } else { p.text_secondary };
     c.text(hint_txt, &rect(dpi, x0 + 16, c1 + 98, x0 + pw - 16, c1 + 114), f.tiny.as_ref(), hint_col, Align::Left);
 
@@ -3571,5 +3840,119 @@ fn draw_settings(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     c.text(model_upd_txt, &rect(dpi, x0 + 186, c3 + 192, x0 + pw - 150, c3 + 214), f.small.as_ref(), model_upd_col, Align::Left);
     if view.model_updates_ready > 0 && !view.model_updating && view.download.is_none() {
         draw_button(c, p, dpi, x0 + pw - 142, c3 + 188, x0 + pw - 16, c3 + 216, "Update Models", f.small_bold.as_ref(), Kind::Primary, m.hover == Some(Zone::UpdateModels));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(from: &str) -> VocabRule {
+        VocabRule { from: from.into(), to: from.to_uppercase(), enabled: true }
+    }
+
+    #[test]
+    fn turning_history_off_then_raw_text_keeps_history_off() {
+        let mut view = View { history_enabled: true, store_raw_text: true, ..View::default() };
+        assert!(matches!(view_command(&mut view, Zone::HistoryPersist),
+            Some(Cmd::SetHistoryPolicy { enabled: false, store_raw: true, .. })));
+        assert!(matches!(view_command(&mut view, Zone::HistoryRaw),
+            Some(Cmd::SetHistoryPolicy { enabled: false, store_raw: false, .. })));
+    }
+
+    #[test]
+    fn ai_toggles_build_on_each_other() {
+        let mut view = View::default();
+        let before = view.ai_polish.clone();
+        view_command(&mut view, Zone::AiToggle);
+        view_command(&mut view, Zone::AiEnhanceClean);
+        let Some(Cmd::SaveAiPolish { config, api_key_update: None, clear_api_key: false }) =
+            view_command(&mut view, Zone::AiTimeoutUp)
+        else {
+            panic!("expected a save");
+        };
+        assert_eq!(config.enabled, !before.enabled);
+        assert_eq!(config.enhance_clean, !before.enhance_clean);
+        assert!(config.timeout_secs > before.timeout_secs);
+    }
+
+    #[test]
+    fn a_removed_rule_leaves_the_list_at_once() {
+        let mut view = View { custom_vocab: vec![rule("a"), rule("b")], ..View::default() };
+        assert!(matches!(view_command(&mut view, Zone::RemoveVocab(1)), Some(Cmd::RemoveVocab(1))));
+        assert_eq!(view.custom_vocab.len(), 1);
+        assert_eq!(view.custom_vocab[0].from, "a");
+        // The row that was clicked is gone, so the same click again removes nothing.
+        assert!(view_command(&mut view, Zone::RemoveVocab(1)).is_none());
+        assert!(view_command(&mut view, Zone::RemoveSnippet(0)).is_none());
+    }
+
+    #[test]
+    fn the_saved_microphone_survives_an_empty_device_list() {
+        let mut view = View { device: Some("USB".into()), ..View::default() };
+        assert!(view_command(&mut view, Zone::SetMicCycle).is_none());
+        assert_eq!(view.device.as_deref(), Some("USB"));
+        view.devices = vec!["Line in".into(), "USB".into()];
+        assert!(matches!(view_command(&mut view, Zone::SetMicCycle), Some(Cmd::SetMicrophone(None))));
+        assert!(matches!(view_command(&mut view, Zone::SetMicCycle),
+            Some(Cmd::SetMicrophone(Some(name))) if name == "Line in"));
+    }
+
+    #[test]
+    fn the_last_of_seven_vocabulary_rules_scrolls_fully_into_view() {
+        let scroll = list_max_scroll(7, 40, VOCAB_LIST_Y);
+        assert_eq!(scroll, 26);
+        assert_eq!(VOCAB_LIST_Y - scroll + 7 * 40, CONTENT_H);
+        assert_eq!(list_max_scroll(6, 40, VOCAB_LIST_Y), 0);
+    }
+
+    #[test]
+    fn only_a_pack_or_model_download_blocks_another() {
+        let mut view = View::default();
+        assert!(!pack_download_busy(&view));
+        view.download = Some((langs::DETECTOR.into(), 1, 2));
+        assert!(!pack_download_busy(&view));
+        view.download = Some(("fa.tzf".into(), 1, 2));
+        assert!(pack_download_busy(&view));
+    }
+
+    #[test]
+    fn typed_emoji_and_pasted_lines_reach_the_field() {
+        let mut pending = None;
+        let mut typed = String::new();
+        for unit in "a😀س".encode_utf16() {
+            typed.extend(pair_utf16(&mut pending, unit));
+        }
+        assert_eq!(typed, "a😀س");
+        assert_eq!(pair_utf16(&mut pending, 0xDE00), None);
+
+        let mut line = String::from("x");
+        assert!(append_text(&mut line, "one\r\ntwo\r\n", false, 64));
+        assert_eq!(line, "xone two");
+        let mut lines = String::new();
+        assert!(append_text(&mut lines, "one\r\ntwo", true, 5));
+        assert_eq!(lines, "one\nt");
+        assert!(!append_text(&mut lines, "more", true, 5));
+    }
+
+    #[test]
+    fn a_long_field_shows_its_tail() {
+        let fits = |text: &str| text.chars().count() <= 4;
+        assert_eq!(tail_that_fits("abc|", fits), "abc|");
+        assert_eq!(tail_that_fits("سلام دنیا|", fits), "نیا|");
+        assert_eq!(tail_that_fits("abc", |_| false), "");
+    }
+
+    #[test]
+    fn the_scale_is_capped_to_the_work_area() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert_eq!(fit_dpi(96, &work), 96);
+        assert_eq!(fit_dpi(144, &work), 144);
+        let dpi = fit_dpi(192, &work);
+        assert!(px(CARD_H, dpi) <= 1032 && px(CARD_W, dpi) <= 1920);
+        // The card stays on screen; only its shadow may reach past the edge.
+        let (_, y) = start_position(&work, px(W, dpi), px(H, dpi));
+        assert!(y + px(SHADOW, dpi) >= 0);
+        assert!(y + px(SHADOW, dpi) + px(CARD_H, dpi) <= 1032 + 1);
     }
 }

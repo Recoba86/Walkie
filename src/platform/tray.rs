@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, MF_POPUP,
     DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TPM_RIGHTBUTTON, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_CONTEXTMENU, WM_DESTROY,
+    KillTimer, SetTimer, WM_TIMER, TPM_RIGHTBUTTON, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_CONTEXTMENU, WM_DESTROY,
     WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
@@ -44,6 +44,10 @@ const WM_TRAY: u32 = 0x8000 + 1;
 const WM_TRAY_QUIT: u32 = 0x8000 + 2;
 /// The icon must be swapped for the idle or the lit one.
 const WM_TRAY_ICON: u32 = 0x8000 + 3;
+
+/// Runs only while the icon is missing from the notification area.
+const TIMER_ADD: usize = 1;
+const ADD_RETRY_MS: u32 = 2000;
 
 const ID_HOME: usize = 1;
 const ID_LANGS: usize = 2;
@@ -176,8 +180,19 @@ fn notify_icon(hwnd: HWND, action: u32) -> bool {
     unsafe { Shell_NotifyIconW(action, &nid) != 0 }
 }
 
-/// Start the tray. Returns once the icon is actually in the notification area, so
-/// a failure is reported instead of a silently invisible app.
+/// Put the icon in the notification area, or keep trying: Explorer may still be
+/// starting when the app runs at login. An add that timed out can have worked all
+/// the same, and then only a modify succeeds.
+fn add_icon(hwnd: HWND) {
+    if notify_icon(hwnd, NIM_ADD) || notify_icon(hwnd, NIM_MODIFY) {
+        unsafe { KillTimer(hwnd, TIMER_ADD) };
+    } else {
+        unsafe { SetTimer(hwnd, TIMER_ADD, ADD_RETRY_MS, None) };
+    }
+}
+
+/// Start the tray. Returns once its window exists; the icon follows as soon as
+/// Explorer takes it.
 pub fn spawn(tx: Sender<Event>, tip: &str, live: bool) -> Result<Tray, String> {
     set_live(live);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
@@ -243,15 +258,10 @@ fn run(tx: Sender<Event>, tip: String, ready: Sender<Result<isize, String>>) {
         set_tooltip(tip);
         let taskbar_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED.store(taskbar_msg, Ordering::Relaxed);
-        if !notify_icon(hwnd, NIM_ADD) {
-            DestroyWindow(hwnd);
-            let _ = ready.send(Err(String::from(
-                "Shell_NotifyIcon(NIM_ADD) failed — the app runs, but without an icon",
-            )));
-            return;
-        }
         ICON_HWND.store(hwnd as isize, Ordering::Release);
+        // Before the first add, which can block for seconds on a busy Explorer.
         let _ = ready.send(Ok(hwnd as isize));
+        add_icon(hwnd);
 
         let mut msg = MSG::default();
         loop {
@@ -285,6 +295,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             notify_icon(hwnd, NIM_MODIFY);
             0
         }
+        WM_TIMER if wparam == TIMER_ADD => {
+            add_icon(hwnd);
+            0
+        }
         WM_TRAY_QUIT => {
             if IN_MENU.load(Ordering::Relaxed) {
                 QUIT_PENDING.store(true, Ordering::Relaxed);
@@ -307,7 +321,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => {
             let created = TASKBAR_CREATED.load(Ordering::Relaxed);
             if created != 0 && msg == created {
-                notify_icon(hwnd, NIM_ADD);
+                add_icon(hwnd);
                 return 0;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

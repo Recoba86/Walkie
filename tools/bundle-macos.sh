@@ -4,7 +4,7 @@
 # Walkie — build and package macOS Apple Silicon (arm64) Walkie.app, .zip, and .dmg.
 #
 # Environment variables (optional, for Developer ID signing & notarization):
-#   VERSION                 Release tag or version string (default: v0.1.0)
+#   VERSION                 Release tag or version string (default: the version in Cargo.toml)
 #   SKIP_BUILD              Set to 1 to reuse existing target/release/Walkie
 #   APPLE_SIGNING_IDENTITY  Developer ID Application identity (ad-hoc `-` if unset)
 #   APPLE_ID                Apple ID for xcrun notarytool
@@ -14,7 +14,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v0.1.0}"
+CRATE_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)"
+VERSION="${VERSION:-v$CRATE_VERSION}"
+if [[ "$VERSION" != "v$CRATE_VERSION" ]]; then
+    echo "ERROR: VERSION is $VERSION but Cargo.toml says v$CRATE_VERSION" >&2
+    exit 1
+fi
 SHORT_VERSION="${VERSION#v}"
 DIST="$ROOT/dist"
 APP="$DIST/Walkie.app"
@@ -27,6 +32,10 @@ echo "=== Walkie macOS ARM64 bundler ($VERSION) ==="
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "build  : cargo build --release --bin Walkie (MACOSX_DEPLOYMENT_TARGET=13.0)"
+    # Panic messages carry source paths; keep the builder's home folder out of them.
+    # The encoded form takes paths with spaces; later mappings win.
+    SEP=$'\x1f'
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build${SEP}--remap-path-prefix=$ROOT=/build/walkie"
     (cd "$ROOT" && cargo build --release --bin Walkie)
 fi
 
@@ -62,6 +71,9 @@ cp "$MODELS_DIR/fa.tzf"          "$APP/Contents/Resources/models/"
 cp "$MODELS_DIR/en-ru-uk.tzf"    "$APP/Contents/Resources/models/"
 cp "$MODELS_DIR/silero_vad.onnx" "$APP/Contents/Resources/models/"
 cp "$MODELS_DIR/tinylid.bin"     "$APP/Contents/Resources/models/"
+
+# Licence texts travel with every copy (GPL, SIL OFL and MIT all require it).
+cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/assets/fonts/OFL.txt" "$APP/Contents/Resources/"
 
 # Generate Walkie.icns from assets/tray/TrayIdle.png (padded to square around the visible mark so it never clips or stretches).
 TMP_ICON_DIR="$(mktemp -d)"
@@ -149,6 +161,7 @@ DMG_STAGE="$TMP_ICON_DIR/dmg-stage"
 mkdir -p "$DMG_STAGE"
 cp -R "$APP" "$DMG_STAGE/Walkie.app"
 ln -s /Applications "$DMG_STAGE/Applications"
+cp "$ROOT/LICENSE" "$DMG_STAGE/LICENSE.txt"
 rm -f "$RELEASE_DMG"
 hdiutil create -volname "Walkie" \
     -srcfolder "$DMG_STAGE" \

@@ -19,6 +19,7 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,7 @@ use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
 use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{CFEqual, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFData, CFEqual, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
 };
@@ -38,6 +39,7 @@ use crate::polish::{self, AppCategory};
 const MAX_BATCH: usize = 20;
 const BATCH_PAUSE: Duration = Duration::from_millis(2);
 const MODIFIER_WAIT: Duration = Duration::from_millis(200);
+/// Physical key of `v` on ANSI/QWERTY; used when the layout cannot be read.
 const KC_V: u16 = 9;
 
 static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
@@ -61,6 +63,27 @@ pub fn inject_marker() -> i64 {
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
+    static kTISPropertyUnicodeKeyLayoutData: Option<&'static CFString>;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut CFType;
+    fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *mut CFType;
+    fn TISGetInputSourceProperty(source: &CFType, key: &CFString) -> *const CFData;
+}
+
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const c_void,
+        key_code: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard_type: u32,
+        options: u32,
+        dead_key_state: *mut u32,
+        max_len: std::ffi::c_ulong,
+        actual_len: *mut std::ffi::c_ulong,
+        out: *mut u16,
+    ) -> i32;
 }
 
 pub fn is_secure_input_enabled() -> bool {
@@ -72,6 +95,45 @@ pub fn is_secure_input_enabled() -> bool {
         enabled = unsafe { IsSecureEventInputEnabled() != 0 };
     });
     enabled
+}
+
+/// Secure Event Input as last seen by the main thread, for the event-tap thread:
+/// that thread sits in the path of every system-wide key and mouse event, so it
+/// may only ask the main thread and read the answer on a later tick, never wait.
+struct SecureProbe {
+    pending: AtomicBool,
+    seen: AtomicBool,
+}
+
+static SECURE_PROBE: SecureProbe =
+    SecureProbe { pending: AtomicBool::new(false), seen: AtomicBool::new(false) };
+
+impl SecureProbe {
+    /// `request` runs only when no earlier request is still outstanding.
+    fn poll(&self, recording: bool, request: impl FnOnce()) -> bool {
+        if !recording {
+            // An answer left over from the previous hold must not cancel the next.
+            self.seen.store(false, Ordering::Release);
+            return false;
+        }
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            request();
+        }
+        self.seen.load(Ordering::Acquire)
+    }
+
+    fn answer(&self, enabled: bool) {
+        self.seen.store(enabled, Ordering::Release);
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+/// Non-blocking Secure Event Input check, called on every watchdog tick. The
+/// answer is about one tick old; delivery repeats the check synchronously.
+pub fn poll_secure_input(recording: bool) -> bool {
+    SECURE_PROBE.poll(recording, || {
+        DispatchQueue::main().exec_async(|| SECURE_PROBE.answer(is_secure_input_enabled()));
+    })
 }
 
 pub struct SendCf(CFRetained<CFType>);
@@ -185,16 +247,25 @@ fn wait_modifiers_clear(max_wait: Duration) -> Result<(), String> {
     }
 }
 
+/// Split into chunks of at most `max_batch` units, one per keyboard event. Cocoa
+/// drops everything after a newline or tab that STARTS an event's string, so
+/// those get a chunk of their own. Surrogate pairs and CR+LF are never split.
 pub fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
     let step = max_batch.max(2);
     let mut out = Vec::new();
     let mut i = 0;
     while i < units.len() {
-        let mut end = (i + step).min(units.len());
+        let mut end = match units[i..] {
+            [0x0D, 0x0A, ..] => i + 2,
+            [0x09 | 0x0A | 0x0D, ..] => i + 1,
+            _ => (i + step).min(units.len()),
+        };
         if end < units.len()
             && end > i + 1
-            && (0xD800..=0xDBFF).contains(&units[end - 1])
-            && (0xDC00..=0xDFFF).contains(&units[end])
+            && matches!(
+                (units[end - 1], units[end]),
+                (0xD800..=0xDBFF, 0xDC00..=0xDFFF) | (0x0D, 0x0A)
+            )
         {
             end -= 1;
         }
@@ -363,13 +434,66 @@ fn current_pasteboard_change_count() -> isize {
     }
 }
 
-fn post_cmd_v(target: &Target) -> Result<(), String> {
+/// The key that types `v` while Cmd is held, given each key's character.
+fn find_v_key(char_for: impl Fn(u16) -> Option<u16>) -> Option<u16> {
+    std::iter::once(KC_V).chain(0..128).find(|&code| char_for(code) == Some(u16::from(b'v')))
+}
+
+/// Key code that means Cmd+V in the current keyboard layout (it moves on Dvorak
+/// and Turkish F). Text Input Sources may only be used on the main thread.
+fn paste_key_code() -> u16 {
+    let query = || {
+        for copy in [
+            TISCopyCurrentKeyboardLayoutInputSource,
+            TISCopyCurrentASCIICapableKeyboardLayoutInputSource,
+        ] {
+            let Some(source) = NonNull::new(unsafe { copy() }) else { continue };
+            let source = unsafe { CFRetained::from_raw(source) };
+            let Some(key) = (unsafe { kTISPropertyUnicodeKeyLayoutData }) else { continue };
+            // Borrowed from `source`, which stays retained for this iteration.
+            let Some(data) = (unsafe { TISGetInputSourceProperty(&source, key).as_ref() }) else {
+                continue;
+            };
+            let layout = data.byte_ptr();
+            if layout.is_null() {
+                continue;
+            }
+            let keyboard = u32::from(unsafe { LMGetKbdType() });
+            let found = find_v_key(|code| {
+                let (mut dead, mut len, mut out) = (0u32, 0, [0u16; 4]);
+                // Key down (0), Cmd held (cmdKey >> 8), no dead keys (1).
+                let status = unsafe {
+                    UCKeyTranslate(
+                        layout.cast(), code, 0, 1, keyboard, 1,
+                        &mut dead, out.len() as _, &mut len, out.as_mut_ptr(),
+                    )
+                };
+                (status == 0 && len == 1).then_some(out[0])
+            });
+            if let Some(code) = found {
+                return code;
+            }
+        }
+        KC_V
+    };
+    if MainThreadMarker::new().is_some() {
+        query()
+    } else {
+        let mut code = KC_V;
+        DispatchQueue::main().exec_sync(|| {
+            code = query();
+        });
+        code
+    }
+}
+
+fn post_cmd_v(target: &Target, key: u16) -> Result<(), String> {
     let source = CGEventSource::new(CGEventSourceStateID::Private)
         .ok_or_else(|| String::from("could not create CGEventSource for paste"))?;
     let marker = inject_marker();
-    let down = CGEvent::new_keyboard_event(Some(&source), KC_V, true)
+    let down = CGEvent::new_keyboard_event(Some(&source), key, true)
         .ok_or_else(|| String::from("could not allocate Cmd+V down event"))?;
-    let up = CGEvent::new_keyboard_event(Some(&source), KC_V, false)
+    let up = CGEvent::new_keyboard_event(Some(&source), key, false)
         .ok_or_else(|| String::from("could not allocate Cmd+V up event"))?;
 
     CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
@@ -402,6 +526,8 @@ pub fn deliver(
     validate_target(target, 0)?;
 
     if mode == DeliveryMode::ClipboardPaste {
+        // Resolved before the lock and the final checks: it waits for the main thread.
+        let paste_key = paste_key_code();
         let _guard = CLIPBOARD_LOCK.lock().map_err(|_| String::from("clipboard lock poisoned"))?;
         validate_target(target, 0)?;
         let Some(written_count) = try_write_transient_if_plain(text)? else {
@@ -417,7 +543,7 @@ pub fn deliver(
             let n = insert_direct_validated(text, target)?;
             return Ok((n, Some("clipboard changed; typed directly")));
         }
-        post_cmd_v(target)?;
+        post_cmd_v(target, paste_key)?;
         return Ok((text.encode_utf16().count(), Some("pasted")));
     }
 
@@ -507,5 +633,56 @@ mod tests {
         assert!(batches.iter().all(|b| b.len() <= MAX_BATCH));
         let flat: Vec<u16> = batches.into_iter().flatten().copied().collect();
         assert_eq!(flat, units);
+    }
+
+    #[test]
+    fn batch_utf16_never_starts_a_longer_chunk_with_a_newline_or_tab() {
+        let split = |text: &str| -> Vec<String> {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let chunks: Vec<String> = batch_utf16(&units, MAX_BATCH)
+                .into_iter()
+                .map(|chunk| String::from_utf16(chunk).expect("no split surrogate pair"))
+                .collect();
+            assert_eq!(chunks.concat(), text);
+            chunks
+        };
+        let twenty = "a".repeat(20);
+        assert_eq!(split(&format!("{twenty}\nabc")), [twenty.as_str(), "\n", "abc"]);
+        assert_eq!(split("\n\nabc"), ["\n", "\n", "abc"]);
+        assert_eq!(split("\tabc"), ["\t", "abc"]);
+        assert_eq!(split("\rabc"), ["\r", "abc"]);
+        assert_eq!(split("\n😀"), ["\n", "😀"]);
+        assert_eq!(split("ab\ncd"), ["ab\ncd"]);
+        // One CR+LF is one line break, wherever the chunk boundary falls.
+        assert_eq!(split("\r\nabc"), ["\r\n", "abc"]);
+        let nineteen = "a".repeat(19);
+        assert_eq!(split(&format!("{nineteen}\r\nb")), [nineteen.as_str(), "\r\n", "b"]);
+        assert_eq!(split(&format!("{nineteen}😀\n")), [nineteen.as_str(), "😀\n"]);
+        assert!(split("").is_empty());
+    }
+
+    #[test]
+    fn secure_probe_keeps_one_request_and_forgets_the_previous_hold() {
+        let probe = SecureProbe { pending: AtomicBool::new(false), seen: AtomicBool::new(false) };
+        let requests = std::cell::Cell::new(0);
+        let tick = |recording| probe.poll(recording, || requests.set(requests.get() + 1));
+        assert!(!tick(false));
+        assert_eq!(requests.get(), 0);
+        for _ in 0..5 { assert!(!tick(true)); }
+        assert_eq!(requests.get(), 1);
+        probe.answer(true);
+        assert!(tick(true));
+        assert_eq!(requests.get(), 2);
+        probe.answer(true);
+        assert!(!tick(false));
+        assert!(!tick(true));
+    }
+
+    #[test]
+    fn paste_key_follows_the_layout() {
+        let v = u16::from(b'v');
+        assert_eq!(find_v_key(|code| (code == 47).then_some(v)), Some(47));
+        assert_eq!(find_v_key(|code| (code == 9 || code == 3).then_some(v)), Some(KC_V));
+        assert_eq!(find_v_key(|_| None), None);
     }
 }

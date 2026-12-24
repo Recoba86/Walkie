@@ -12,9 +12,10 @@
 // - Ignores Walkie's own injected events via `inject::inject_marker()`.
 // - Suppresses only the matched non-modifier trigger Down/Repeat and its paired Up.
 // - Watchdog checks `CGEventTapIsEnabled`, `CGEventSourceKeyState`,
-//   `CGEventSourceButtonState`, and main-thread `IsSecureEventInputEnabled()`; on
-//   interruption emits `Ptt::Cancel`, clears held state, re-enables tap on timeout,
-//   and requires physical release before rearming.
+//   `CGEventSourceButtonState`, and `IsSecureEventInputEnabled()` as last answered
+//   by the main thread (the tap thread never waits for it); on interruption emits
+//   `Ptt::Cancel`, clears held state, re-enables the tap, and requires physical
+//   release before rearming. A tap that stays dead asks the core loop for a new hook.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -580,6 +581,8 @@ struct SharedState {
     paused: AtomicBool,
     hands_free_enabled: AtomicBool,
     tap_healthy: AtomicBool,
+    /// Set once the tap stayed dead too long; the core loop then replaces the hook.
+    needs_respawn: AtomicBool,
     marker: i64,
     inner: Mutex<TapInner>,
     capture: Mutex<Option<CaptureSlot>>,
@@ -592,6 +595,7 @@ struct TapInner {
     gesture: GestureReducer,
     swallowed: [bool; 264],
     watchdog_ticks: u32,
+    unhealthy_since: Option<Instant>,
 }
 
 impl TapInner {
@@ -603,6 +607,7 @@ impl TapInner {
             gesture: GestureReducer::new(hands_free),
             swallowed: [false; 264],
             watchdog_ticks: 0,
+            unhealthy_since: None,
         }
     }
 
@@ -777,10 +782,43 @@ pub fn cancel_capture() {
     }
 }
 
+static ON_TAP_LOST: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Register the wake-up for the core loop, called from the tap thread (so it must
+/// not block) once per hook, when `Hook::needs_respawn` turns true.
+pub fn on_tap_lost(notify: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_TAP_LOST.set(Box::new(notify));
+}
+
+/// How long a tap may stay unhealthy before its hook is replaced.
+const RESPAWN_AFTER: Duration = Duration::from_secs(1);
+
+#[derive(Debug, PartialEq, Eq)]
+struct TapRecovery {
+    reenable: bool,
+    respawn: bool,
+}
+
+/// What the watchdog does about a tap that has been unhealthy for `unhealthy_for`.
+/// Without Accessibility enabling is refused, and a tap created before the grant
+/// was withdrawn is not trusted to work again, so only a new hook helps there.
+fn tap_recovery(tap_enabled: bool, ax_trusted: bool, unhealthy_for: Duration) -> TapRecovery {
+    TapRecovery {
+        reenable: ax_trusted && !tap_enabled,
+        respawn: !(ax_trusted && tap_enabled) && unhealthy_for >= RESPAWN_AFTER,
+    }
+}
+
 pub struct Hook {
     run_loop: Option<SendRunLoop>,
     handle: Option<JoinHandle<()>>,
     shared: Arc<SharedState>,
+}
+
+impl Hook {
+    pub fn needs_respawn(&self) -> bool {
+        self.shared.needs_respawn.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Hook {
@@ -806,6 +844,7 @@ pub fn spawn(chord: Chord, hands_free: bool, tx: Sender<Ptt>) -> Result<Hook, St
         paused: AtomicBool::new(EDITOR_OPEN.load(Ordering::Acquire)),
         hands_free_enabled: AtomicBool::new(hands_free),
         tap_healthy: AtomicBool::new(false),
+        needs_respawn: AtomicBool::new(false),
         marker: inject::inject_marker(),
         inner: Mutex::new(TapInner::new(hands_free)),
         capture: Mutex::new(None),
@@ -918,6 +957,9 @@ fn run_tap_thread(shared: Arc<SharedState>, ready: Sender<Result<SendRunLoop, St
 
     CFRunLoop::run();
 
+    // No key-up can arrive any more, so a hold in progress must not outlive the tap.
+    cancel_active_hold(&shared);
+
     // Clean teardown: invalidate timer & tap before dropping `ctx_ptr`.
     shared.tap_healthy.store(false, Ordering::Release);
     if let Some(t) = timer {
@@ -978,15 +1020,42 @@ unsafe extern "C-unwind" fn watchdog_callback(_timer: *mut CFRunLoopTimer, info:
             .and_then(|g| g.as_ref().map(|p| CGEvent::tap_is_enabled(&p.0)))
             .unwrap_or(false);
         let ax_ok = super::permissions::accessibility_trusted(false);
-        shared.tap_healthy.store(tap_enabled && ax_ok, Ordering::Release);
+        let healthy = tap_enabled && ax_ok;
+        shared.tap_healthy.store(healthy, Ordering::Release);
 
-        if is_active {
-            let secure = inject::is_secure_input_enabled();
-            if !tap_enabled || !ax_ok || secure {
-                cancel_active_hold(shared);
-                return;
-            }
+        let unhealthy_for = {
+            let Ok(mut inner) = shared.inner.lock() else { return };
+            if healthy { inner.unhealthy_since = None; }
+            else { inner.unhealthy_since.get_or_insert(now); }
+            inner.unhealthy_since.map_or(Duration::ZERO, |since| now.duration_since(since))
+        };
+        let recovery = tap_recovery(tap_enabled, ax_ok, unhealthy_for);
+        if recovery.reenable
+            && let Ok(guard) = ctx.tap_port.lock()
+            && let Some(port) = guard.as_ref()
+        {
+            CGEvent::tap_enable(&port.0, true);
         }
+        if recovery.respawn
+            && !shared.needs_respawn.swap(true, Ordering::AcqRel)
+            && let Some(notify) = ON_TAP_LOST.get()
+        {
+            notify();
+        }
+
+        // Keys released while the tap was off were missed: `cancel_active_hold`
+        // also clears the tracked key state.
+        if !healthy {
+            cancel_active_hold(shared);
+            return;
+        }
+    }
+
+    // Never wait for the main thread here: the tap callback shares this thread, so
+    // system-wide input would stall with it.
+    if inject::poll_secure_input(is_active) {
+        cancel_active_hold(shared);
+        return;
     }
 
     // Expire `PendingSecondTap` promptly at 350 ms only after security checks pass.
@@ -1059,6 +1128,7 @@ unsafe extern "C-unwind" fn tap_callback(
         }
         return event.as_ptr();
     }
+    // The watchdog turns the tap back on, or has the hook replaced.
     if kind == CGEventType::TapDisabledByUserInput {
         shared.tap_healthy.store(false, Ordering::Release);
         cancel_active_hold(shared);
@@ -1106,7 +1176,7 @@ unsafe extern "C-unwind" fn tap_callback(
             }
             (act.map(|a| action_to_ptt(a, now)), suppress)
         } else if code == KC_ESCAPE && pressed && !configured.reserves_escape()
-            && !inner.gesture.is_active() && crate::translation::invalidate() {
+            && !inner.gesture.is_active() && crate::translation::cancel_pending() {
             inner.gesture.consume_escape();
             (Some(Ptt::Cancel), true)
         } else {
@@ -1389,6 +1459,22 @@ mod tests {
         inner.keys[KC_SHIFT_L as usize] = true;
         inner.reconcile_modifiers(chord.code, |_| true);
         assert!(!chord.matches_profile(&inner.keys, &inner.mouse));
+    }
+
+    #[test]
+    fn dead_tap_is_reenabled_when_trusted_and_replaced_when_it_stays_dead() {
+        let act = |enabled, trusted, ms| {
+            let r = tap_recovery(enabled, trusted, Duration::from_millis(ms));
+            (r.reenable, r.respawn)
+        };
+        assert_eq!(act(true, true, 0), (false, false));
+        assert_eq!(act(false, true, 0), (true, false));
+        assert_eq!(act(false, true, 1000), (true, true));
+        // Accessibility withdrawn: never re-enable, only replace.
+        for enabled in [false, true] {
+            assert_eq!(act(enabled, false, 200), (false, false));
+            assert_eq!(act(enabled, false, 1000), (false, true));
+        }
     }
 
     #[test]

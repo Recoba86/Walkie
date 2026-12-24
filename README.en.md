@@ -65,10 +65,10 @@ Grab the latest binaries from [**GitHub Releases**](https://github.com/Recoba86/
 
 Strictly **off by default**. Walkie's offline `Clean` engine already fixes Persian half-spaces (ZWNJ) and technical terms (`GitHub`, `Opus`, `PR`, …) locally with zero latency.
 
-- **Provider &amp; Polish (`AI & Translate → Provider & Polish`):** Configure any OpenAI-compatible HTTPS Base URL or local Ollama, set a custom Polish `Timeout (1–60 s)`, and verify with **Test Connection**. API keys are scoped per provider/destination in a `0600` file outside `config.json`. When AI Polish is active, the model handles English tech terms directly (built-in packs stay offline / fallback).
+- **Provider &amp; Polish (`AI & Translate → Provider & Polish`):** Configure any OpenAI-compatible HTTPS Base URL or local Ollama, set a custom Polish `Timeout (1–60 s)`, and verify with **Test Connection**. API keys are scoped per provider/destination outside `config.json` (a `0600` file on macOS, Credential Manager on Windows). When AI Polish is active, the model handles English tech terms directly (built-in packs stay offline / fallback).
 - **AI Activity &amp; Latency (`AI & Translate → Activity`):** Track average latency, success rate, timeouts/errors, smart Polish timeout suggestions, and the last 100 AI requests (metadata only — no spoken text or API keys stored).
 - **Live Translation (`AI & Translate → Translation`):** Independent from ordinary polish. Enable profile switching and click **Save Profiles**, then press `Fn+B` (macOS) or `Ctrl+Alt+B` (Windows) to cycle `DICT`, `EN`, `PRO`, `DEV`, `AI`, `S`, or custom profiles (`C1`). Release, then hold your normal dictation key (`Fn`) — only text is sent (never audio), and only the translated output is typed.
-- **Safety &amp; Recovery:** `Esc` cancels insertion, protected/password fields never send or save history, and provider errors can be retried within 60 s via **Retry Translation** or copied from **History**.
+- **Safety &amp; Recovery:** `Esc` cancels insertion, even while the AI answer is still on its way; protected/password fields never send or save history (on Windows only standard Win32 password fields are recognised, not those inside browsers and Electron apps); and provider errors can be retried within 60 s via **Retry Translation** or copied from **History**.
 
 </details>
 
@@ -76,10 +76,10 @@ Strictly **off by default**. Walkie's offline `Clean` engine already fixes Persi
 <summary><strong>Shortcuts, CLI &amp; Storage Paths</strong></summary>
 
 - **History:** Enabling disk storage only affects future dictations. Earlier session-only text stays off disk.
-- **Smart Text:** On Windows, use **Add rule** for vocabulary replacements or **Add snippet** to expand a spoken phrase into longer text.
+- **Smart Text:** Add vocabulary replacements, or snippets that expand a spoken phrase into longer text, typed exactly as written, line breaks included.
 - **Speech models &amp; 1-click updates (`Settings → Check Model Updates`):** Bundled Persian v2 (`fa.tzf`) + English (`en-ru-uk.tzf`) + updated `tinylid.bin`, with verified GitHub model updates and zero-restart hot reload.
 
-- **Supported triggers (macOS &amp; Windows):** Any single keyboard key (`Fn`, `RightCtrl`, `RightOpt`, `PgUp`/`PgDn`, `F1–F24`, …), modifier chords, and side mouse buttons (`Mouse3`–`Mouse5`). Press `Esc` anytime to cancel.
+- **Supported triggers (macOS &amp; Windows):** Any single keyboard key (`Fn`, `RightCtrl`, `RightOpt`, `PgUp`/`PgDn`, `F1–F20` on macOS and `F1–F24` on Windows, …), modifier chords, and side mouse buttons (`Mouse3`–`Mouse5`). Press `Esc` anytime to cancel.
 - **CLI flags:** Run `Walkie --help` for optional overrides (`--chord`, `--mode`, `--device`, `--dry-run`, `--background`).
 - **Config &amp; downloaded packs:**
   - Windows: `%APPDATA%\Walkie\`
@@ -97,7 +97,7 @@ Strictly **off by default**. Walkie's offline `Clean` engine already fixes Persi
 bash tools/fetch-models.sh
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --bin Walkie
 cargo test --release --lib
-VERSION=v0.3.3 bash tools/bundle-macos.sh
+bash tools/bundle-macos.sh
 ```
 
 **Windows (x64):**

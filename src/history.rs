@@ -196,6 +196,9 @@ impl HistoryStore {
                     existing_ids.push(e.id);
                     disk.push(e);
                 }
+                // Rows kept in memory while history was off belong between the saved
+                // ones: the newest row is what "Copy last" copies.
+                disk.sort_by_key(|e| e.ts);
                 self.entries = disk;
                 self.next_id = next;
             }
@@ -482,12 +485,17 @@ pub fn now_unix_s() -> i64 {
         .unwrap_or(0)
 }
 
-/// Best-effort local UTC offset in seconds (POSIX `localtime_r` on macOS/Unix;
-/// `0` fallback if unavailable).
+/// Local UTC offset in seconds now.
 pub fn local_utc_offset_s() -> i64 {
+    utc_offset_at(now_unix_s())
+}
+
+/// Best-effort local UTC offset in seconds at `ts`, which differs from today's on
+/// the other side of a daylight-saving change (`0` if unavailable).
+fn utc_offset_at(ts: i64) -> i64 {
     #[cfg(unix)]
     {
-        let now = now_unix_s() as libc::time_t;
+        let now = ts as libc::time_t;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         let ptr = unsafe { libc::localtime_r(&now, &mut tm) };
         if !ptr.is_null() {
@@ -495,15 +503,41 @@ pub fn local_utc_offset_s() -> i64 {
         }
         0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+        };
+        // FILETIME counts 100 ns units from 1601-01-01.
+        const EPOCH_1601_S: i64 = 11_644_473_600;
+        let ticks = ts.saturating_add(EPOCH_1601_S).max(0).saturating_mul(10_000_000) as u64;
+        let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut parts: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut shifted: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let ok = unsafe {
+            FileTimeToSystemTime(&utc, &mut parts) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &parts, &mut shifted) != 0
+                && SystemTimeToFileTime(&shifted, &mut local) != 0
+        };
+        if !ok {
+            return 0;
+        }
+        let local = (u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime);
+        // Rounded, because SYSTEMTIME only carries milliseconds.
+        ((local as i64 - ticks as i64) as f64 / 10_000_000.0).round() as i64
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = ts;
         0
     }
 }
 
 /// Format a Unix timestamp as `HH:MM` in local time for History rows.
 pub fn format_hhmm(ts: i64) -> String {
-    let local = ts.saturating_add(local_utc_offset_s()).rem_euclid(86_400);
+    let local = ts.saturating_add(utc_offset_at(ts)).rem_euclid(86_400);
     let h = local / 3600;
     let m = (local % 3600) / 60;
     format!("{h:02}:{m:02}")
@@ -511,7 +545,7 @@ pub fn format_hhmm(ts: i64) -> String {
 
 /// Format a Unix timestamp as `HH:MM:SS` in local time for AI Activity rows.
 pub fn format_hhmmss(ts: i64) -> String {
-    let local = ts.saturating_add(local_utc_offset_s()).rem_euclid(86_400);
+    let local = ts.saturating_add(utc_offset_at(ts)).rem_euclid(86_400);
     let h = local / 3600;
     let m = (local % 3600) / 60;
     let s = local % 60;
@@ -822,5 +856,33 @@ mod tests {
         let written = fs::read(&p).expect("history.json written");
         assert!(written.len() <= MAX_BYTES, "wrote {} bytes > {}", written.len(), MAX_BYTES);
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn rows_from_memory_and_disk_stay_in_spoken_order() {
+        let p = tmp_path("merge-order");
+        let mut store = HistoryStore::load_from(p.clone(), true, false, 30);
+        let now = now_unix_s();
+        for (step, text) in ["A", "B", "C"].into_iter().enumerate() {
+            store.set_policy(text != "B", false, 30);
+            store.record(
+                "Notes".into(), AppCategory::Notes, "English".into(), WritingStyle::Clean,
+                text, text.into(), 1, 1.0, 1.0, true, String::new(),
+            );
+            store.entries.last_mut().unwrap().ts = now - 30 + step as i64;
+            if text != "B" { store.save().unwrap(); }
+        }
+        store.set_policy(false, false, 30);
+        store.set_policy(true, false, 30);
+        assert_eq!(store.last_text(), Some("C"));
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn the_utc_offset_is_a_real_one_on_either_side_of_the_year() {
+        for ts in [1_767_225_600, 1_782_864_000] {
+            let offset = utc_offset_at(ts);
+            assert!((-14 * 3600..=14 * 3600).contains(&offset) && offset % 900 == 0, "{offset}");
+        }
     }
 }

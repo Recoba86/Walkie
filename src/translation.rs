@@ -364,6 +364,14 @@ pub fn invalidate() -> bool {
     ACTIVE.swap(0, Ordering::AcqRel) != 0
 }
 
+/// `Esc` while nothing is being recorded: withdraw the translation or the polished
+/// dictation that is on its way. Returns whether there was one.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn cancel_pending() -> bool {
+    let polishing = crate::dictation::cancel();
+    invalidate() || polishing
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 static BINDINGS: std::sync::RwLock<(u64, Vec<(Chord, Mode)>)> =
     std::sync::RwLock::new((0, Vec::new()));

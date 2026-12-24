@@ -160,7 +160,9 @@ pub const VAD_FILE: &str = "silero_vad.onnx";
 pub const VAD_GZ_SHA256: &str = "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13";
 pub const VAD_GZ_GIT_BLOB_SHA: &str = "a7c248644718ed29544de783889463a292995045";
 pub const TINYASR_COMMIT_API_URL: &str =
-    "https://api.github.com/repos/dkaraush/tinyasr/commits/main";
+    // The list form: a single commit's document carries its whole patch, which grows
+    // with the commit and has already outgrown any sensible cap.
+    "https://api.github.com/repos/dkaraush/tinyasr/commits?sha=main&per_page=1";
 pub const TINYASR_CONTENTS_API_BASE: &str =
     "https://api.github.com/repos/dkaraush/tinyasr/contents/models";
 pub const TINYASR_RAW_BASE: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr";
@@ -667,10 +669,11 @@ pub fn diff_model_updates(
     }
 }
 
-pub fn check_model_updates(installed_files: &[String]) -> Result<ModelUpdateReport, String> {
-    let commit_bytes = crate::update::fetch_github_json(TINYASR_COMMIT_API_URL, 64 * 1024)?;
-    let commit_val: serde_json::Value = serde_json::from_slice(&commit_bytes)
-        .map_err(|e| format!("invalid tinyasr commit JSON: {e}"))?;
+/// `(sha, date, first line of the message)` of the newest commit in the list.
+fn parse_latest_commit(json: &[u8]) -> Result<(String, String, String), String> {
+    let list: serde_json::Value =
+        serde_json::from_slice(json).map_err(|e| format!("invalid tinyasr commit JSON: {e}"))?;
+    let commit_val = &list[0];
     let commit = commit_val
         .get("sha")
         .and_then(|v| v.as_str())
@@ -695,6 +698,12 @@ pub fn check_model_updates(installed_files: &[String]) -> Result<ModelUpdateRepo
     } else {
         first_line.to_owned()
     };
+    Ok((commit, commit_date, commit_summary))
+}
+
+pub fn check_model_updates(installed_files: &[String]) -> Result<ModelUpdateReport, String> {
+    let commit_bytes = crate::update::fetch_github_json(TINYASR_COMMIT_API_URL, 64 * 1024)?;
+    let (commit, commit_date, commit_summary) = parse_latest_commit(&commit_bytes)?;
 
     let contents_url = format!("{TINYASR_CONTENTS_API_BASE}?ref={commit}");
     let contents_bytes = crate::update::fetch_github_json(&contents_url, 256 * 1024)?;
@@ -712,13 +721,21 @@ pub fn check_model_updates(installed_files: &[String]) -> Result<ModelUpdateRepo
     ))
 }
 
+/// Returns the files that were replaced and, separately, what stopped the rest: a
+/// file already on disk has to be reloaded even when a later one failed.
 pub fn apply_model_updates(
     updates: &[ModelUpdateItem],
     vad_path: Option<&Path>,
     asr_path: Option<&Path>,
     progress: impl FnMut(usize, usize, &str, u64, u64),
-) -> Result<Vec<String>, String> {
-    apply_model_updates_in(&dir(), updates, vad_path, asr_path, progress)
+) -> (Vec<String>, Option<String>) {
+    let mut updated = Vec::with_capacity(updates.len());
+    let result = apply_model_updates_in(&dir(), updates, vad_path, asr_path, progress, http_get_any, &mut updated);
+    (updated, result.err())
+}
+
+fn http_get_any(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+    http_get(url, progress)
 }
 
 fn apply_model_updates_in(
@@ -727,7 +744,9 @@ fn apply_model_updates_in(
     vad_path: Option<&Path>,
     asr_path: Option<&Path>,
     mut progress: impl FnMut(usize, usize, &str, u64, u64),
-) -> Result<Vec<String>, String> {
+    fetch: impl Fn(&str, &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String>,
+    updated: &mut Vec<String>,
+) -> Result<(), String> {
     for item in updates {
         if !is_allowed_model_file(&item.file) {
             return Err(format!("disallowed model file {:?}", item.file));
@@ -743,12 +762,11 @@ fn apply_model_updates_in(
     let mut manifest = load_manifest_from(dest_dir);
     let mut vad_bytes: Option<Vec<u8>> = None;
     let mut asr_bytes: Option<Vec<u8>> = None;
-    let mut updated = Vec::with_capacity(updates.len());
     let total_files = updates.len();
 
     for (idx, item) in updates.iter().enumerate() {
         let url = format!("{TINYASR_RAW_BASE}/{}/models/{}.gz", item.commit, item.file);
-        let gz = http_get(&url, |got, total| {
+        let gz = fetch(&url, &mut |got, total| {
             progress(idx + 1, total_files, &item.file, got, total);
         })?;
         let actual_blob = git_blob_sha1_hex(&gz);
@@ -816,7 +834,7 @@ fn apply_model_updates_in(
         updated.push(item.file.clone());
     }
 
-    Ok(updated)
+    Ok(())
 }
 
 fn download(
@@ -1557,6 +1575,49 @@ mod tests {
         assert_eq!(legacy_report.updates[0].file, "fa.tzf");
     }
 
+    fn no_network(url: &str, _: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+        Err(format!("no network in tests: {url}"))
+    }
+
+    #[test]
+    fn the_newest_commit_is_read_from_the_list_form() {
+        let sha = "a".repeat(40);
+        let json = format!(
+            r#"[{{"sha":"{sha}","commit":{{"committer":{{"date":"2026-12-15T10:00:00Z"}},"message":"\n\nNew model\nbody"}}}}]"#
+        );
+        assert_eq!(
+            parse_latest_commit(json.as_bytes()).unwrap(),
+            (sha, "2026-12-15".into(), "New model".into())
+        );
+        assert!(parse_latest_commit(b"[]").is_err());
+        assert!(TINYASR_COMMIT_API_URL.contains("per_page=1"));
+    }
+
+    #[test]
+    fn a_failed_update_still_reports_the_files_already_replaced() {
+        use std::io::Write;
+        let root = temp_dir("apply_partial");
+        // Without a recogniser to pair it with, the VAD file is only hash-checked.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(b"voice activity model").unwrap();
+        let gz = gz.finish().unwrap();
+        let item = |file: &str, sha: String| ModelUpdateItem {
+            file: file.into(),
+            label: file.into(),
+            size_bytes: 1,
+            remote_blob_sha: sha,
+            commit: "b".repeat(40),
+            commit_date: "2026-12-15".into(),
+        };
+        let updates = [item(VAD_FILE, git_blob_sha1_hex(&gz)), item("fa.tzf", "c".repeat(40))];
+        let mut updated = Vec::new();
+        let result = apply_model_updates_in(&root, &updates, None, None, |_, _, _, _, _| {}, |url, _| {
+            if url.contains(VAD_FILE) { Ok(gz.clone()) } else { Err("connection lost".into()) }
+        }, &mut updated);
+        assert_eq!(result, Err("connection lost".into()));
+        assert_eq!(updated, [VAD_FILE]);
+    }
+
     #[test]
     fn apply_model_updates_rejects_disallowed_file_and_bad_hashes() {
         let root = temp_dir("apply_reject");
@@ -1568,7 +1629,7 @@ mod tests {
             commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
             commit_date: "2026-12-15".into(),
         };
-        assert!(apply_model_updates_in(&root, &[bad_file], None, None, |_, _, _, _, _| {}).is_err());
+        assert!(apply_model_updates_in(&root, &[bad_file], None, None, |_, _, _, _, _| {}, no_network, &mut Vec::new()).is_err());
 
         let bad_sha = ModelUpdateItem {
             file: "fa.tzf".into(),
@@ -1578,7 +1639,7 @@ mod tests {
             commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
             commit_date: "2026-12-15".into(),
         };
-        assert!(apply_model_updates_in(&root, &[bad_sha], None, None, |_, _, _, _, _| {}).is_err());
+        assert!(apply_model_updates_in(&root, &[bad_sha], None, None, |_, _, _, _, _| {}, no_network, &mut Vec::new()).is_err());
 
         let bad_commit = ModelUpdateItem {
             file: "fa.tzf".into(),
@@ -1588,7 +1649,7 @@ mod tests {
             commit: "main".into(),
             commit_date: "2026-12-15".into(),
         };
-        assert!(apply_model_updates_in(&root, &[bad_commit], None, None, |_, _, _, _, _| {}).is_err());
+        assert!(apply_model_updates_in(&root, &[bad_commit], None, None, |_, _, _, _, _| {}, no_network, &mut Vec::new()).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

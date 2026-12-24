@@ -46,6 +46,8 @@ pub struct CaptureInfo {
     pub format: String,
     /// Milliseconds from asking for the stream to it playing.
     pub open_ms: f64,
+    /// The clock `CallbackStats::first_us` counts from.
+    pub opened_at: Instant,
     pub resampled: bool,
     /// Device-rate frames per resampler chunk (§6.2: 1024).
     pub chunk: usize,
@@ -84,11 +86,25 @@ struct CallbackStats {
 
 pub struct Capture {
     pub info: CaptureInfo,
+    stats: Arc<CallbackStats>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<CaptureSummary, String>>>,
 }
 
 impl Capture {
+    /// When the first sample the device delivered was captured, or `None` before
+    /// the first callback. Key-up cutoffs are measured from here: the stream runs
+    /// before `start` returns, so any later reference would trim the tail.
+    pub fn first_sample_at(&self) -> Option<Instant> {
+        if self.stats.calls.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let first = self.info.opened_at + Duration::from_micros(self.stats.first_us.load(Ordering::Relaxed));
+        let frames = self.stats.first_frames.load(Ordering::Relaxed) as f64;
+        let buffered = Duration::from_secs_f64(frames / f64::from(self.info.rate.max(1)));
+        first.checked_sub(buffered)
+    }
+
     /// Stop the device, take what the callback already wrote, flush the
     /// resampler's tail, and close the 16 kHz ring.
     pub fn stop(&mut self) -> Result<CaptureSummary, String> {
@@ -118,7 +134,7 @@ impl Drop for Capture {
 pub fn start(want: Option<&str>) -> Result<(Capture, Consumer), String> {
     let want = want.map(str::to_owned);
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<Result<(CaptureInfo, Consumer), String>>();
+    let (tx, rx) = mpsc::channel::<Result<(CaptureInfo, Arc<CallbackStats>, Consumer), String>>();
 
     let thread_stop = stop.clone();
     let handle = thread::spawn(move || {
@@ -135,7 +151,7 @@ pub fn start(want: Option<&str>) -> Result<(Capture, Consumer), String> {
             Some(c) => c,
             None => return Err(String::from("internal: the capture ring was handed out twice")),
         };
-        if tx.send(Ok((info, consumer))).is_err() {
+        if tx.send(Ok((info, opened.stats.clone(), consumer))).is_err() {
             // The caller went away before the stream was reported ready.
             return Ok(opened.summary_before_pump());
         }
@@ -143,7 +159,9 @@ pub fn start(want: Option<&str>) -> Result<(Capture, Consumer), String> {
     });
 
     match rx.recv_timeout(OPEN_TIMEOUT) {
-        Ok(Ok((info, consumer))) => Ok((Capture { info, stop, handle: Some(handle) }, consumer)),
+        Ok(Ok((info, stats, consumer))) => {
+            Ok((Capture { info, stats, stop, handle: Some(handle) }, consumer))
+        }
         Ok(Err(e)) => {
             let _ = handle.join();
             Err(e)
@@ -165,10 +183,54 @@ pub fn start(want: Option<&str>) -> Result<(Capture, Consumer), String> {
     }
 }
 
+/// An open stream that is really stopped when it goes away.
+///
+/// cpal's CoreAudio backend keeps a reference cycle for a device picked by name
+/// (its disconnect listener owns the stream), so dropping the `Stream` alone
+/// neither stops the audio unit nor frees what its callback owns: the microphone
+/// stayed live for the life of the process, one more unit per dictation. Pausing
+/// stops it explicitly, and emptying `slot` frees the ring even if cpal leaks.
+struct Mic {
+    stream: Stream,
+    slot: RawSlot,
+}
+
+type RawSlot = Arc<Mutex<Option<Producer>>>;
+
+impl Drop for Mic {
+    fn drop(&mut self) {
+        let _ = self.stream.pause();
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// How long a stream that has delivered audio may stay silent (no callbacks at
+/// all, not quiet audio) before the device counts as lost. CoreAudio does not
+/// report the default device going away, so silence is the only sign.
+const STALL_LIMIT: Duration = Duration::from_secs(3);
+
+/// Tracks callback progress; `stalled` is true once a running stream went quiet.
+struct Stall {
+    calls: u64,
+    since: Instant,
+}
+
+impl Stall {
+    fn stalled(&mut self, calls: u64, now: Instant) -> bool {
+        if calls != self.calls {
+            self.calls = calls;
+            self.since = now;
+        }
+        calls > 0 && now.saturating_duration_since(self.since) >= STALL_LIMIT
+    }
+}
+
 struct Opened {
     info: CaptureInfo,
     /// `None` once the device has been stopped.
-    stream: Option<Stream>,
+    stream: Option<Mic>,
     /// Left here only to be handed to the caller of `start`.
     out_consumer: Option<Consumer>,
     raw: Consumer,
@@ -205,9 +267,18 @@ impl Opened {
         let mut scratch = vec![0f32; 8192 * channels];
         let mut mono: Vec<f32> = Vec::with_capacity(8192);
 
+        let mut stall = Stall { calls: 0, since: t0 };
+
         while !stop.load(Ordering::Acquire) {
             let got = self.raw.read(&mut scratch);
             if got == 0 {
+                if stall.stalled(self.stats.calls.load(Ordering::Relaxed), Instant::now()) {
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut error) = self.stats.error.lock() {
+                        error.get_or_insert_with(|| String::from("the microphone stopped delivering audio"));
+                    }
+                    break;
+                }
                 thread::sleep(POLL);
                 continue;
             }
@@ -287,9 +358,11 @@ fn open(want: Option<String>, stop: &Arc<AtomicBool>) -> Result<Opened, String> 
 
     let stats = Arc::new(CallbackStats::default());
     let start = Instant::now();
-    let stream = build(&device, &config, samples, channels, raw_prod, stats.clone(), stop.clone(), start)
+    let slot: RawSlot = Arc::new(Mutex::new(Some(raw_prod)));
+    let stream = build(&device, &config, samples, channels, slot.clone(), stats.clone(), stop.clone(), start)
         .map_err(|e| format!("{name} at {rate} Hz, {channels} channel(s), {}: {e}", format_name(samples)))?;
-    stream.play().map_err(|e| format!("{name} opened but would not start: {e}"))?;
+    let mic = Mic { stream, slot };
+    mic.stream.play().map_err(|e| format!("{name} opened but would not start: {e}"))?;
     let open_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     if stop.load(Ordering::Acquire) {
@@ -303,12 +376,13 @@ fn open(want: Option<String>, stop: &Arc<AtomicBool>) -> Result<Opened, String> 
         channels,
         format: format_name(samples),
         open_ms,
+        opened_at: start,
         resampled,
         chunk: CHUNK,
     };
     let opened = Opened {
         info,
-        stream: Some(stream),
+        stream: Some(mic),
         out_consumer: Some(out_cons),
         raw: raw_cons,
         out: out_prod,
@@ -330,18 +404,30 @@ pub fn devices() -> Result<Vec<String>, String> {
     Ok(all.filter_map(|d| d.name().ok()).collect())
 }
 
+/// The saved name exactly if it is there, otherwise the first name containing it
+/// (`--device` takes a part of a name): "AirPods" must not pick "Sam's AirPods Pro"
+/// while a device called just that is connected.
+fn pick_name(names: &[String], want: &str) -> Option<usize> {
+    let lower = want.to_lowercase();
+    names
+        .iter()
+        .position(|n| n == want)
+        .or_else(|| names.iter().position(|n| n.to_lowercase() == lower))
+        .or_else(|| names.iter().position(|n| n.to_lowercase().contains(&lower)))
+}
+
 fn select(host: &cpal::Host, want: Option<&str>) -> Result<Device, String> {
     let all: Vec<Device> = host
         .input_devices()
         .map_err(|e| format!("could not enumerate input devices: {e}"))?
         .collect();
     match want {
-        Some(sub) => {
-            let lower = sub.to_lowercase();
-            all.into_iter()
-                .find(|d| d.name().map(|n| n.to_lowercase().contains(&lower)).unwrap_or(false))
+        Some(want) => {
+            let names: Vec<String> = all.iter().map(|d| d.name().unwrap_or_default()).collect();
+            pick_name(&names, want)
+                .and_then(|index| all.into_iter().nth(index))
                 .ok_or_else(|| {
-                    format!("no input device matches {sub:?}\n  run `walkie-phase1 devices` to see what is there")
+                    format!("the microphone {want:?} is not connected — choose another one in Settings")
                 })
         }
         None => host
@@ -361,17 +447,17 @@ fn build(
     config: &StreamConfig,
     samples: SampleFormat,
     channels: usize,
-    producer: Producer,
+    slot: RawSlot,
     stats: Arc<CallbackStats>,
     stop: Arc<AtomicBool>,
     start: Instant,
 ) -> Result<Stream, String> {
     match samples {
-        SampleFormat::F32 => make::<f32>(device, config, channels, producer, stats, stop, start),
-        SampleFormat::I16 => make::<i16>(device, config, channels, producer, stats, stop, start),
-        SampleFormat::U16 => make::<u16>(device, config, channels, producer, stats, stop, start),
-        SampleFormat::I32 => make::<i32>(device, config, channels, producer, stats, stop, start),
-        SampleFormat::U32 => make::<u32>(device, config, channels, producer, stats, stop, start),
+        SampleFormat::F32 => make::<f32>(device, config, channels, slot, stats, stop, start),
+        SampleFormat::I16 => make::<i16>(device, config, channels, slot, stats, stop, start),
+        SampleFormat::U16 => make::<u16>(device, config, channels, slot, stats, stop, start),
+        SampleFormat::I32 => make::<i32>(device, config, channels, slot, stats, stop, start),
+        SampleFormat::U32 => make::<u32>(device, config, channels, slot, stats, stop, start),
         other => Err(format!(
             "samples are {other:?}; only f32, i16, u16, i32 and u32 are handled"
         )),
@@ -385,7 +471,7 @@ fn make<T: cpal::SizedSample + ToF32>(
     device: &Device,
     config: &StreamConfig,
     channels: usize,
-    producer: Producer,
+    slot: RawSlot,
     stats: Arc<CallbackStats>,
     stop: Arc<AtomicBool>,
     start: Instant,
@@ -402,16 +488,22 @@ fn make<T: cpal::SizedSample + ToF32>(
         error_stop.store(true, Ordering::Release);
     };
     let on_data = move |data: &[T], _: &cpal::InputCallbackInfo| {
+        // Uncontended while the stream runs: the only other holder is `Mic::drop`,
+        // after which there is nothing left to record.
+        let Ok(producer) = slot.try_lock() else { return };
+        let Some(producer) = producer.as_ref() else { return };
         producer.write_frames_iter(data.iter().map(|s| s.to_f32()), channels);
 
         let frames = (data.len() / channels) as u64;
-        let call = stats.calls.fetch_add(1, Ordering::Relaxed);
-        stats.frames.fetch_add(frames, Ordering::Relaxed);
-        stats.max_frames.fetch_max(frames, Ordering::Relaxed);
-        if call == 0 {
+        // The first-callback figures are stored before `calls` is published, so a
+        // reader that sees a callback also sees when it happened.
+        if stats.calls.load(Ordering::Relaxed) == 0 {
             stats.first_frames.store(frames, Ordering::Relaxed);
             stats.first_us.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        stats.frames.fetch_add(frames, Ordering::Relaxed);
+        stats.max_frames.fetch_max(frames, Ordering::Relaxed);
+        stats.calls.fetch_add(1, Ordering::Release);
     };
     device
         .build_input_stream::<T, _, _>(config, on_data, on_error, None)
@@ -455,4 +547,30 @@ impl ToF32 for u32 {
 
 fn format_name(f: SampleFormat) -> String {
     format!("{f:?}").to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_microphone_name_is_matched_exactly_before_partially() {
+        let names = ["Sam's AirPods Pro", "AirPods", "USB Mic"].map(String::from);
+        assert_eq!(pick_name(&names, "AirPods"), Some(1));
+        assert_eq!(pick_name(&names, "airpods"), Some(1));
+        assert_eq!(pick_name(&names, "usb"), Some(2));
+        assert_eq!(pick_name(&names, "Studio Display"), None);
+    }
+
+    #[test]
+    fn a_stream_is_lost_only_after_it_ran_and_then_went_silent() {
+        let t0 = Instant::now();
+        let mut stall = Stall { calls: 0, since: t0 };
+        // A Bluetooth microphone may take seconds to deliver its first buffer.
+        assert!(!stall.stalled(0, t0 + STALL_LIMIT * 3));
+        assert!(!stall.stalled(1, t0 + STALL_LIMIT * 3));
+        assert!(!stall.stalled(1, t0 + STALL_LIMIT * 3 + STALL_LIMIT / 2));
+        assert!(!stall.stalled(2, t0 + STALL_LIMIT * 5));
+        assert!(stall.stalled(2, t0 + STALL_LIMIT * 6));
+    }
 }

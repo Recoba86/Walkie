@@ -47,6 +47,8 @@ const BATCH: usize = 24;
 const BATCH_PAUSE: Duration = Duration::from_millis(1);
 const MODIFIER_WAIT: Duration = Duration::from_millis(200);
 const VK_V: u16 = 0x56;
+const CLIPBOARD_TRIES: u32 = 5;
+const CLIPBOARD_RETRY: Duration = Duration::from_millis(10);
 
 static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -323,6 +325,12 @@ pub fn validate_for_send(target: &Target, sent: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// UTF-16 units to type. A line break goes in as the carriage return the Enter key
+/// produces: Chromium-based editors drop a typed U+000A.
+fn text_units(text: &str) -> Vec<u16> {
+    text.replace("\r\n", "\r").replace('\n', "\r").encode_utf16().collect()
+}
+
 fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
     let step = max_batch.max(2);
     let mut out = Vec::new();
@@ -361,7 +369,7 @@ fn unit(value: u16, keyup: bool) -> INPUT {
     }
 }
 
-fn vk_input(vk: u16, keyup: bool) -> INPUT {
+pub(super) fn vk_input(vk: u16, keyup: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
@@ -401,7 +409,7 @@ unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> bool {
 /// valid non-NULL owner HWND (MSDN requirement).
 struct ClipboardOwner(HWND);
 impl ClipboardOwner {
-    fn create() -> Result<Self, String> {
+    fn create() -> Option<Self> {
         let cls = wide_nul("STATIC");
         let empty = wide_nul("");
         let hwnd = unsafe {
@@ -420,11 +428,7 @@ impl ClipboardOwner {
                 std::ptr::null_mut(),
             )
         };
-        if hwnd.is_null() {
-            Err(String::from("could not create message-only clipboard owner window"))
-        } else {
-            Ok(Self(hwnd))
-        }
+        (!hwnd.is_null()).then(|| Self(hwnd))
     }
 }
 impl Drop for ClipboardOwner {
@@ -435,17 +439,41 @@ impl Drop for ClipboardOwner {
     }
 }
 
+/// What became of a clipboard write that did not lose any clipboard data.
+enum ClipboardWrite {
+    Written,
+    /// Rich non-text data is on the clipboard and was left alone.
+    KeptRich,
+    /// The clipboard could not be taken over; whatever is on it is untouched.
+    Unavailable(&'static str),
+}
+
+/// Open the clipboard, waiting briefly for another process to let go of it.
+fn open_clipboard(owner: &ClipboardOwner) -> bool {
+    (0..CLIPBOARD_TRIES).any(|attempt| {
+        if attempt > 0 {
+            thread::sleep(CLIPBOARD_RETRY);
+        }
+        unsafe { OpenClipboard(owner.0) != 0 }
+    })
+}
+
 /// Explicitly copy UTF-8 text to the Windows clipboard (used by History Copy).
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let _guard = CLIPBOARD_LOCK.lock().map_err(|_| String::from("clipboard lock poisoned"))?;
-    write_clipboard_locked(text, false, false).map(|_| ())
+    match write_clipboard_locked(text, false, false)? {
+        ClipboardWrite::Unavailable(reason) => Err(reason.to_owned()),
+        ClipboardWrite::Written | ClipboardWrite::KeptRich => Ok(()),
+    }
 }
 
 /// Atomically open the clipboard with a Walkie-owned HWND, inspect all formats
 /// via `EnumClipboardFormats` when `require_plain` is true, and write `text`.
-/// Returns `Ok(true)` if written, `Ok(false)` if rich non-text data was preserved.
-fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> Result<bool, String> {
-    let owner = ClipboardOwner::create()?;
+/// Fails only after the old clipboard contents are gone.
+fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> Result<ClipboardWrite, String> {
+    let Some(owner) = ClipboardOwner::create() else {
+        return Ok(ClipboardWrite::Unavailable("could not create message-only clipboard owner window"));
+    };
     let units = wide_nul(text);
     let byte_slice =
         unsafe { std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) };
@@ -455,8 +483,8 @@ fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> R
     let fmt_history =
         unsafe { RegisterClipboardFormatW(wide_nul("CanIncludeInClipboardHistory").as_ptr()) };
 
-    if unsafe { OpenClipboard(owner.0) } == 0 {
-        return Err(String::from("could not open Windows clipboard"));
+    if !open_clipboard(&owner) {
+        return Ok(ClipboardWrite::Unavailable("could not open Windows clipboard"));
     }
 
     if require_plain {
@@ -473,7 +501,7 @@ fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> R
             if fmt == 0 {
                 if unsafe { GetLastError() } != 0 {
                     unsafe { CloseClipboard() };
-                    return Ok(false);
+                    return Ok(ClipboardWrite::KeptRich);
                 }
                 break;
             }
@@ -485,7 +513,7 @@ fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> R
                 || (fmt_history != 0 && fmt == fmt_history);
             if !allowed {
                 unsafe { CloseClipboard() };
-                return Ok(false);
+                return Ok(ClipboardWrite::KeptRich);
             }
         }
     }
@@ -493,7 +521,7 @@ fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> R
     let ok = unsafe {
         if EmptyClipboard() == 0 {
             CloseClipboard();
-            return Err(String::from("EmptyClipboard failed"));
+            return Ok(ClipboardWrite::Unavailable("EmptyClipboard failed"));
         }
         let placed = set_global_bytes(CF_UNICODETEXT as u32, byte_slice);
         if placed && transient {
@@ -509,7 +537,7 @@ fn write_clipboard_locked(text: &str, transient: bool, require_plain: bool) -> R
         placed
     };
     if ok {
-        Ok(true)
+        Ok(ClipboardWrite::Written)
     } else {
         Err(String::from("SetClipboardData failed"))
     }
@@ -548,12 +576,16 @@ pub fn deliver(
     if mode == DeliveryMode::ClipboardPaste {
         let _guard = CLIPBOARD_LOCK.lock().map_err(|_| String::from("clipboard lock poisoned"))?;
         validate_target(target, 0)?;
-        if !write_clipboard_locked(text, true, true)? {
-            drop(_guard);
-            let n = insert_direct_validated(text, target)?;
-            return Ok((n, Some("kept rich clipboard; typed directly")));
-        }
+        let fallback = match write_clipboard_locked(text, true, true)? {
+            ClipboardWrite::Written => None,
+            ClipboardWrite::KeptRich => Some("kept rich clipboard; typed directly"),
+            ClipboardWrite::Unavailable(_) => Some("clipboard busy; typed directly"),
+        };
         validate_target(target, 0)?;
+        if fallback.is_some() {
+            drop(_guard);
+            return Ok((insert_direct_validated(text, target)?, fallback));
+        }
         send_ctrl_v()?;
         return Ok((text.encode_utf16().count(), Some("pasted")));
     }
@@ -575,7 +607,7 @@ pub fn insert(text: &str, expect: isize) -> Result<usize, String> {
 }
 
 fn insert_direct_validated(text: &str, target: &Target) -> Result<usize, String> {
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let units = text_units(text);
     let mut sent = 0usize;
     for chunk in batch_utf16(&units, BATCH) {
         if sent > 0 {
@@ -644,6 +676,12 @@ mod tests {
         );
         let flat: Vec<u16> = batches.into_iter().flatten().copied().collect();
         assert_eq!(flat, units);
+    }
+
+    #[test]
+    fn line_breaks_are_typed_as_carriage_returns() {
+        let expected: Vec<u16> = "a\rb\rc".encode_utf16().collect();
+        assert_eq!(text_units("a\r\nb\nc"), expected);
     }
 
     #[test]

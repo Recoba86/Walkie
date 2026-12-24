@@ -57,6 +57,7 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW};
 
 use walkie::ai_polish;
+use walkie::dictation;
 use walkie::translation;
 use walkie::app::{Cmd, Event, Settings};
 use walkie::capture;
@@ -72,8 +73,8 @@ use walkie::platform::overlay::{self, Overlay};
 use walkie::platform::settings::{self, SettingsWindow};
 use walkie::platform::sound::{self, Cue};
 use walkie::platform::tray::{self, Tray};
-use walkie::polish::{self, PolishOptions, SnippetRule, VocabRule};
-use walkie::ptt::{self, End, Utterance};
+use walkie::polish::{SnippetRule, VocabRule};
+use walkie::ptt::{self, End};
 use walkie::sysinfo::physical_cores;
 use walkie::update::{self, UpdateCheck};
 
@@ -287,7 +288,7 @@ fn run() -> Result<(), String> {
     if let Some(msg) = &loaded.note {
         tell(msg, false);
     }
-    if loaded.first_run || loaded.note.is_some() {
+    if (loaded.first_run || loaded.note.is_some()) && !loaded.keep_file {
         if let Err(e) = config::save(&persisted_cfg) {
             tell(&e, true);
         }
@@ -441,7 +442,6 @@ fn run() -> Result<(), String> {
         pending_model_updates: Vec::new(),
         model_checking: false,
         model_updating: false,
-        session_seq: 0,
         devices: Vec::new(),
     };
     spawn_device_refresh(&app.tx);
@@ -469,6 +469,15 @@ fn run() -> Result<(), String> {
         };
     }
     let mut translations = translation::Pipeline::default();
+    let mut dictations = dictation::Queue::default();
+    let mut held_translation: Option<Event> = None;
+    macro_rules! deliver_ready {
+        () => {
+            while let Some(done) = dictations.advance(&app.cfg, &app.tx, args.dry_run) {
+                finish_dictation(&mut app, &pools, detector.is_some(), args.dry_run, done);
+            }
+        };
+    }
     if let Err(error) = translation::configure(&mut app.cfg) {
         tell(&error, true);
     }
@@ -483,6 +492,10 @@ fn run() -> Result<(), String> {
         };
 
         match event {
+            // Typed after the older dictation it would otherwise overtake.
+            Event::Translated(generation, result) if dictations.busy() => {
+                held_translation = Some(Event::Translated(generation, result));
+            }
             Event::Translated(generation, result) => {
                 if let Some(outcome) = translations.finish(generation, result, &app.cfg, &mut app.history, &app.tx) {
                     if let Some(strip) = overlay.as_ref() { strip.hide(); }
@@ -497,13 +510,39 @@ fn run() -> Result<(), String> {
                 }
             }
             Event::ExpireTranslation(generation) => translations.expire(generation),
+            Event::Polished(id, result) => {
+                dictations.polished(id, result);
+                deliver_ready!();
+                if !dictations.busy() {
+                    queued.extend(held_translation.take());
+                    if args.once && !translations.busy() { break; }
+                }
+            }
+            Event::Ptt(Ptt::Cancel) if dictations.busy() => {
+                dictations.clear();
+                // `Esc` withdraws a translation that waited behind the dictation too.
+                held_translation = None;
+                if translations.busy() {
+                    translations.reset();
+                    if let Some(strip) = overlay.as_ref() { strip.hide(); }
+                }
+                sound::play(Cue::Cancel, app.cfg.sound_cues);
+                publish_app(&pools, &app, "Ready", "Dictation cancelled", detector.is_some());
+                if args.once { break; }
+            }
             Event::Ptt(Ptt::Cancel) if translations.busy() => {
                 translations.reset();
                 if let Some(strip) = overlay.as_ref() { strip.hide(); }
                 publish_app(&pools, &app, "Ready", "Translation cancelled", detector.is_some());
                 if args.once { break; }
             }
-            Event::Ptt(Ptt::Up(_) | Ptt::Cancel | Ptt::PendingGap(_) | Ptt::HandsFree) => continue,
+            // The second tap of a gesture whose recording never started: without this
+            // the hook would wait for a press that ends it, and swallow that one.
+            Event::Ptt(Ptt::HandsFree) => {
+                hotkey::notify_session_ended();
+                continue;
+            }
+            Event::Ptt(Ptt::Up(_) | Ptt::Cancel | Ptt::PendingGap(_)) => continue,
             Event::Ptt(Ptt::Switch(request)) | Event::SelectProfile(request) => {
                 match translation::switch(request, &mut app.cfg, &mut app.persisted_cfg) {
                     Ok(true) => {
@@ -523,8 +562,6 @@ fn run() -> Result<(), String> {
                 if translations.busy() { if let Some(strip) = overlay.as_ref() { strip.hide(); } }
                 translations.reset();
                 let selected = app.cfg.translation.recording();
-                app.session_seq = app.session_seq.wrapping_add(1);
-                let session_id = app.session_seq;
                 let target = inject::snapshot_target();
                 let pill = indicator.as_ref();
                 if let Some(pill) = pill {
@@ -602,6 +639,7 @@ fn run() -> Result<(), String> {
                             pill.level(peak);
                         }
                     },
+                    hotkey::notify_session_ended,
                 );
                 if switching.is_none() && let Some(pill) = pill {
                     pill.hide();
@@ -645,8 +683,7 @@ fn run() -> Result<(), String> {
                         );
                     }
                     Ok(utterance) if selected.is_some() => {
-                        if utterance.end != End::Released { hotkey::notify_session_ended(); }
-                        match translations.start(selected.unwrap(), utterance, target, &app.cfg, &app.tx, args.dry_run) {
+                        match translations.start(selected.unwrap(), utterance, target, &app.cfg, &mut app.history, &app.tx, args.dry_run) {
                             Ok(()) => {
                                 if let Some(strip) = overlay.as_ref() { strip.show("Translating… · Esc to cancel"); }
                                 publish_app(&pools, &app, "Translating…", "Esc to cancel", detector.is_some());
@@ -658,49 +695,12 @@ fn run() -> Result<(), String> {
                         }
                     }
                     Ok(u) => {
-                        if matches!(u.end, End::Capped | End::DeviceLost) {
-                            hotkey::notify_session_ended();
-                        }
-                        let (detail, typed, final_text, style, ai_note) =
-                            deliver(&u, session_id, &target, args.dry_run, &app.cfg);
-                        if typed {
-                            sound::play(Cue::Stop, app.cfg.sound_cues);
-                        } else if !u.text.trim().is_empty() {
-                            sound::play(Cue::Cancel, app.cfg.sound_cues);
-                        }
-                        if !args.dry_run && target.allows_history() && !final_text.trim().is_empty() {
-                            app.history.record(
-                                target.app_name.clone(),
-                                target.category,
-                                langs::label(&u.lang).to_owned(),
-                                style,
-                                &u.text,
-                                final_text,
-                                u.words,
-                                u.held_ms / 1000.0,
-                                u.release_to_text_ms,
-                                typed,
-                                ai_note.unwrap_or_default(),
-                            );
-                            if let Some(error) = app.history.take_error() {
-                                tell(&format!("History storage error:\n{error}"), true);
-                            }
-                        }
-                        publish_app(
-                            &pools,
-                            &app,
-                            if u.end == End::DeviceLost { "Microphone disconnected" } else { "Ready" },
-                            &detail,
-                            detector.is_some(),
-                        );
-                        if target.allows_history() && !u.text.trim().is_empty() {
-                            home::add_log(home::LogRow {
-                                lang: langs::label(&u.lang).to_owned(),
-                                words: u.words,
-                                spoke_s: u.held_ms / 1000.0,
-                                wrote_ms: u.release_to_text_ms,
-                                ok: typed,
-                            });
+                        let lost = u.end == End::DeviceLost;
+                        dictations.push(u, target, args.dry_run, &app.cfg);
+                        deliver_ready!();
+                        if dictations.busy() {
+                            let status = if lost { "Microphone disconnected" } else { "Polishing…" };
+                            publish_app(&pools, &app, status, "Esc to cancel", detector.is_some());
                         }
                     }
                     Err(e) => {
@@ -720,7 +720,7 @@ fn run() -> Result<(), String> {
                 // Oldest first, so two commands keep the order they were clicked.
                 if !translations.busy() && let Some(selection) = selected { selection.session.retire(); }
                 queued.extend(deferred);
-                if args.once && !translations.busy() {
+                if args.once && !translations.busy() && !dictations.busy() {
                     break;
                 }
             }
@@ -837,30 +837,31 @@ fn run() -> Result<(), String> {
                     home::update(|v| v.model_update_status = Some(msg));
                 }
             }
-            Event::ModelsUpdated(res) => {
+            Event::ModelsUpdated { files, error } => {
                 app.model_updating = false;
-                match res {
-                    Ok(files) => {
-                        if files.iter().any(|f| f == langs::VAD_FILE) {
-                            pools.forget_all();
-                        } else {
-                            for f in &files {
-                                if f.ends_with(".tzf") {
-                                    pools.forget(f);
-                                }
-                            }
+                if files.iter().any(|f| f == langs::VAD_FILE) {
+                    pools.forget_all();
+                } else {
+                    for f in &files {
+                        if f.ends_with(".tzf") {
+                            pools.forget(f);
                         }
-                        if files.iter().any(|f| f == langs::DETECTOR) {
-                            detector = pools.detector_path().and_then(|p| Detector::load(&p).ok());
-                        }
-                        if files.iter().any(|f| f == "fa.tzf")
-                            && app.cfg.start_pack.as_deref() == Some("en-fa.tzf")
-                        {
-                            app.cfg.start_pack = Some(String::from("fa.tzf"));
-                            app.persisted_cfg.start_pack = app.cfg.start_pack.clone();
-                            app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
-                            let _ = config::save(&app.persisted_cfg);
-                        }
+                    }
+                }
+                if files.iter().any(|f| f == langs::DETECTOR) {
+                    detector = pools.detector_path().and_then(|p| Detector::load(&p).ok());
+                }
+                if files.iter().any(|f| f == "fa.tzf")
+                    && app.cfg.start_pack.as_deref() == Some("en-fa.tzf")
+                {
+                    app.cfg.start_pack = Some(String::from("fa.tzf"));
+                    app.persisted_cfg.start_pack = app.cfg.start_pack.clone();
+                    app.ptt_cfg.start_pack = app.cfg.start_pack.clone();
+                    let _ = config::save(&app.persisted_cfg);
+                }
+                app.pending_model_updates.retain(|item| !files.contains(&item.file));
+                match error {
+                    None => {
                         app.pending_model_updates.clear();
                         app.model_update_status = Some(format!(
                             "OK: Updated {} model(s) ({}) — active now",
@@ -869,7 +870,7 @@ fn run() -> Result<(), String> {
                         ));
                         publish_app(&pools, &app, "Ready", "Speech models updated and reloaded", detector.is_some());
                     }
-                    Err(e) => {
+                    Some(e) => {
                         app.model_update_status = Some(format!("Error: Model update failed: {e}"));
                         publish_app(&pools, &app, "Ready", "Model update failed", detector.is_some());
                         tell(&format!("Model update failed.\n\n{e}"), true);
@@ -888,7 +889,16 @@ fn run() -> Result<(), String> {
             },
             Event::DevicesLoaded(devices) => {
                 app.devices = devices;
-                publish_app(&pools, &app, "Ready", &format!("Hold {} and speak", app.chord.describe()), detector.is_some());
+                // Opening Settings lists the devices again: a request in progress keeps
+                // its status line.
+                let (status, detail) = if translations.busy() {
+                    ("Translating…", String::from("Esc to cancel"))
+                } else if dictations.busy() {
+                    ("Polishing…", String::from("Esc to cancel"))
+                } else {
+                    ("Ready", format!("Hold {} and speak", app.chord.describe()))
+                };
+                publish_app(&pools, &app, status, &detail, detector.is_some());
             }
             Event::Cmd(cmd) => match cmd {
                 Cmd::RetryTranslation => {
@@ -1160,9 +1170,11 @@ fn run() -> Result<(), String> {
                     persist_settings!();
                     publish_app(&pools, &app, "Ready", "Active icon color updated", detector.is_some());
                 }
+                Cmd::RefreshDevices => spawn_device_refresh(&app.tx),
                 Cmd::SetMicrophone(device) => {
                     let candidate = Config { device: device.clone(), ..app.persisted_cfg.clone() };
                     if let Err(error) = config::save(&candidate) {
+                        publish_app(&pools, &app, "Not saved", &error, detector.is_some());
                         tell(&error, true);
                         continue;
                     }
@@ -1297,7 +1309,7 @@ fn run() -> Result<(), String> {
                     let worker = app.tx.clone();
                     if let Err(e) = thread::Builder::new().name(String::from("walkie-model-update")).spawn(move || {
                         let progress_tx = worker.clone();
-                        let res = langs::apply_model_updates(
+                        let (files, error) = langs::apply_model_updates(
                             &updates,
                             vad_path.as_deref(),
                             asr_path.as_deref(),
@@ -1311,7 +1323,7 @@ fn run() -> Result<(), String> {
                                 });
                             },
                         );
-                        let _ = worker.send(Event::ModelsUpdated(res));
+                        let _ = worker.send(Event::ModelsUpdated { files, error });
                     }) {
                         app.model_updating = false;
                         app.model_update_status = Some(format!("Error: Could not start model update: {e}"));
@@ -1322,6 +1334,9 @@ fn run() -> Result<(), String> {
         }
     }
 
+    for done in dictations.abandon() {
+        finish_dictation(&mut app, &pools, detector.is_some(), args.dry_run, done);
+    }
     if let Some(w) = app.window.take() {
         w.close();
     }
@@ -1359,7 +1374,6 @@ struct App {
     pending_model_updates: Vec<langs::ModelUpdateItem>,
     model_checking: bool,
     model_updating: bool,
-    session_seq: u64,
     devices: Vec<String>,
 }
 
@@ -1487,97 +1501,49 @@ fn publish(
     });
 }
 
-/// Polish and deliver the words where the caret was, and say in the window what happened.
-fn deliver(
-    u: &Utterance,
-    session_id: u64,
-    target: &inject::Target,
-    dry_run: bool,
-    cfg: &Config,
-) -> (String, bool, String, polish::WritingStyle, Option<String>) {
-    let style = cfg.styles.get(target.category);
-    if u.text.is_empty() {
-        return (
-            format!("{} — nothing heard, try again", langs::label(&u.lang)),
-            false,
-            String::new(),
-            style,
-            None,
-        );
+/// Say what became of a dictation, and keep it in History.
+fn finish_dictation(app: &mut App, pools: &Pools, detecting: bool, dry_run: bool, done: dictation::Outcome) {
+    let u = &done.utterance;
+    if done.typed {
+        sound::play(Cue::Stop, app.cfg.sound_cues);
+    } else if !u.text.trim().is_empty() {
+        sound::play(Cue::Cancel, app.cfg.sound_cues);
     }
-    let opts = PolishOptions {
-        style,
-        category: target.category,
-        latinize_english_terms: cfg.latinize_english_terms,
-        enabled_vocab_packs: &cfg.enabled_vocab_packs,
-        custom_vocab: &cfg.custom_vocab,
-        snippets: &cfg.snippets,
-    };
-    let offline = polish::apply_offline(&u.text, &opts);
-    // Keep `--dry-run` strictly local and validate target BEFORE calling AI polish.
-    let mut ai_note: Option<String> = None;
-    let final_clean = if !dry_run && ai_polish::should_run(&cfg.ai_polish, style) {
-        if let Err(reason) = inject::validate_target(target, 0) {
-            return (
-                format!("{} · could not type it: {reason}", langs::label(&u.lang)),
-                false,
-                offline,
-                style,
-                Some(reason),
-            );
-        }
-        let ai_opts = PolishOptions {
-            latinize_english_terms: false,
-            ..opts
+    // Persist only non-empty, non-dry-run, non-protected utterances.
+    let keep = !dry_run && !done.text.trim().is_empty() && done.target.allows_history();
+    if keep {
+        let note = match done.note {
+            Some(note) => note,
+            None if !done.typed => done.detail.clone(),
+            None => String::new(),
         };
-        let ai_input = polish::apply_offline(&u.text, &ai_opts);
-        match ai_polish::polish_bounded(
-            session_id,
-            &ai_input,
-            style,
-            target.category,
-            cfg.latinize_english_terms,
-            &cfg.ai_polish,
-        ) {
-            Ok(polished) => polished,
-            Err(reason) => {
-                ai_note = Some(reason);
-                offline
-            }
+        app.history.record(
+            done.target.app_name.clone(),
+            done.target.category,
+            langs::label(&u.lang).to_owned(),
+            done.style,
+            &u.text,
+            done.text,
+            u.words,
+            u.held_ms / 1000.0,
+            u.release_to_text_ms,
+            done.typed,
+            note,
+        );
+        if let Some(error) = app.history.take_error() {
+            tell(&format!("History storage error:\n{error}"), true);
         }
-    } else {
-        offline
-    };
-    let mut text = final_clean.clone();
-    if cfg.trailing_space {
-        text.push(' ');
     }
-    if dry_run {
-        return (format!("{} · {text}", langs::label(&u.lang)), true, final_clean, style, ai_note);
-    }
-    match inject::deliver(&text, target, cfg.delivery_mode) {
-        Ok((n, note)) => {
-            let extra = note.map(|s| format!(" · {s}")).unwrap_or_default();
-            (
-                format!(
-                    "{} · {n} character(s) · {:.0} ms{extra}",
-                    langs::label(&u.lang),
-                    u.release_to_text_ms
-                ),
-                true,
-                final_clean,
-                style,
-                ai_note,
-            )
-        }
-        Err(e) => (
-            format!("{} · could not type it: {e}", langs::label(&u.lang)),
-            false,
-            final_clean,
-            style,
-            ai_note,
-        ),
+    let status = if u.end == End::DeviceLost { "Microphone disconnected" } else { "Ready" };
+    publish_app(pools, app, status, &done.detail, detecting);
+    if keep {
+        home::add_log(home::LogRow {
+            lang: langs::label(&u.lang).to_owned(),
+            words: u.words,
+            spoke_s: u.held_ms / 1000.0,
+            wrote_ms: u.release_to_text_ms,
+            ok: done.typed,
+        });
     }
 }
 }
-

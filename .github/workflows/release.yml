@@ -8,21 +8,49 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Existing tag to release (e.g. v0.3.4)"
         required: true
-        default: "v0.1.0"
+      replace:
+        description: "Replace the assets and notes of an already published release"
+        type: boolean
+        default: false
 
+# Only the publishing job may write.
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  verify:
+    name: Verify tag, version and notes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+      - name: Tag must match every version string and have release notes
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$TAG_NAME" == "v$version" ]] || fail "tag $TAG_NAME does not match Cargo.toml $version"
+          grep -qF "<string>$version</string>" macos/Info.plist || fail "macos/Info.plist is not $version"
+          grep -qF "\"$version\\0\"" res/walkie.rc || fail "res/walkie.rc is not $version"
+          [[ -s "release-notes/$TAG_NAME.md" ]] || fail "release-notes/$TAG_NAME.md is missing"
+
   build-windows:
     name: Build Windows x64
+    needs: verify
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary & run tests
         run: |
           cargo build --release --bin Walkie
@@ -32,15 +60,15 @@ jobs:
         run: pwsh -File tools/fetch_models.ps1
       - name: Package Windows ZIP
         shell: pwsh
-        env:
-          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           $tag = $env:TAG_NAME
           $stage = "dist/Walkie-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path "$stage/models" | Out-Null
           Copy-Item "target/release/Walkie.exe" "$stage/"
           Copy-Item "models/fa.tzf", "models/en-ru-uk.tzf", "models/silero_vad.onnx", "models/tinylid.bin" "$stage/models/"
-          Copy-Item "LICENSE", "README.md" "$stage/"
+          Copy-Item "LICENSE", "THIRD_PARTY_NOTICES.md", "assets/fonts/OFL.txt", "README.md", "README.en.md" "$stage/"
+          New-Item -ItemType Directory -Force -Path "$stage/assets" | Out-Null
+          Copy-Item "assets/readme" "$stage/assets/" -Recurse
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/Walkie-$tag-windows-x64.zip" -Force
           Get-Item "dist/Walkie-$tag-windows-x64.zip" | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
@@ -50,14 +78,18 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS ARM64
+    needs: verify
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
-      TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run library tests
         run: cargo test --release --lib
       - name: Import Developer ID certificate (optional)
@@ -75,6 +107,8 @@ jobs:
           security unlock-keychain -p "temp-keychain-pass" "$KEYCHAIN"
           echo "$APPLE_CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          # Without this codesign asks for the keychain password, which nobody can type.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "temp-keychain-pass" "$KEYCHAIN" >/dev/null
           security list-keychain -d user -s "$KEYCHAIN"
           rm -f "$RUNNER_TEMP/cert.p12"
       - name: Build and package macOS ARM64 .app, .zip, and .dmg
@@ -96,11 +130,15 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [build-windows, build-macos-arm64]
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+      REPLACE: ${{ github.event.inputs.replace || 'false' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -112,33 +150,16 @@ jobs:
           cat SHA256SUMS.txt
       - name: Create or update GitHub Release
         run: |
-          cat > release-notes.md <<'EOF'
-          ## Walkie ${{ env.TAG_NAME }}
-
-          Hold-to-talk offline speech dictation for **Windows x64** and **macOS Apple Silicon (ARM64)** with bundled Persian v2 (`fa.tzf`), English/Russian/Ukrainian (`en-ru-uk.tzf`), Silero VAD, and automatic spoken language detection (`tinylid.bin`).
-
-          ### Downloads
-          - **Windows (x64):** `Walkie-${{ env.TAG_NAME }}-windows-x64.zip` — extract and run `Walkie.exe` (keep the `models/` folder alongside `Walkie.exe`).
-          - **macOS (Apple Silicon, macOS 13+):** `Walkie-${{ env.TAG_NAME }}-macos-arm64.dmg` (or `.zip`) — drag `Walkie.app` to `Applications`.
-            - *Unsigned build note:* If macOS blocks first launch, right-click `Walkie.app` → **Open**, or run `xattr -cr /Applications/Walkie.app`.
-            - Grant **Microphone** and **Accessibility** permissions from Walkie's first-run setup window.
-
-          ### Highlights
-          - **Persian v2 Speech Model (`fa.tzf`) + Bundled English (`en-ru-uk.tzf`) &amp; Updated `tinylid.bin`:** Upgraded to `dkaraush/tinyasr` (`169abbc`) — Persian now uses the dedicated TZF7 Zapformer v2 model (`fa.tzf`: ZWNJ-preserving, colloquial Neyshekar training, native inline English code-switching, CV17 WER improved from 14.29% → 11.7%) paired with `en-ru-uk.tzf` for pure English and automatic upgrade from legacy `en-fa.tzf`.
-          - **One-Click Speech Model Updates from GitHub (`Settings → Check Model Updates`, macOS &amp; Windows):** Check `dkaraush/tinyasr` directly from Settings, verify Git blob SHA-1 and in-memory engine compatibility before atomically saving updates to the user models folder (`manifest.json`), and hot-reload immediately without restarting Walkie.
-          - **More Natural, Human-Sounding AI Polish (`Clean` &amp; `Formal`):** Improved the AI Polish prompt to repair context-dependent ASR substitutions, verb–subject agreement, fillers, false starts, and tangled spoken phrasing while keeping colloquial tone and minimal everyday punctuation (no AI-style guillemets, parentheses, em-dashes, semicolons, or unrequested diacritics).
-          - **Windows Inline `Record Shortcut…` Capture (1:1 Parity with macOS):** Added native low-level key &amp; mouse button recording directly in **Settings → Shortcut & Microphone** (2-row layout matching macOS) and beside both **Switch shortcut** and **Direct shortcut** in **AI &amp; Translate → Translation** — capture any single keyboard key, modifier chord, or side mouse button (`Mouse3`–`Mouse5`) with one click (`Esc` cancels).
-          - **AI Activity Log &amp; Latency Stats (`AI & Translate → Activity`, macOS &amp; Windows):** Metadata-only history of your last 100 AI Polish, Translation, and Test requests (no spoken text or API keys stored) with average/max latency, success rate, timeout/error breakdown, one-click smart timeout recommendations, and clear log.
-          - **Configurable AI Polish Timeout (`1–60 s`):** Tune AI Polish timeout directly from `AI & Translate → Provider & Polish` (dedicated `Timeout (s)` + `Apply` on macOS, `− / +` stepper on Windows) so slower models don't silently fall back to offline `Clean` at 8 seconds.
-          - **Live Translation Profiles (`Fn+B` / `Ctrl+Alt+B`) &amp; Unified 6-Tab Studio UI:** Cycle between `DICT` and `EN`, `PRO`, `DEV`, `AI`, `S`, or custom profiles (`C1+`), unified inline Settings, clickable macOS permissions badge, unified Teal icon + customizable active tray color, bundled **Vazirmatn** typography, and native RTL live preview on both macOS and Windows.
-
-          Checksums are included in `SHA256SUMS.txt`.
-          EOF
+          notes="release-notes/$TAG_NAME.md"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            if [[ "$REPLACE" != "true" ]]; then
+              echo "::error::$TAG_NAME is already published; run the workflow by hand with 'replace' to overwrite it"
+              exit 1
+            fi
             gh release upload "$TAG_NAME" release-assets/* --clobber
-            gh release edit "$TAG_NAME" --notes-file release-notes.md
+            gh release edit "$TAG_NAME" --notes-file "$notes"
           else
             gh release create "$TAG_NAME" release-assets/* \
               --title "Walkie $TAG_NAME" \
-              --notes-file release-notes.md
+              --notes-file "$notes"
           fi
