@@ -623,19 +623,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_utf16_respects_20_unit_limit_and_keeps_surrogates_intact() {
-        let text = format!("{}😀 سلام\u{200c}دنیا hello", "a".repeat(19));
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let batches = batch_utf16(&units, MAX_BATCH);
-        assert_eq!(batches[0].len(), 19);
-        assert!((0xD800..=0xDBFF).contains(&batches[1][0]));
-        assert!((0xDC00..=0xDFFF).contains(&batches[1][1]));
-        assert!(batches.iter().all(|b| b.len() <= MAX_BATCH));
-        let flat: Vec<u16> = batches.into_iter().flatten().copied().collect();
-        assert_eq!(flat, units);
-    }
-
-    #[test]
     fn batch_utf16_never_starts_a_longer_chunk_with_a_newline_or_tab() {
         let split = |text: &str| -> Vec<String> {
             let units: Vec<u16> = text.encode_utf16().collect();

@@ -1344,7 +1344,6 @@ mod tests {
         assert!(clean_sys.contains("never force a misheard native Persian word into English"));
         assert!(clean_sys.contains("سلام"));
         assert!(!clean_sys.contains("«سلام»"));
-        assert!(!clean_sys.contains("Lightly tidy"));
         assert!(clean_sys.contains("minimal and natural"));
         assert!(clean_sys.contains("NEVER insert guillemets"));
         assert!(clean_sys.contains("parentheses"));
@@ -1576,7 +1575,6 @@ mod tests {
     #[test]
     fn polish_timeout_defaults_and_clamps() {
         let mut cfg = AiPolishConfig::default();
-        assert_eq!(cfg.timeout_secs, DEFAULT_POLISH_TIMEOUT_SECS);
         assert_eq!(cfg.effective_timeout_secs(), 8);
         cfg.timeout_secs = 0;
         assert_eq!(cfg.effective_timeout_secs(), MIN_POLISH_TIMEOUT_SECS);

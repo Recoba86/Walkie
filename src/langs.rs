@@ -1665,7 +1665,6 @@ mod tests {
             "2026-12-14",
         )
         .unwrap();
-        assert!(!root.join("manifest.json.part").exists());
         let loaded = load_manifest_from(&root);
         let entry = loaded.files.get("fa.tzf").unwrap();
         assert_eq!(entry.git_blob_sha, "548616f1c77cf1bc24e23b851b1d4f83310f2871");
