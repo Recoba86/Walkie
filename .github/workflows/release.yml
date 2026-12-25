@@ -15,6 +15,8 @@ on:
         type: boolean
         default: false
 
+# No build cache here on purpose: a cache saved for one tag cannot be read by the
+# next, and saving several GB pushed the useful CI cache out of GitHub's 10 GB.
 # Only the publishing job may write.
 permissions:
   contents: read
@@ -50,7 +52,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary & run tests
         run: |
           cargo build --release --bin Walkie
@@ -89,7 +90,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run library tests
         run: cargo test --release --lib
       - name: Import Developer ID certificate (optional)
