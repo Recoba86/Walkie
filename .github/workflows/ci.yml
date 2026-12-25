@@ -16,6 +16,12 @@ on:
       - "assets/readme/**"
       - "docs/**"
       - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run the GitHub-hosted macOS ARM64 build & test job"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -50,6 +56,9 @@ jobs:
 
   macos-arm64:
     name: macOS ARM64 (build & test)
+    # GitHub-hosted macos-latest frequently hits 15-min queue timeouts on public repos.
+    # Run macOS checks locally before merging, or trigger this workflow manually via workflow_dispatch.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos }}
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
