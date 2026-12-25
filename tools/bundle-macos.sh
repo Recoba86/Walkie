@@ -6,6 +6,8 @@
 # Environment variables (optional, for Developer ID signing & notarization):
 #   VERSION                 Release tag or version string (default: the version in Cargo.toml)
 #   SKIP_BUILD              Set to 1 to reuse existing target/release/Walkie
+#   AD_HOC_SIGN             Set to 1 to force ad-hoc `-` signing (skip local dev cert, for public releases)
+#   MODELS_DIR              Override starter models directory (default: <repo>/models)
 #   APPLE_SIGNING_IDENTITY  Developer ID Application identity (ad-hoc `-` if unset)
 #   APPLE_ID                Apple ID for xcrun notarytool
 #   APPLE_TEAM_ID           Apple Developer Team ID for xcrun notarytool
@@ -23,7 +25,7 @@ fi
 SHORT_VERSION="${VERSION#v}"
 DIST="$ROOT/dist"
 APP="$DIST/Walkie.app"
-MODELS_DIR="$ROOT/models"
+MODELS_DIR="${MODELS_DIR:-$ROOT/models}"
 ENTITLEMENTS="$ROOT/macos/entitlements.plist"
 
 export MACOSX_DEPLOYMENT_TARGET="13.0"
@@ -39,7 +41,8 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     (cd "$ROOT" && cargo build --release --bin Walkie)
 fi
 
-BIN="$ROOT/target/release/Walkie"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+BIN="$TARGET_DIR/release/Walkie"
 if [[ ! -x "$BIN" ]]; then
     echo "ERROR: binary not found at $BIN" >&2
     exit 1
@@ -122,6 +125,9 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
         NOTARIZE=1
     fi
+elif [[ "${AD_HOC_SIGN:-0}" == "1" ]]; then
+    echo "sign   : ad-hoc signature (AD_HOC_SIGN=1)"
+    codesign --force --deep --sign - "$APP"
 elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$LOCAL_CERT_NAME\""; then
     echo "sign   : local stable identity ($LOCAL_CERT_NAME)"
     codesign --force --deep \

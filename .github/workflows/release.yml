@@ -14,6 +14,10 @@ on:
         description: "Replace the assets and notes of an already published release"
         type: boolean
         default: false
+      build_macos:
+        description: "Also build macOS ARM64 on GitHub-hosted runner (default: build macOS locally via tools/release-macos-local.sh)"
+        type: boolean
+        default: false
 
 # No build cache here on purpose: a cache saved for one tag cannot be read by the
 # next, and saving several GB pushed the useful CI cache out of GitHub's 10 GB.
@@ -80,6 +84,7 @@ jobs:
   build-macos-arm64:
     name: Build macOS ARM64
     needs: verify
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_macos }}
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -129,7 +134,8 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-windows, build-macos-arm64]
+    needs: [verify, build-windows, build-macos-arm64]
+    if: ${{ always() && needs.verify.result == 'success' && needs.build-windows.result == 'success' && (needs.build-macos-arm64.result == 'success' || needs.build-macos-arm64.result == 'skipped') }}
     permissions:
       contents: write
     env:
@@ -143,23 +149,67 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: |
-          sha256sum Walkie-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
       - name: Create or update GitHub Release
         run: |
           notes="release-notes/$TAG_NAME.md"
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            if [[ "$REPLACE" != "true" ]]; then
+          win_name="Walkie-${TAG_NAME}-windows-x64.zip"
+          dmg_name="Walkie-${TAG_NAME}-macos-arm64.dmg"
+          zip_name="Walkie-${TAG_NAME}-macos-arm64.zip"
+
+          (
+            cd release-assets
+            sha256sum Walkie-* > SHA256SUMS.new
+          )
+
+          if gh release view "$TAG_NAME" --json isDraft,assets > release.json 2>/dev/null; then
+            is_draft="$(jq -r '.isDraft' release.json)"
+            if [[ "$is_draft" != "true" && "$REPLACE" != "true" ]]; then
               echo "::error::$TAG_NAME is already published; run the workflow by hand with 'replace' to overwrite it"
               exit 1
             fi
+
+            # Preserve hashes of assets built elsewhere (e.g. local macOS upload) before merging.
+            if gh release download "$TAG_NAME" -p SHA256SUMS.txt -O release-assets/SHA256SUMS.existing 2>/dev/null; then
+              cp release-assets/SHA256SUMS.existing release-assets/SHA256SUMS.txt
+              for f in release-assets/Walkie-*; do
+                bn="$(basename "$f")"
+                grep -vF "  $bn" release-assets/SHA256SUMS.txt > release-assets/SHA256SUMS.tmp || true
+                mv release-assets/SHA256SUMS.tmp release-assets/SHA256SUMS.txt
+              done
+            else
+              : > release-assets/SHA256SUMS.txt
+            fi
+            cat release-assets/SHA256SUMS.new >> release-assets/SHA256SUMS.txt
+            LC_ALL=C sort -u -k2,2 release-assets/SHA256SUMS.txt -o release-assets/SHA256SUMS.txt
+            rm -f release-assets/SHA256SUMS.new release-assets/SHA256SUMS.existing
+            cat release-assets/SHA256SUMS.txt
+
             gh release upload "$TAG_NAME" release-assets/* --clobber
-            gh release edit "$TAG_NAME" --notes-file "$notes"
+
+            assets_json="$(gh release view "$TAG_NAME" --json assets)"
+            has_all="$(jq -r --arg w "$win_name" --arg d "$dmg_name" --arg z "$zip_name" \
+              '[.assets[].name] as $a | (($a | index($w)) != null and ($a | index($d)) != null and ($a | index($z)) != null)' \
+              <<< "$assets_json")"
+
+            if [[ "$is_draft" == "true" && "$has_all" == "true" ]]; then
+              gh release edit "$TAG_NAME" --draft=false --notes-file "$notes"
+            else
+              gh release edit "$TAG_NAME" --notes-file "$notes"
+            fi
           else
-            gh release create "$TAG_NAME" release-assets/* \
-              --title "Walkie $TAG_NAME" \
-              --notes-file "$notes"
+            LC_ALL=C sort -u -k2,2 release-assets/SHA256SUMS.new > release-assets/SHA256SUMS.txt
+            rm -f release-assets/SHA256SUMS.new
+            cat release-assets/SHA256SUMS.txt
+
+            if [[ -f "release-assets/$dmg_name" && -f "release-assets/$zip_name" && -f "release-assets/$win_name" ]]; then
+              gh release create "$TAG_NAME" release-assets/* \
+                --title "Walkie $TAG_NAME" \
+                --notes-file "$notes"
+            else
+              gh release create "$TAG_NAME" release-assets/* \
+                --draft \
+                --title "Walkie $TAG_NAME" \
+                --notes-file "$notes"
+              echo "Draft release $TAG_NAME created with Windows x64. Run 'bash tools/release-macos-local.sh $TAG_NAME' on Apple Silicon macOS to attach macOS assets and publish." >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
