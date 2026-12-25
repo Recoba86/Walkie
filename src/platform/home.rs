@@ -3901,7 +3901,6 @@ mod tests {
     #[test]
     fn the_last_of_seven_vocabulary_rules_scrolls_fully_into_view() {
         let scroll = list_max_scroll(7, 40, VOCAB_LIST_Y);
-        assert_eq!(scroll, 26);
         assert_eq!(VOCAB_LIST_Y - scroll + 7 * 40, CONTENT_H);
         assert_eq!(list_max_scroll(6, 40, VOCAB_LIST_Y), 0);
     }

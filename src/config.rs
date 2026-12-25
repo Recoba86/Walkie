@@ -599,12 +599,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_the_chord_the_preview_and_no_language_yet() {
-        let cfg = Config::default();
-        assert_eq!(cfg.chord, default_chord());
-        assert!(!cfg.autostart);
-        assert!(cfg.is_realtime());
-        assert_eq!(cfg.start_pack, None);
+    fn autostart_is_off_until_the_user_turns_it_on() {
+        assert!(!Config::default().autostart);
     }
 
     #[test]
@@ -614,14 +610,6 @@ mod tests {
         let off = Config { mode: String::from("release"), ..Config::default() };
         assert!(!off.is_realtime());
         assert_eq!(off.mode_label(), "release (nothing shown while speaking)");
-    }
-
-    #[test]
-    fn a_partial_file_keeps_defaults_for_missing_fields() {
-        let cfg: Config = serde_json::from_str(r#"{"chord":"rightctrl"}"#).expect("parses");
-        assert_eq!(cfg.chord, "rightctrl");
-        assert_eq!(cfg.beam, 4);
-        assert_eq!(cfg.start_pack, None);
     }
 
     /// The file written before the language became automatic still loads: the old

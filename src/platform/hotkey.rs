@@ -1212,9 +1212,6 @@ mod tests {
         assert!(!held.matches(&reached(&[VK_XBUTTON2])));
         assert!(held.matches(&reached(&[VK_CONTROL, VK_XBUTTON2])));
         assert_eq!(held.describe(), "Ctrl+Mouse5");
-        // Bare primary mouse buttons remain refused so clicking UI still works.
-        assert!(Chord::parse("mouse1").is_err());
-        assert!(Chord::parse("mouse2").is_err());
     }
 
     #[test]

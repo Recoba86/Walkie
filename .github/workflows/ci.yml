@@ -4,11 +4,27 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "assets/readme/**"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "assets/readme/**"
+      - "docs/**"
+      - "LICENSE"
 
 permissions:
   contents: read
+
+# The unoptimized profile keeps this check quick and turns on overflow and debug
+# assertions. release.yml builds and tests the optimized profile that ships.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -23,11 +39,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+      - name: Fetch the engine source without its models
+        shell: bash
+        run: tools/ci-light-deps.sh "$RUNNER_TEMP/tinyasr"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build all targets (release)
-        run: cargo build --release --all-targets
       - name: Run library tests
-        run: cargo test --release --lib
+        run: cargo test --lib
+      - name: Build the app
+        run: cargo build --bin Walkie
 
   macos-arm64:
     name: macOS ARM64 (build & test)
@@ -39,15 +58,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+      - name: Fetch the engine source without its models
+        shell: bash
+        run: tools/ci-light-deps.sh "$RUNNER_TEMP/tinyasr"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build all targets (release)
-        run: cargo build --release --all-targets
       - name: Run library tests
-        run: cargo test --release --lib
+        run: cargo test --lib
+      - name: Build the app
+        run: cargo build --bin Walkie
       - name: Verify minimum macOS deployment target (13.0)
         run: |
-          otool -l target/release/Walkie | grep -A3 LC_BUILD_VERSION
-          otool -l target/release/Walkie | grep -q "minos 13.0"
+          otool -l target/debug/Walkie | grep -A3 LC_BUILD_VERSION
+          otool -l target/debug/Walkie | grep -q "minos 13.0"
       - name: Verify single objc2 version in dependency graph
         run: |
           ! cargo tree -d --target aarch64-apple-darwin | grep -E '^objc2'
