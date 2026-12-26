@@ -12,6 +12,9 @@
 #   APPLE_ID                Apple ID for xcrun notarytool
 #   APPLE_TEAM_ID           Apple Developer Team ID for xcrun notarytool
 #   APPLE_APP_PASSWORD      App-specific password for xcrun notarytool
+#   APPLE_API_KEY_PATH      App Store Connect .p8 key file (takes precedence over Apple ID)
+#   APPLE_API_KEY_ID        App Store Connect key ID
+#   APPLE_API_ISSUER_ID     Issuer for a team key; omit for individual keys
 
 set -euo pipefail
 
@@ -29,6 +32,24 @@ MODELS_DIR="${MODELS_DIR:-$ROOT/models}"
 ENTITLEMENTS="$ROOT/macos/entitlements.plist"
 
 export MACOSX_DEPLOYMENT_TARGET="13.0"
+
+NOTARIZE=0
+if [[ -n "${APPLE_API_KEY_PATH:-}${APPLE_API_KEY_ID:-}${APPLE_API_ISSUER_ID:-}" ]]; then
+    if [[ -z "${APPLE_SIGNING_IDENTITY:-}" || -z "${APPLE_API_KEY_ID:-}" ||
+          ! -f "${APPLE_API_KEY_PATH:-}" || ! -r "${APPLE_API_KEY_PATH:-}" ]]; then
+        echo "ERROR: API notarization requires APPLE_SIGNING_IDENTITY, APPLE_API_KEY_ID and a readable APPLE_API_KEY_PATH" >&2
+        exit 1
+    fi
+    NOTARY_ARGS=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY_ID")
+    if [[ -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+        NOTARY_ARGS+=(--issuer "$APPLE_API_ISSUER_ID")
+    fi
+    NOTARIZE=1
+elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_ID:-}" &&
+        -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+    NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+    NOTARIZE=1
+fi
 
 echo "=== Walkie macOS ARM64 bundler ($VERSION) ==="
 
@@ -50,7 +71,7 @@ fi
 
 # Verify arm64 Mach-O and macOS 13.0 minimum deployment target.
 file "$BIN"
-if ! otool -l "$BIN" | grep -q "minos 13.0"; then
+if ! otool -l "$BIN" | grep -F "minos 13.0" >/dev/null; then
     echo "WARN: expected minos 13.0 in Mach-O load commands:" >&2
     otool -l "$BIN" | grep -A3 LC_BUILD_VERSION || true
 fi
@@ -114,7 +135,6 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Walkie.icns"
 #      — keeps a stable Designated Requirement across local rebuilds so macOS Accessibility
 #        permission is NOT reset every time you rebuild Walkie locally!
 #   3. Ad-hoc `-` fallback (changes cdhash on every rebuild)
-NOTARIZE=0
 LOCAL_CERT_NAME="${LOCAL_SIGNING_IDENTITY:-Walkie Local Dev}"
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     echo "sign   : Developer ID hardened runtime ($APPLE_SIGNING_IDENTITY)"
@@ -122,13 +142,10 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
         --entitlements "$ENTITLEMENTS" \
         --sign "$APPLE_SIGNING_IDENTITY" \
         "$APP"
-    if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
-        NOTARIZE=1
-    fi
 elif [[ "${AD_HOC_SIGN:-0}" == "1" ]]; then
     echo "sign   : ad-hoc signature (AD_HOC_SIGN=1)"
     codesign --force --deep --sign - "$APP"
-elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$LOCAL_CERT_NAME\""; then
+elif security find-identity -v -p codesigning 2>/dev/null | grep -F "\"$LOCAL_CERT_NAME\"" >/dev/null; then
     echo "sign   : local stable identity ($LOCAL_CERT_NAME)"
     codesign --force --deep \
         --entitlements "$ENTITLEMENTS" \
@@ -146,11 +163,7 @@ if [[ "$NOTARIZE" == "1" ]]; then
     NOTARY_TMP_ZIP="$TMP_ICON_DIR/Walkie-notary.zip"
     echo "notary : submitting temporary ZIP for Walkie.app"
     ditto -c -k --keepParent "$APP" "$NOTARY_TMP_ZIP"
-    xcrun notarytool submit "$NOTARY_TMP_ZIP" \
-        --apple-id "$APPLE_ID" \
-        --team-id "$APPLE_TEAM_ID" \
-        --password "$APPLE_APP_PASSWORD" \
-        --wait
+    xcrun notarytool submit "$NOTARY_TMP_ZIP" "${NOTARY_ARGS[@]}" --wait
     echo "staple : stapling Walkie.app"
     xcrun stapler staple "$APP"
     xcrun stapler validate "$APP"
@@ -178,11 +191,7 @@ if [[ "$NOTARIZE" == "1" ]]; then
     echo "sign   : signing DMG"
     codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$RELEASE_DMG"
     echo "notary : submitting DMG"
-    xcrun notarytool submit "$RELEASE_DMG" \
-        --apple-id "$APPLE_ID" \
-        --team-id "$APPLE_TEAM_ID" \
-        --password "$APPLE_APP_PASSWORD" \
-        --wait
+    xcrun notarytool submit "$RELEASE_DMG" "${NOTARY_ARGS[@]}" --wait
     echo "staple : stapling DMG"
     xcrun stapler staple "$RELEASE_DMG"
     xcrun stapler validate "$RELEASE_DMG"

@@ -3,67 +3,110 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*.*.*']
+  repository_dispatch:
+    types: [walkie-macos-ready]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release (e.g. v0.3.4)"
+        description: Existing stable tag (vMAJOR.MINOR.PATCH)
         required: true
-      replace:
-        description: "Replace the assets and notes of an already published release"
-        type: boolean
-        default: false
-      build_macos:
-        description: "Also build macOS ARM64 on GitHub-hosted runner (default: build macOS locally via tools/release-macos-local.sh)"
-        type: boolean
-        default: false
+        type: string
+      mode:
+        description: Check versions without writes, run a release, or retry finalization
+        required: true
+        type: choice
+        default: check
+        options: [check, release, finalize]
+  # Recover completed uploads if a callback or a queued publish job was lost.
+  schedule:
+    - cron: '37 */2 * * *'
 
-# No build cache here on purpose: a cache saved for one tag cannot be read by the
-# next, and saving several GB pushed the useful CI cache out of GitHub's 10 GB.
-# Only the publishing job may write.
 permissions:
   contents: read
 
 env:
-  TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+  TAG_NAME: ${{ github.event.client_payload.tag || inputs.tag || github.ref_name }}
+  MODE: ${{ github.event_name == 'repository_dispatch' && 'finalize' || inputs.mode || 'release' }}
 
 jobs:
   verify:
-    name: Verify tag, version and notes
+    name: Verify release and prepare draft
+    if: >-
+      github.repository == 'Recoba86/Walkie' && github.event_name != 'schedule' &&
+      (github.event_name != 'repository_dispatch' || github.event.sender.id == 373784329) &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'push' || (github.event.created && !github.event.deleted))
     runs-on: ubuntu-latest
+    concurrency:
+      group: walkie-prepare-${{ github.event.client_payload.tag || inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    outputs:
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      active: ${{ steps.resolve.outputs.active }}
+      build: ${{ steps.resolve.outputs.build }}
     steps:
-      - uses: actions/checkout@v4
+      # Run the coordinator from main. Read version files and notes from the peeled tag.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
-      - name: Tag must match every version string and have release notes
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test coordination and verify tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
-          fail() { echo "::error::$1"; exit 1; }
-          [[ "$TAG_NAME" == "v$version" ]] || fail "tag $TAG_NAME does not match Cargo.toml $version"
-          grep -qF "<string>$version</string>" macos/Info.plist || fail "macos/Info.plist is not $version"
-          grep -qF "\"$version\\0\"" res/walkie.rc || fail "res/walkie.rc is not $version"
-          [[ -s "release-notes/$TAG_NAME.md" ]] || fail "release-notes/$TAG_NAME.md is missing"
+          python3 -m unittest discover -s tools -p 'test_release.py'
+          python3 tools/release.py verify
+
+  trigger-macos-signer:
+    name: Trigger private macOS signer
+    needs: verify
+    if: needs.verify.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Dispatch verified commit to the signer
+        env:
+          GH_TOKEN: ${{ secrets.WALKIE_SIGNER_DISPATCH_TOKEN }}
+          COMMIT_SHA: ${{ needs.verify.outputs.commit_sha }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::Immediate signing dispatch is unavailable. Waiting for the private signer's scheduled draft check."
+            exit 0
+          fi
+          jq -n --arg tag "$TAG_NAME" --arg sha "$COMMIT_SHA" \
+            '{ref:"main",inputs:{repository:"Recoba86/Walkie",tag:$tag,commit_sha:$sha,mode:"release"}}' |
+            gh api --method POST repos/thisisnima93/walkie-signer/actions/workflows/macos-release.yml/dispatches --input - --silent
 
   build-windows:
     name: Build Windows x64
     needs: verify
+    if: needs.verify.outputs.build == 'true'
     runs-on: windows-latest
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ needs.verify.outputs.commit_sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
       - name: Build release binary & run tests
         run: |
-          cargo build --release --bin Walkie
-          cargo test --release --lib
+          cargo build --release --locked --bin Walkie
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked --lib
       - name: Fetch verified starter models
         shell: pwsh
         run: pwsh -File tools/fetch_models.ps1
       - name: Package Windows ZIP
+        id: package
         shell: pwsh
         run: |
           $tag = $env:TAG_NAME
@@ -75,141 +118,63 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stage/assets" | Out-Null
           Copy-Item "assets/readme" "$stage/assets/" -Recurse
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/Walkie-$tag-windows-x64.zip" -Force
-          Get-Item "dist/Walkie-$tag-windows-x64.zip" | Format-Table Name, Length
-      - uses: actions/upload-artifact@v4
+          $hash = (Get-FileHash "dist/Walkie-$tag-windows-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-x64
+          if-no-files-found: error
+          overwrite: true
           path: dist/Walkie-*-windows-x64.zip
 
-  build-macos-arm64:
-    name: Build macOS ARM64
-    needs: verify
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_macos }}
-    runs-on: macos-latest
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - name: Run library tests
-        run: cargo test --release --lib
-      - name: Import Developer ID certificate (optional)
-        env:
-          APPLE_CERT_BASE64: ${{ secrets.APPLE_CERT_BASE64 }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-        run: |
-          if [[ -z "${APPLE_CERT_BASE64:-}" || -z "${APPLE_CERT_PASSWORD:-}" ]]; then
-            echo "No Developer ID certificate secrets configured — using ad-hoc signing."
-            exit 0
-          fi
-          KEYCHAIN="$RUNNER_TEMP/walkie-signing.keychain-db"
-          security create-keychain -p "temp-keychain-pass" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "temp-keychain-pass" "$KEYCHAIN"
-          echo "$APPLE_CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          # Without this codesign asks for the keychain password, which nobody can type.
-          security set-key-partition-list -S apple-tool:,apple: -s -k "temp-keychain-pass" "$KEYCHAIN" >/dev/null
-          security list-keychain -d user -s "$KEYCHAIN"
-          rm -f "$RUNNER_TEMP/cert.p12"
-      - name: Build and package macOS ARM64 .app, .zip, and .dmg
-        env:
-          VERSION: ${{ github.event.inputs.tag || github.ref_name }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: bash tools/bundle-macos.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-arm64
-          path: |
-            dist/Walkie-*-macos-arm64.dmg
-            dist/Walkie-*-macos-arm64.zip
-
-  publish-release:
-    name: Publish GitHub Release
+  stage-windows:
+    name: Attach verified Windows ZIP to draft
+    needs: [verify, build-windows]
     runs-on: ubuntu-latest
-    needs: [verify, build-windows, build-macos-arm64]
-    if: ${{ always() && needs.verify.result == 'success' && needs.build-windows.result == 'success' && (needs.build-macos-arm64.result == 'success' || needs.build-macos-arm64.result == 'skipped') }}
+    concurrency:
+      group: walkie-windows-${{ github.event.inputs.tag || github.ref_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      REPLACE: ${{ github.event.inputs.replace || 'false' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
-      - uses: actions/download-artifact@v4
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          name: windows-x64
           path: release-assets
-          merge-multiple: true
-      - name: Create or update GitHub Release
-        run: |
-          notes="release-notes/$TAG_NAME.md"
-          win_name="Walkie-${TAG_NAME}-windows-x64.zip"
-          dmg_name="Walkie-${TAG_NAME}-macos-arm64.dmg"
-          zip_name="Walkie-${TAG_NAME}-macos-arm64.zip"
+      - name: Verify build digest and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ needs.verify.outputs.commit_sha }}
+          WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
+        run: python3 tools/release.py windows
 
-          (
-            cd release-assets
-            sha256sum Walkie-* > SHA256SUMS.new
-          )
-
-          if gh release view "$TAG_NAME" --json isDraft,assets > release.json 2>/dev/null; then
-            is_draft="$(jq -r '.isDraft' release.json)"
-            if [[ "$is_draft" != "true" && "$REPLACE" != "true" ]]; then
-              echo "::error::$TAG_NAME is already published; run the workflow by hand with 'replace' to overwrite it"
-              exit 1
-            fi
-
-            # Preserve hashes of assets built elsewhere (e.g. local macOS upload) before merging.
-            if gh release download "$TAG_NAME" -p SHA256SUMS.txt -O release-assets/SHA256SUMS.existing 2>/dev/null; then
-              cp release-assets/SHA256SUMS.existing release-assets/SHA256SUMS.txt
-              for f in release-assets/Walkie-*; do
-                bn="$(basename "$f")"
-                grep -vF "  $bn" release-assets/SHA256SUMS.txt > release-assets/SHA256SUMS.tmp || true
-                mv release-assets/SHA256SUMS.tmp release-assets/SHA256SUMS.txt
-              done
-            else
-              : > release-assets/SHA256SUMS.txt
-            fi
-            cat release-assets/SHA256SUMS.new >> release-assets/SHA256SUMS.txt
-            LC_ALL=C sort -u -k2,2 release-assets/SHA256SUMS.txt -o release-assets/SHA256SUMS.txt
-            rm -f release-assets/SHA256SUMS.new release-assets/SHA256SUMS.existing
-            cat release-assets/SHA256SUMS.txt
-
-            gh release upload "$TAG_NAME" release-assets/* --clobber
-
-            assets_json="$(gh release view "$TAG_NAME" --json assets)"
-            has_all="$(jq -r --arg w "$win_name" --arg d "$dmg_name" --arg z "$zip_name" \
-              '[.assets[].name] as $a | (($a | index($w)) != null and ($a | index($d)) != null and ($a | index($z)) != null)' \
-              <<< "$assets_json")"
-
-            if [[ "$is_draft" == "true" && "$has_all" == "true" ]]; then
-              gh release edit "$TAG_NAME" --draft=false --notes-file "$notes"
-            else
-              gh release edit "$TAG_NAME" --notes-file "$notes"
-            fi
-          else
-            LC_ALL=C sort -u -k2,2 release-assets/SHA256SUMS.new > release-assets/SHA256SUMS.txt
-            rm -f release-assets/SHA256SUMS.new
-            cat release-assets/SHA256SUMS.txt
-
-            if [[ -f "release-assets/$dmg_name" && -f "release-assets/$zip_name" && -f "release-assets/$win_name" ]]; then
-              gh release create "$TAG_NAME" release-assets/* \
-                --title "Walkie $TAG_NAME" \
-                --notes-file "$notes"
-            else
-              gh release create "$TAG_NAME" release-assets/* \
-                --draft \
-                --title "Walkie $TAG_NAME" \
-                --notes-file "$notes"
-              echo "Draft release $TAG_NAME created with Windows x64. Run 'bash tools/release-macos-local.sh $TAG_NAME' on Apple Silicon macOS to attach macOS assets and publish." >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
+  finalize:
+    name: Verify packages and publish complete releases
+    needs: [verify, stage-windows]
+    if: >-
+      !cancelled() && github.repository == 'Recoba86/Walkie' &&
+      (github.event_name == 'schedule' ||
+       (needs.verify.result == 'success' && needs.verify.outputs.active == 'true' &&
+        (needs.verify.outputs.build != 'true' || needs.stage-windows.result == 'success')))
+    runs-on: ubuntu-latest
+    # Serialize across tags as well. Latest is shared by the entire repository.
+    concurrency:
+      group: walkie-finalize
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate uploads, write SHA256SUMS.txt and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ needs.verify.outputs.commit_sha }}
+        run: python3 tools/release.py finalize
