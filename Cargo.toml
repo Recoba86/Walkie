@@ -6,7 +6,7 @@
 
 [package]
 name = "walkie"
-version = "0.3.4"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
@@ -32,7 +32,9 @@ tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "169abbc3984a9099
 # Spoken language identification. The recogniser only knows the languages of the
 # one model it has loaded, and a person does not say which language they are
 # about to speak: this picks it from the audio (4.4 MB, no dependencies).
-tinylid = { git = "https://github.com/dkaraush/tinylid", rev = "64739ceb84a49d2b57bf2b017ac5a70cb6659a4f" }
+# Split large matrix multiplies at key-up across desktop cores. Tiny clips
+# still take the serial path and the model and prediction mode stay unchanged.
+tinylid = { git = "https://github.com/dkaraush/tinylid", rev = "64739ceb84a49d2b57bf2b017ac5a70cb6659a4f", features = ["threads"] }
 
 # WASAPI shared-mode capture (cpal) and 48k -> 16k resampling (rubato).
 # Both are pinned by the specification (§3.2, §6.1); tinyasr stays a direct

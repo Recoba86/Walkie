@@ -8,7 +8,7 @@
 
 <br />
 
-**[Download Latest Release](https://github.com/Recoba86/Walkie/releases/latest)** · **[How It Works](#how-it-works)** · **[Features](#features)** · **[Install](#install)** · **[Build](#building-from-source)**
+**[Download Latest Release](https://github.com/Recoba86/Walkie/releases/latest)** · **[How It Works](#how-it-works)** · **[Features](#features)** · **[History](#history-and-activity)** · **[Install](#install)** · **[Build](#building-from-source)**
 
 </div>
 
@@ -32,9 +32,20 @@
   <img src="assets/readme/features.svg" alt="Walkie key features" width="100%" />
 </p>
 
+## History and activity
+
+Open **History** and enable **Save history locally** to keep future dictations on this device. There is no entry count or file size cap. History shows the number of entries, the date and time of each dictation, and your retention policy. Use **Delete** to remove one entry or **Clear History** to remove all entries and saved activity totals. Turning saving back on leaves earlier session-only text off disk.
+
+**Upgrading from a previous version** preserves your retention setting. If History shows **30-day retention** and you want to keep every entry, quit Walkie, set `"history_retention_days": 0` in your configuration file, then reopen Walkie. **No automatic deletion** means entries stay until you delete them. This is the default for new configurations. The file grows as you dictate.
+
+- On macOS, edit `~/Library/Application Support/Walkie/config.json`.
+- On Windows, edit `%APPDATA%\Walkie\config.json`.
+
+In **Studio**, **7-Day Activity** shows today's words, dictations and speaking pace. Hover over a bar or day label to see that day's date and numbers. The seven-day window applies only to the chart. **Partial** means data for that day is incomplete. Summary counts from earlier versions cannot restore discarded text.
+
 ## Install
 
-Grab the latest binaries from [**GitHub Releases**](https://github.com/Recoba86/Walkie/releases/latest).
+The [**latest release**](https://github.com/Recoba86/Walkie/releases/latest) includes the downloads, release notes and `SHA256SUMS.txt`.
 
 ### Windows (x64)
 
@@ -45,7 +56,7 @@ Grab the latest binaries from [**GitHub Releases**](https://github.com/Recoba86/
 ### macOS (13+ · Apple Silicon)
 
 1. Open `Walkie-vX.Y.Z-macos-arm64.dmg` and drag `Walkie.app` into **Applications**.
-2. Grant **Microphone** and **Accessibility** access on first launch (no restart required).
+2. Grant **Microphone** and **Accessibility** access on first launch. macOS may request both permissions again after an update.
 3. Hold your shortcut to dictate (recommended single-key trigger: **`Fn` / Globe**).
 
 <details>
@@ -56,7 +67,7 @@ Grab the latest binaries from [**GitHub Releases**](https://github.com/Recoba86/
   xattr -cr /Applications/Walkie.app
   ```
 - **Clean `Fn` (🌐) key trigger:** In **System Settings → Keyboard**, set **"Press 🌐 key to"** → **`Do Nothing`**.
-- **After upgrading `Walkie.app`:** If the global shortcut stops responding, remove Walkie (`-`) from **Accessibility** and add `/Applications/Walkie.app` again.
+- **After upgrading `Walkie.app`:** If the shortcut stops responding, review both permissions and click **Recheck Permissions** in Walkie’s **Settings**. If necessary, remove Walkie from **Accessibility** and add `/Applications/Walkie.app` again.
 
 </details>
 
@@ -75,7 +86,6 @@ Strictly **off by default**. Walkie's offline `Clean` engine already fixes Persi
 <details>
 <summary><strong>Shortcuts, CLI &amp; Storage Paths</strong></summary>
 
-- **History:** Enabling disk storage only affects future dictations. Earlier session-only text stays off disk.
 - **Smart Text:** Add vocabulary replacements, or snippets that expand a spoken phrase into longer text, typed exactly as written, line breaks included.
 - **Speech models &amp; 1-click updates (`Settings → Check Model Updates`):** Bundled Persian v2 (`fa.tzf`) + English (`en-ru-uk.tzf`) + updated `tinylid.bin`, with verified GitHub model updates and zero-restart hot reload.
 

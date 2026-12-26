@@ -413,14 +413,6 @@ impl Pipeline {
         let name = job.profile.name;
         let words = text.split_whitespace().count();
         let wrote_ms = utterance.release_to_text_ms + elapsed as f64;
-        #[cfg(windows)]
-        crate::platform::home::add_log(crate::platform::home::LogRow {
-            lang: job.profile.target.clone(),
-            words,
-            spoke_s: utterance.held_ms / 1000.0,
-            wrote_ms,
-            ok: delivery.is_ok(),
-        });
         history.record(
             job.target.app_name,
             job.target.category,

@@ -76,7 +76,7 @@ pub fn persian_font(size: f64) -> Retained<NSFont> {
 use crate::ai_polish;
 use crate::dictation;
 use crate::translation;
-use crate::app::{Cmd, Event, LogRow, Ptt, View};
+use crate::app::{Cmd, Event, Ptt, View};
 use crate::capture;
 use crate::config::{self, Config};
 use crate::history::HistoryStore;
@@ -259,6 +259,7 @@ fn acquire_instance_lock() -> Result<Option<InstanceLock>, String> {
     let lock_path = dir.join("walkie.lock");
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -712,7 +713,13 @@ fn run_core_loop(
         show_alert("Translation profiles", &error, true);
     }
     let mut queued = std::collections::VecDeque::new();
+    let mut shown_day = crate::history::calendar_wait().0;
     loop {
+        let (day, wait) = crate::history::calendar_wait();
+        if day != shown_day {
+            shown_day = day;
+            home::refresh_weekly(app.history.weekly_stats());
+        }
         let event = match queued.pop_front() {
             Some(e) => e,
             None => {
@@ -738,9 +745,10 @@ fn run_core_loop(
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 } else {
-                    match rx.recv() {
+                    match rx.recv_timeout(wait) {
                         Ok(e) => e,
-                        Err(_) => break,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             }
@@ -856,17 +864,13 @@ fn run_core_loop(
                 panels::show_pill();
                 tray::set_active(true);
                 sound::play(Cue::Start, app.cfg.sound_cues);
-                publish(
-                    &pools,
-                    &app,
-                    "Listening…",
-                    &format!("Release {} to write it · Esc cancels", app.chord.describe()),
-                    detector.is_some(),
-                );
-
-                if let Some(profile) = selected.and_then(|selection| app.cfg.translation.profiles.get(selection.index)) {
-                    publish(&pools, &app, "Listening…", &format!("{} → {}", profile.name, profile.target), detector.is_some());
-                }
+                // Keep model discovery, history and settings queries off the path
+                // between the shortcut and opening the microphone.
+                let detail = match selected.and_then(|s| app.cfg.translation.profiles.get(s.index)) {
+                    Some(profile) => format!("{} → {}", profile.name, profile.target),
+                    None => format!("Release {} to write it · Esc cancels", app.chord.describe()),
+                };
+                home::listening(detail);
                 let mut deferred: Vec<Event> = Vec::new();
                 let mut quit_requested = false;
                 let sound_enabled = app.cfg.sound_cues;
@@ -903,7 +907,11 @@ fn run_core_loop(
                         }
                     },
                     |text| {
-                        panels::show_preview(if selected.is_some() { format!("Source · {text}") } else { text.to_owned() });
+                        if selected.is_some() {
+                            panels::show_preview(&format!("Source · {text}"));
+                        } else {
+                            panels::show_preview(text);
+                        }
                         panels::set_words(text.split_whitespace().count());
                     },
                     |peak| {
@@ -953,7 +961,7 @@ fn run_core_loop(
                     Ok(utterance) if selected.is_some() => {
                         match translations.start(selected.unwrap(), utterance, target, &app.cfg, &mut app.history, &app.tx, args.dry_run) {
                             Ok(()) => {
-                                panels::show_preview("Translating… · Esc to cancel".into());
+                                panels::show_preview("Translating… · Esc to cancel");
                                 publish(&pools, &app, "Translating…", "Esc to cancel", detector.is_some());
                             }
                             Err(error) => {
@@ -985,8 +993,15 @@ fn run_core_loop(
                 }
             }
             Event::Progress { file, got, total } => {
-                app.download_progress = Some((file, got, total));
-                publish(&pools, &app, "Ready", "Downloading language pack…", detector.is_some());
+                // Only a change of file can affect the other rows and buttons.
+                // The detector can start automatically without Cmd::DownloadPack.
+                let same_file = app.download_progress.as_ref().is_some_and(|(f, _, _)| f == &file);
+                app.download_progress = Some((file.clone(), got, total));
+                if same_file {
+                    home::pack_progress(file, got, total);
+                } else {
+                    publish(&pools, &app, "Ready", "Downloading language pack…", detector.is_some());
+                }
             }
             Event::Installed { file, error } => {
                 if file == langs::DETECTOR {
@@ -1081,13 +1096,12 @@ fn run_core_loop(
             }
             Event::ModelUpdateProgress { index, total, file, got, bytes_total } => {
                 if app.model_updating {
-                    let pct = if bytes_total > 0 {
-                        format!("{}%", (got * 100 / bytes_total).min(100))
-                    } else {
-                        format!("{:.1} MB", got as f64 / (1024.0 * 1024.0))
-                    };
-                    app.model_update_status = Some(format!("Updating {file} ({index}/{total}) · {pct}"));
-                    publish(&pools, &app, "Ready", "Updating speech models…", detector.is_some());
+                    let pct = home::progress_text(got, bytes_total);
+                    let status = format!("Updating {file} ({index}/{total}) · {pct}");
+                    if app.model_update_status.as_ref() != Some(&status) {
+                        app.model_update_status = Some(status.clone());
+                        home::model_progress(status);
+                    }
                 }
             }
             Event::ModelsUpdated { files, error } => {
@@ -1158,7 +1172,7 @@ fn run_core_loop(
                 Cmd::RetryTranslation => {
                     match translations.retry(&app.cfg, &app.tx) {
                         Ok(()) => {
-                            panels::show_preview("Translating… · Esc to cancel".into());
+                            panels::show_preview("Translating… · Esc to cancel");
                             publish(&pools, &app, "Translating…", "Esc to cancel", detector.is_some());
                         }
                         Err(error) => publish(&pools, &app, "Could not retry", &error, detector.is_some()),
@@ -1180,10 +1194,8 @@ fn run_core_loop(
                 Cmd::OpenHome => home::show(app.tx.clone()),
                 Cmd::OpenHistory => home::open_tab(app.tx.clone(), home::TAB_HISTORY),
                 Cmd::OpenLanguages => home::open_tab(app.tx.clone(), home::TAB_LANGUAGES),
-                Cmd::OpenSettings => {
-                    spawn_device_refresh(&app.tx);
-                    home::open_tab(app.tx.clone(), home::TAB_SETTINGS);
-                }
+                // Entering the Settings tab already requests a fresh device list.
+                Cmd::OpenSettings => home::open_tab(app.tx.clone(), home::TAB_SETTINGS),
                 Cmd::OpenAiSettings => home::open_ai_subtab(app.tx.clone(), 0),
                 Cmd::OpenTranslations => home::open_ai_subtab(app.tx.clone(), 1),
                 Cmd::RecheckPermissions => {
@@ -1651,11 +1663,12 @@ fn run_core_loop(
                     }
                 }
                 Cmd::RemovePack(file) => {
-                    pools.forget(&file);
-                    app.pending_model_updates.retain(|u| u.file != file);
-                    if let Err(e) = langs::remove(&file) {
+                    if let Err(e) = pools.remove_pack(&file) {
+                        publish(&pools, &app, "Ready", "Could not remove language", detector.is_some());
                         show_alert(&format!("Could not remove {file}"), &e, true);
+                        continue;
                     }
+                    app.pending_model_updates.retain(|u| u.file != file);
                     // If locked language's pack was removed, gracefully fall back to auto.
                     if let Some(ref locked) = app.ptt_cfg.lang_lock
                         && pools.pack_for_installed(locked, "").is_none()
@@ -1694,23 +1707,7 @@ fn spawn_device_refresh(tx: &Sender<Event>) {
 }
 
 fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: bool) {
-    let installed: Vec<String> = pools.installed_packs().iter().map(|p| p.file.to_owned()).collect();
-    let removable: Vec<String> =
-        installed.iter().filter(|f| pools.is_removable(f)).cloned().collect();
-    let updated_builtins: Vec<String> =
-        installed.iter().filter(|f| pools.is_user_updated_builtin(f)).cloned().collect();
-    let entries = app.history.entries();
-    let log: Vec<LogRow> = entries
-        .iter()
-        .map(|e| LogRow {
-            lang: e.lang.clone(),
-            words: e.words,
-            spoke_s: e.spoke_s,
-            wrote_ms: e.wrote_ms,
-            ok: e.ok,
-        })
-        .collect();
-    let devices = app.devices.clone();
+    let packs = pools.pack_inventory();
     let (ai_activity, ai_activity_stats) = ai_polish::activity_snapshot();
     let view = View {
         status: status.to_owned(),
@@ -1719,12 +1716,11 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
         live: app.live,
         autostart: autostart::is_enabled(),
         detecting,
-        installed,
-        removable,
+        installed: packs.installed,
+        removable: packs.removable,
         download: app.download_progress.clone(),
-        log,
         permission_note: permissions::missing_summary(),
-        history: entries.to_vec(),
+        history: app.history.snapshot(),
         weekly: app.history.weekly_stats(),
         history_enabled: app.cfg.history_enabled,
         store_raw_text: app.cfg.store_raw_text,
@@ -1748,12 +1744,12 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
         hands_free_double_tap: app.cfg.hands_free_double_tap,
         sound_cues: app.cfg.sound_cues,
         update_status: app.update_status.clone(),
-        updated_builtins,
+        updated_builtins: packs.updated_builtins,
         model_update_status: app.model_update_status.clone(),
         model_updates_ready: app.pending_model_updates.len(),
         model_updating: app.model_checking || app.model_updating,
         device: app.cfg.device.clone(),
-        devices,
+        devices: app.devices.clone(),
     };
     home::refresh(view);
 }

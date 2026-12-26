@@ -19,6 +19,7 @@
 // through flate2, and placed atomically via a `.part` file so a half file never
 // looks installed.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -299,6 +300,14 @@ pub fn list_label(codes: &[String]) -> String {
 // Model files on disk
 // ---------------------------------------------------------------------------
 
+/// The three lists needed to update a language picker in one filesystem pass.
+#[derive(Default)]
+pub struct PackInventory {
+    pub installed: Vec<String>,
+    pub removable: Vec<String>,
+    pub updated_builtins: Vec<String>,
+}
+
 /// The packs loadable on this machine: the user's folder first, then the files
 /// that came with the app.
 pub struct Pools {
@@ -360,16 +369,6 @@ impl Pools {
         self.bundled_dir.join(file).exists()
     }
 
-    /// Whether `file` is a user-added extra pack (not bundled with the app).
-    pub fn is_removable(&self, file: &str) -> bool {
-        self.is_user_installed(file) && !self.is_bundled(file)
-    }
-
-    /// Whether `file` is a bundled pack overridden by a newer download in `user_dir`.
-    pub fn is_user_updated_builtin(&self, file: &str) -> bool {
-        self.is_user_installed(file) && self.is_bundled(file)
-    }
-
     pub fn installed(&self, file: &str) -> bool {
         self.path(file).is_some()
     }
@@ -377,6 +376,43 @@ impl Pools {
     /// Every installed pack, in catalogue order.
     pub fn installed_packs(&self) -> Vec<&'static Pack> {
         PACKS.iter().filter(|p| self.installed(p.file)).collect()
+    }
+
+    pub fn pack_inventory(&self) -> PackInventory {
+        let mut result = PackInventory::default();
+        for pack in PACKS {
+            let user = self.is_user_installed(pack.file);
+            let bundled = self.is_bundled(pack.file);
+            if user || bundled {
+                result.installed.push(pack.file.to_owned());
+            }
+            if user && bundled {
+                result.updated_builtins.push(pack.file.to_owned());
+            } else if user {
+                result.removable.push(pack.file.to_owned());
+            }
+        }
+        result
+    }
+
+    /// Recheck the picker rules at execution time: two queued clicks must not
+    /// delete the last model, and a failed deletion must leave the cache intact.
+    pub fn remove_pack(&mut self, file: &str) -> Result<(), String> {
+        let pack = pack(file).ok_or_else(|| format!("unknown language pack {file:?}"))?;
+        if self.is_bundled(pack.file) {
+            return Err(format!("{} is included with Walkie", pack.name));
+        }
+        if !PACKS.iter().any(|p| p.file != pack.file && self.installed(p.file)) {
+            return Err(String::from("Keep at least one language pack installed"));
+        }
+        let path = self.user_dir.join(pack.file);
+        if let Err(e) = fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("could not remove {}: {e}", path.display()));
+        }
+        self.forget(pack.file);
+        Ok(())
     }
 
     /// Every installed model file (packs + VAD + detector) checked by the GitHub updater.
@@ -405,7 +441,19 @@ impl Pools {
         remembered
             .and_then(pack)
             .filter(|p| self.installed(p.file))
-            .or_else(|| self.installed_packs().into_iter().next())
+            .or_else(|| PACKS.iter().find(|p| self.installed(p.file)))
+    }
+
+    /// Only retain a recording for detection when an installed alternative
+    /// can win pack_for_installed. Same-language alternatives never beat the
+    /// current model, except for the Persian v2 upgrade.
+    pub(crate) fn can_switch_from(&self, current: &Pack) -> bool {
+        PACKS.iter().any(|other| {
+            other.file != current.file
+                && (other.langs.iter().any(|lang| !pack_supports(current, lang))
+                    || (current.file == "en-fa.tzf" && other.file == "fa.tzf"))
+                && self.installed(other.file)
+        })
     }
 
     /// Pick the best installed pack that writes `lang`, preferring `current`
@@ -884,17 +932,6 @@ fn gunzip_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Remove a user-installed pack from the user's folder. Rejects unknown/traversal names.
-pub fn remove(file: &str) -> Result<(), String> {
-    let pack = pack(file).ok_or_else(|| format!("unknown language pack {file:?}"))?;
-    let path = dir().join(pack.file);
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("could not remove {}: {e}", path.display())),
-    }
-}
-
 /// Pure-Rust RFC 6234 SHA-256 returning lowercase 64-char hex (zero extra deps).
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -1297,7 +1334,9 @@ impl Detector {
     /// The most likely languages for this audio, best first, with probabilities.
     /// Pauses are cut out first: room noise is what makes a short clip unsure.
     pub fn top(&self, audio: &[f32], count: usize) -> Vec<(String, f32)> {
-        let speech = speech_only(audio);
+        // The pinned tinylid model reads at most 30 seconds. Apply that
+        // limit after pause removal, so long initial silences cost no speech.
+        let speech = speech_prefix(audio, 30 * tinylid::SAMPLE_RATE as usize);
         if speech.len() < 16_000 / 4 {
             return Vec::new();
         }
@@ -1321,10 +1360,15 @@ impl Detector {
 /// own noise floor +12 dB (never below -55 dBFS), plus 200 ms each side. Pauses
 /// and room noise never reach the model.
 pub fn speech_only(audio: &[f32]) -> Vec<f32> {
+    speech_prefix(audio, audio.len()).into_owned()
+}
+
+fn speech_prefix(audio: &[f32], limit: usize) -> Cow<'_, [f32]> {
     const HOP: usize = 480; // 30 ms at 16 kHz
     let frames = audio.len() / HOP;
+    let original = &audio[..audio.len().min(limit)];
     if frames == 0 {
-        return audio.to_vec();
+        return Cow::Borrowed(original);
     }
     let mut energy = Vec::with_capacity(frames);
     for f in 0..frames {
@@ -1332,9 +1376,10 @@ pub fn speech_only(audio: &[f32]) -> Vec<f32> {
         let mean = s.iter().map(|v| v * v).sum::<f32>() / HOP as f32;
         energy.push(10.0 * ((mean as f64) + 1e-12).log10());
     }
-    let mut sorted = energy.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p10 = sorted[((frames as f32 * 0.10) as usize).min(frames - 1)];
+    // Use the full recording's noise floor even when only a prefix is needed.
+    let mut ranked = energy.clone();
+    let rank = (frames as f32 * 0.10) as usize;
+    let p10 = *ranked.select_nth_unstable_by(rank, f64::total_cmp).1;
     let threshold = (p10 + 12.0).max(-55.0);
 
     let mut keep = vec![false; frames];
@@ -1343,22 +1388,28 @@ pub fn speech_only(audio: &[f32]) -> Vec<f32> {
             // 200 ms each side, so the first and last phoneme is whole.
             let lo = i.saturating_sub(7);
             let hi = (i + 7).min(frames - 1);
-            for k in lo..=hi {
-                keep[k] = true;
-            }
+            keep[lo..=hi].fill(true);
         }
     }
     let kept = keep.iter().filter(|k| **k).count();
     if kept == 0 {
-        return audio.to_vec();
+        return Cow::Borrowed(original);
     }
-    let mut out = Vec::with_capacity(kept * HOP + HOP);
+    let len = (kept * HOP).min(limit);
+    if kept == frames {
+        return Cow::Borrowed(&audio[..len]);
+    }
+    let mut out = Vec::with_capacity(len);
     for (f, k) in keep.iter().enumerate() {
         if *k {
-            out.extend_from_slice(&audio[f * HOP..(f + 1) * HOP]);
+            let start = f * HOP;
+            out.extend_from_slice(&audio[start..start + (len - out.len()).min(HOP)]);
+            if out.len() == len {
+                break;
+            }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The pack file of each installed pack, keyed by language code, for the UI.
@@ -1435,6 +1486,23 @@ mod tests {
     }
 
     #[test]
+    fn detector_limits_speech_after_removing_even_a_long_initial_pause() {
+        let mut audio = vec![0.0; 31 * crate::SR];
+        audio.extend(std::iter::repeat_n(0.3, 35 * crate::SR));
+        audio.extend(std::iter::repeat_n(0.0, 2 * crate::SR));
+        let all = speech_only(&audio);
+        for cap in [0, 111, 30 * crate::SR, audio.len()] {
+            let prefix = speech_prefix(&audio, cap);
+            assert_eq!(prefix.as_ref(), &all[..cap.min(all.len())]);
+        }
+        assert_eq!(all[30 * crate::SR - 1], 0.3);
+        let silence = vec![0.0; 31 * crate::SR];
+        let input = speech_prefix(&silence, 30 * crate::SR);
+        assert!(matches!(input, Cow::Borrowed(_)));
+        assert_eq!(input.len(), 30 * crate::SR);
+    }
+
+    #[test]
     fn a_silent_clip_does_not_become_an_empty_one() {
         let audio = vec![0.0f32; 16_000];
         assert_eq!(speech_only(&audio).len(), audio.len());
@@ -1450,6 +1518,52 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn a_second_pass_needs_a_different_language_or_the_persian_upgrade() {
+        let root = temp_dir("can-switch");
+        let pools = Pools::with_dirs(root.clone(), root.join("bundle"), VAD_FILE.into(), 1);
+        let legacy = pack("en-fa.tzf").unwrap();
+        let fa = pack("fa.tzf").unwrap();
+        fs::write(root.join(legacy.file), []).unwrap();
+        assert!(!pools.can_switch_from(legacy));
+        assert_eq!(pools.start_pack(Some("missing")).unwrap().file, legacy.file);
+        fs::write(root.join(fa.file), []).unwrap();
+        assert!(pools.can_switch_from(legacy), "v2 overrides the old Persian model");
+        assert!(pools.can_switch_from(fa), "legacy also provides English");
+        fs::remove_file(root.join(legacy.file)).unwrap();
+        assert!(!pools.can_switch_from(fa));
+        fs::write(root.join("en-ru-uk.tzf"), []).unwrap();
+        assert!(pools.can_switch_from(fa));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inventory_and_removal_respect_overrides_and_the_last_usable_pack() {
+        let user = temp_dir("inventory");
+        let bundled = user.join("bundle");
+        fs::create_dir(&bundled).unwrap();
+        fs::write(bundled.join("fa.tzf"), []).unwrap();
+        fs::write(user.join("fa.tzf"), b"override").unwrap();
+        fs::write(user.join("ar.tzf"), []).unwrap();
+        fs::write(bundled.join("en-ru-uk.tzf"), []).unwrap();
+        let mut pools = Pools::with_dirs(user.clone(), bundled.clone(), VAD_FILE.into(), 1);
+        let inventory = pools.pack_inventory();
+        assert_eq!(inventory.installed, ["fa.tzf", "en-ru-uk.tzf", "ar.tzf"]);
+        assert_eq!(inventory.removable, ["ar.tzf"]);
+        assert_eq!(inventory.updated_builtins, ["fa.tzf"]);
+        assert!(pools.remove_pack("fa.tzf").is_err());
+        assert_eq!(fs::read(user.join("fa.tzf")).unwrap(), b"override");
+        pools.remove_pack("ar.tzf").unwrap();
+        assert!(!pools.installed("ar.tzf"));
+        fs::create_dir(user.join("ar.tzf")).unwrap();
+        assert!(pools.remove_pack("ar.tzf").is_err(), "propagate filesystem errors");
+        fs::remove_dir(user.join("ar.tzf")).unwrap();
+        fs::remove_dir_all(bundled).unwrap();
+        assert!(pools.remove_pack("fa.tzf").is_err());
+        assert!(pools.installed("fa.tzf"));
+        fs::remove_dir_all(user).unwrap();
     }
 
     #[test]
@@ -1676,10 +1790,10 @@ mod tests {
     #[test]
     fn install_and_remove_reject_traversal_names_and_atomic_write_cleans_part() {
         assert!(install("../evil.tzf", |_, _| {}).is_err());
-        assert!(remove("../config.json").is_err());
-        assert!(remove("unknown.tzf").is_err());
-
         let root = temp_dir("atomic");
+        let mut pools = Pools::with_dirs(root.clone(), root.join("bundle"), VAD_FILE.into(), 1);
+        assert!(pools.remove_pack("../config.json").is_err());
+        assert!(pools.remove_pack("unknown.tzf").is_err());
         write_atomic(&root, "ok.bin", b"hello").expect("write_atomic");
         assert_eq!(fs::read(root.join("ok.bin")).unwrap(), b"hello");
         assert!(!root.join("ok.bin.part").exists());
@@ -1706,11 +1820,9 @@ mod tests {
     #[test]
     #[ignore = "needs tinylid.bin and clips/clip_3s.wav; run with --ignored"]
     fn a_spoken_english_clip_is_detected_as_english() {
-        let model = detector_path();
+        let bundled = Path::new("models").join(DETECTOR);
+        let model = if bundled.exists() { bundled } else { detector_path() };
         let clip = Path::new("clips/clip_3s.wav");
-        if !model.exists() || !clip.exists() {
-            return;
-        }
         let detector = Detector::load(&model).expect("the model loads");
         let wav = crate::wav::read_wav(clip).expect("the clip reads");
         assert_eq!(wav.rate, 16_000);

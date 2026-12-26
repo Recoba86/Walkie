@@ -9,6 +9,10 @@
 //   or explicit ZWNJ enclitics — never corrupts ordinary Persian words like `گیتی`)
 // - Allowlisted Persian `می`/`نمی` ZWNJ verb fixer + punctuation cleanup.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 
 /// Returns true when the first strong directional character in `text` is RTL
@@ -17,9 +21,10 @@ use serde::{Deserialize, Serialize};
 pub fn is_rtl(text: &str) -> bool {
     for ch in text.chars() {
         let u = ch as u32;
-        if (0x0590..=0x08FF).contains(&u)
+        if ((0x0590..=0x08FF).contains(&u)
             || (0xFB50..=0xFDFF).contains(&u)
-            || (0xFE70..=0xFEFF).contains(&u)
+            || (0xFE70..=0xFEFF).contains(&u))
+            && ch.is_alphabetic()
         {
             return true;
         }
@@ -715,55 +720,38 @@ pub fn apply_offline(raw: &str, opts: &PolishOptions<'_>) -> String {
         return raw.to_owned();
     }
 
-    // 1. Normalize Arabic Yeh/Kaf -> Persian Yeh/Kaf outside protected spans.
     let arabic = opts.lang.split('-').next().is_some_and(|code| code.eq_ignore_ascii_case("ar"));
-    let normalized = if arabic {
-        raw.to_owned()
-    } else {
-        normalize_arabic_letters(raw, &find_protected_spans(raw))
-    };
-
-    // 2. Single-pass deterministic replacements: Snippets -> Custom Vocab -> Enabled Packs.
-    //    A snippet's text is the user's own: it is held back until the cleanup is done,
-    //    so its line breaks, spacing and punctuation arrive exactly as written.
+    // Snippets bypass typography and terminal cleanup so the user's spacing,
+    // punctuation and line breaks arrive exactly as written.
     let mut held = Vec::new();
-    let replaced = apply_single_pass_replacements(&normalized, opts, !arabic, &mut held);
-
-    // 3. Offline Persian typography & punctuation cleanup (skipping protected spans).
-    let cleaned = clean_persian_typography(&replaced, !arabic);
-
-    // 4. Terminal-only: strip a lone trailing sentence period `.` (not `...` or paths).
-    let finished = if opts.category == AppCategory::Terminal {
-        strip_terminal_trailing_period(&cleaned)
-    } else {
-        cleaned
-    };
-    release_held(&finished, &held)
-}
-
-/// First of the private-use characters that stand in for held snippet texts.
-const HELD_BASE: u32 = 0xE000;
-const HELD_MAX: usize = 0x1900;
-
-fn hold(text: &str, held: &mut Vec<String>) -> Option<char> {
-    if held.len() >= HELD_MAX {
-        return None;
+    let replaced = apply_single_pass_replacements(raw, opts, !arabic, &mut held);
+    let mut cleaned = clean_persian_typography(&replaced, !arabic);
+    if opts.category == AppCategory::Terminal {
+        strip_terminal_trailing_period(&mut cleaned);
     }
-    let mark = char::from_u32(HELD_BASE + held.len() as u32)?;
-    held.push(text.to_owned());
-    Some(mark)
+    release_held(cleaned, &held)
 }
 
-fn release_held(text: &str, held: &[String]) -> String {
+// One marker per occurrence, in order. A literal marker in the input, a path or
+// a vocabulary replacement occupies its own slot and restores to itself.
+const HELD_MARK: char = '\u{e000}';
+const LITERAL_MARK: &str = "\u{e000}";
+
+fn append_literal(out: &mut String, text: &str, held: &mut Vec<&str>) {
+    held.extend(text.matches(HELD_MARK).map(|_| LITERAL_MARK));
+    out.push_str(text);
+}
+
+fn release_held(text: String, held: &[&str]) -> String {
     if held.is_empty() {
-        return text.to_owned();
+        return text;
     }
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match (ch as u32).checked_sub(HELD_BASE).and_then(|index| held.get(index as usize)) {
-            Some(expansion) => out.push_str(expansion),
-            None => out.push(ch),
-        }
+    let mut out = String::with_capacity(text.len() + held.iter().map(|s| s.len()).sum::<usize>());
+    let mut parts = text.split(HELD_MARK);
+    out.push_str(parts.next().unwrap_or_default());
+    for (expansion, rest) in held.iter().zip(parts) {
+        out.push_str(expansion);
+        out.push_str(rest);
     }
     out
 }
@@ -793,18 +781,27 @@ const HOMOGRAPHS: &[Homograph] = &[
     Homograph { term: "آیفون", before: &[], after: &["تصویری", "خونه", "خانه", "رو بزن", "رو زد", "را بزن", "را زد", "زنگ"] },
     Homograph { term: "کارگو", before: &["شلوار", "هواپیمای", "شرکت", "باربری"], after: &[] },
     Homograph { term: "واکی", before: &[], after: &["تاکی"] },
+    // A Persian compound verb, as opposed to an English command or test name.
+    Homograph {
+        term: "تست",
+        before: &[],
+        after: &[
+            "کن", "کنم", "کنی", "کنه", "کند", "کنیم", "کنین", "کنید", "کنن", "کنند",
+            "کرد", "کردم", "کردی", "کردیم", "کردین", "کردید", "کردن", "کردند", "کرده",
+            "بکن", "بکنم", "بکنی", "بکنه", "بکنیم", "بکنید", "بکنن",
+            "می‌کنم", "می‌کنی", "می‌کنه", "می‌کند", "می‌کنیم", "می‌کنید", "می‌کنن", "می‌کنند",
+            "می کنم", "می کنی", "می کنه", "می کند", "می کنیم", "می کنید", "می کنن", "می کنند",
+        ],
+    },
 ];
 
-fn is_everyday_word(term: &[char], before: &[char], after: &[char]) -> bool {
-    let term: String = term.iter().collect();
+fn is_everyday_word(term: &str, before: &str, after: &str) -> bool {
     let Some(word) = HOMOGRAPHS.iter().find(|word| word.term == term) else { return false };
-    let before: String = before.iter().collect();
     let previous = before.split_whitespace().next_back().unwrap_or("");
     // «کلود سه و نیم سانت» is a model, however many numbers stand before it.
     if term == "سانت" && before.split_whitespace().any(|w| ["کلود", "کلاود", "کلاد", "مدل", "claude"].contains(&w)) {
         return false;
     }
-    let after: String = after.iter().take(40).collect();
     let after = after.trim_start();
     word.before.contains(&previous)
         || (term == "سانت" && previous.chars().next_back().is_some_and(char::is_numeric))
@@ -829,262 +826,191 @@ fn is_persian_letter(c: char) -> bool {
     matches!(c as u32, 0x0621..=0x063A | 0x0641..=0x064A | 0x067E | 0x0686 | 0x0698 | 0x06A9 | 0x06AF | 0x06CC)
 }
 
-fn normalize_char(c: char) -> char {
+fn persian_letter(c: char) -> char {
     match c {
         'ي' | 'ى' => 'ی',
         'ك' => 'ک',
-        other => other.to_ascii_lowercase(),
+        other => other,
     }
 }
 
-/// Identify protected byte ranges `(start, end)` for URLs, email addresses,
-/// semantic versions (`v0.2.0`, `6.2`), and file paths (`/a/b`, `src/foo.rs`).
-fn find_protected_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        // Skip whitespace
-        if let Some(ch) = text[i..].chars().next()
-            && ch.is_whitespace()
-        {
-            i += ch.len_utf8();
-            continue;
-        }
-        let start = i;
-        while i < text.len() {
-            let ch = text[i..].chars().next().unwrap();
-            if ch.is_whitespace() {
-                break;
-            }
-            i += ch.len_utf8();
-        }
-        let tok = &text[start..i];
-        // Strip trailing sentence punctuation (e.g. `v0.2.0.` or `(https://x.com/a),`)
-        // so punctuation does not strip protection from versions or URLs.
-        let trimmed = tok.trim_end_matches(['.', ',', ';', '!', '?', ')', ']', '،', '؛', '؟']);
-        let trimmed_end = start + trimmed.len();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let is_url = trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("www.");
-        let is_email = trimmed.contains('@') && trimmed.contains('.') && !trimmed.starts_with('@');
-        let is_path = (trimmed.contains('/') || trimmed.contains('\\'))
-            && trimmed.chars().any(|c| c.is_ascii_alphanumeric());
-        let is_version_or_dotted_id = trimmed.contains('.')
-            && trimmed.chars().any(|c| c.is_ascii_alphanumeric())
-            && !trimmed.ends_with('.')
-            && !trimmed.starts_with('.');
-        if is_url || is_email || is_path || is_version_or_dotted_id {
-            spans.push((start, trimmed_end));
-        }
+/// These folds preserve UTF-8 byte widths, so protected ranges and matched
+/// offsets refer to the same bytes in the original and in the search string.
+fn search_key(text: &str) -> String {
+    let mut key = String::with_capacity(text.len());
+    key.extend(text.chars().map(|c| persian_letter(c).to_ascii_lowercase()));
+    debug_assert_eq!(key.len(), text.len());
+    key
+}
+
+/// Return the protected byte count of a single whitespace-delimited token.
+/// Trailing sentence punctuation remains available for normal cleanup.
+fn protected_len(token: &str) -> usize {
+    let trimmed = token.trim_end_matches(['.', ',', ';', '!', '?', ')', ']', '،', '؛', '؟']);
+    let is_url = trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("www.");
+    let is_email = trimmed.contains('@') && trimmed.contains('.') && !trimmed.starts_with('@');
+    let is_path = (trimmed.contains('/') || trimmed.contains('\\'))
+        && trimmed.chars().any(char::is_alphanumeric);
+    let is_version_or_dotted_id = trimmed.contains('.')
+        && !trimmed.starts_with('.')
+        && trimmed.chars().any(|c| c.is_ascii_alphanumeric());
+    if is_url || is_email || is_path || is_version_or_dotted_id {
+        trimmed.len()
+    } else {
+        0
     }
-    spans
 }
 
-fn in_spans(pos: usize, spans: &[(usize, usize)]) -> bool {
-    spans.iter().any(|&(s, e)| pos >= s && pos < e)
+/// Sorted, disjoint byte ranges. During replacement only the next protected
+/// token can overlap a candidate, even if the candidate spans multiple words.
+fn protected_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut offset = 0;
+    text.split_inclusive(char::is_whitespace).filter_map(move |token| {
+        let start = offset;
+        offset += token.len();
+        let len = protected_len(token.trim_end());
+        (len != 0).then_some((start, start + len))
+    })
 }
 
-fn normalize_arabic_letters(text: &str, protected: &[(usize, usize)]) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (idx, ch) in text.char_indices() {
-        if in_spans(idx, protected) {
-            out.push(ch);
-        } else {
-            match ch {
-                'ي' | 'ى' => out.push('ی'),
-                'ك' => out.push('ک'),
-                _ => out.push(ch),
-            }
-        }
-    }
-    out
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Snippet,
+    Custom,
+    Pack(&'static str),
 }
 
-struct CompiledRule {
-    tier: u8, // 0 = snippet, 1 = custom vocab, 2 = built-in pack
-    norm_key: Vec<char>,
-    replacement: String,
+struct CompiledRule<'a> {
+    source: Source,
+    key: String,
+    replacement: &'a str,
     allow_persian_suffix: bool,
 }
 
-fn compile_key(s: &str) -> Vec<char> {
-    s.trim().chars().map(normalize_char).collect()
-}
+type RuleIndex<'a> = HashMap<char, Vec<CompiledRule<'a>>>;
 
-fn build_rules(opts: &PolishOptions<'_>, packs: bool) -> Vec<CompiledRule> {
-    let mut rules = Vec::new();
-    for s in opts.snippets {
-        if !s.enabled {
-            continue;
-        }
-        let key = compile_key(&s.trigger);
-        if !key.is_empty() {
-            rules.push(CompiledRule {
-                tier: 0,
-                norm_key: key,
-                replacement: s.expansion.clone(),
-                allow_persian_suffix: false,
+fn index_rules<'a>(entries: impl Iterator<Item = (Source, &'a str, &'a str)>) -> RuleIndex<'a> {
+    let mut rules = RuleIndex::new();
+    for (source, from, replacement) in entries {
+        let key = search_key(from.trim());
+        if let Some(first) = key.chars().next() {
+            let allow_persian_suffix = source != Source::Snippet && key.chars().any(is_persian_letter);
+            rules.entry(first).or_default().push(CompiledRule {
+                source,
+                key,
+                replacement,
+                allow_persian_suffix,
             });
         }
     }
-    for v in opts.custom_vocab {
-        if !v.enabled {
-            continue;
-        }
-        let key = compile_key(&v.from);
-        if !key.is_empty() {
-            let persian = key.iter().any(|&c| is_persian_letter(c));
-            rules.push(CompiledRule {
-                tier: 1,
-                norm_key: key,
-                replacement: v.to.clone(),
-                allow_persian_suffix: persian,
-            });
-        }
+    // Stable ties keep the first configured rule. When two keys both match,
+    // the longer one is a strict extension, so byte length orders them too.
+    for bucket in rules.values_mut() {
+        bucket.sort_by_key(|rule| (rule.source != Source::Snippet, Reverse(rule.key.len())));
     }
-    if packs && opts.latinize_english_terms {
-        for pack in VOCAB_PACKS {
-            if !opts.enabled_vocab_packs.iter().any(|id| id == pack.id) {
-                continue;
-            }
-            for &(from, to) in pack.entries {
-                let key = compile_key(from);
-                if !key.is_empty() {
-                    let persian = key.iter().any(|&c| is_persian_letter(c));
-                    rules.push(CompiledRule {
-                        tier: 2,
-                        norm_key: key,
-                        replacement: to.to_owned(),
-                        allow_persian_suffix: persian,
-                    });
-                }
-            }
-        }
-    }
-    // Sort by tier ascending (Snippets -> Custom -> Packs), then longest key descending.
-    rules.sort_by(|a, b| a.tier.cmp(&b.tier).then_with(|| b.norm_key.len().cmp(&a.norm_key.len())));
     rules
 }
 
-fn overlaps_spans(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
-    spans.iter().any(|&(s, e)| start < e && s < end)
-}
+// Only immutable built-ins live beyond the dictation. Pack selection is read
+// for every call, and no user vocabulary or snippet text is cached.
+static BUILT_INS: LazyLock<RuleIndex<'static>> = LazyLock::new(|| {
+    index_rules(VOCAB_PACKS.iter().flat_map(|pack| {
+        pack.entries.iter().map(move |&(from, to)| (Source::Pack(pack.id), from, to))
+    }))
+});
 
-fn apply_single_pass_replacements(
+fn apply_single_pass_replacements<'a>(
     text: &str,
-    opts: &PolishOptions<'_>,
-    packs: bool,
-    held: &mut Vec<String>,
+    opts: &PolishOptions<'a>,
+    persian: bool,
+    held: &mut Vec<&'a str>,
 ) -> String {
-    let rules = build_rules(opts, packs);
-    if rules.is_empty() {
+    let snippets = opts.snippets.iter().filter(|s| s.enabled)
+        .map(|s| (Source::Snippet, s.trigger.as_str(), s.expansion.as_str()));
+    let custom = opts.custom_vocab.iter().filter(|v| v.enabled)
+        .map(|v| (Source::Custom, v.from.as_str(), v.to.as_str()));
+    let user_rules = index_rules(snippets.chain(custom));
+    let packs = persian && opts.latinize_english_terms && !opts.enabled_vocab_packs.is_empty();
+    // Ordinary English dictation cannot match packs with non-ASCII initials.
+    if user_rules.is_empty()
+        && (!persian || (text.is_ascii() && (!packs || BUILT_INS.keys().all(|c| !c.is_ascii()))))
+    {
         return text.to_owned();
     }
-    let protected = find_protected_spans(text);
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let norm: Vec<char> = chars.iter().map(|&(_, c)| normalize_char(c)).collect();
+    let norm = search_key(text);
+    let mut protected = protected_spans(text).peekable();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
 
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        let byte_pos = chars[i].0;
-        if in_spans(byte_pos, &protected) {
-            out.push(chars[i].1);
-            i += 1;
+    'input: while i < text.len() {
+        let limit = protected.peek().map_or(text.len(), |&(start, _)| start);
+        if i == limit {
+            let (_, end) = protected.next().unwrap();
+            append_literal(&mut out, &text[i..end], held);
+            i = end;
             continue;
         }
 
-        // Enforce strict word-start boundary: previous char cannot be a word char or ZWNJ.
-        let at_word_start = i == 0 || !is_word_or_zwnj(chars[i - 1].1);
-        if at_word_start {
-            let mut matched: Option<(usize, String)> = None;
-            for rule in &rules {
-                let klen = rule.norm_key.len();
-                if i + klen > norm.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if !text[..i].ends_with(is_word_or_zwnj) {
+            let first = norm[i..].chars().next().unwrap();
+            let user = user_rules.get(&first).into_iter().flatten();
+            let built_in = if packs { BUILT_INS.get(&first) } else { None };
+            for rule in user.chain(built_in.into_iter().flatten()) {
+                if !norm[i..limit].starts_with(&rule.key) {
                     continue;
                 }
-                if norm[i..i + klen] != rule.norm_key[..] {
+                let after = i + rule.key.len();
+                if let Source::Pack(id) = rule.source
+                    && (!opts.enabled_vocab_packs.iter().any(|p| p == id)
+                        || is_everyday_word(&rule.key, &norm[..i], &norm[after..]))
+                {
                     continue;
                 }
-                let after = i + klen;
-                let span_end_byte = if after < chars.len() { chars[after].0 } else { text.len() };
-                // Never allow a multi-word match starting before a protected span
-                // (e.g. version number or URL) to overlap and rewrite it.
-                if overlaps_spans(byte_pos, span_end_byte, &protected) {
-                    continue;
-                }
-                if rule.tier == 2 && is_everyday_word(&rule.norm_key, &norm[..i], &norm[after..]) {
-                    continue;
-                }
-                // Case A: exact word boundary immediately after key (ZWNJ is word-internal!).
-                if after == chars.len() || !is_word_or_zwnj(chars[after].1) {
-                    let held_mark = (rule.tier == 0).then(|| hold(&rule.replacement, held)).flatten();
-                    let written = held_mark.map_or_else(|| rule.replacement.clone(), String::from);
-                    matched = Some((after, written));
-                    break;
-                }
-                // Case B: Persian transliteration followed by ZWNJ + allowed enclitic,
-                // or directly attached unambiguous multi-char plural suffix (`ها`, `های`, ...).
-                if rule.allow_persian_suffix {
-                    if let Some((end_idx, suffix_str)) = match_persian_suffix(&chars, &norm, after) {
-                        let full_end_byte =
-                            if end_idx < chars.len() { chars[end_idx].0 } else { text.len() };
-                        if overlaps_spans(byte_pos, full_end_byte, &protected) {
-                            continue;
-                        }
-                        let mut combined = String::with_capacity(rule.replacement.len() + suffix_str.len() + 3);
-                        combined.push_str(&rule.replacement);
-                        combined.push('\u{200c}');
-                        combined.push_str(&suffix_str);
-                        matched = Some((end_idx, combined));
-                        break;
+                if !norm[after..].starts_with(is_word_or_zwnj) {
+                    if rule.source == Source::Snippet {
+                        held.push(rule.replacement);
+                        out.push(HELD_MARK);
+                    } else {
+                        append_literal(&mut out, rule.replacement, held);
                     }
+                    i = after;
+                    continue 'input;
                 }
-            }
-            if let Some((next_i, replacement)) = matched {
-                out.push_str(&replacement);
-                i = next_i;
-                continue;
+                if rule.allow_persian_suffix
+                    && let Some((len, suffix)) = match_persian_suffix(&norm[after..])
+                    && after + len <= limit
+                {
+                    append_literal(&mut out, rule.replacement, held);
+                    out.push('\u{200c}');
+                    out.push_str(suffix);
+                    i = after + len;
+                    continue 'input;
+                }
             }
         }
-
-        out.push(chars[i].1);
-        i += 1;
+        if ch == HELD_MARK {
+            held.push(LITERAL_MARK);
+        }
+        out.push(if persian { persian_letter(ch) } else { ch });
+        i += ch.len_utf8();
     }
     out
 }
 
-/// Match an optional safe Persian suffix starting at char index `pos` and ending
-/// at a strict word boundary.
-fn match_persian_suffix(chars: &[(usize, char)], norm: &[char], pos: usize) -> Option<(usize, String)> {
-    // Variant 1: explicit ZWNJ (`\u{200c}`) followed by an allowed enclitic/plural.
-    if pos < chars.len() && chars[pos].1 == '\u{200c}' {
-        let s_start = pos + 1;
-        for &suf in ZWNJ_SUFFIXES {
-            let sc: Vec<char> = suf.chars().collect();
-            let end = s_start + sc.len();
-            if end <= norm.len()
-                && norm[s_start..end] == sc[..]
-                && (end == chars.len() || !is_word_or_zwnj(chars[end].1))
-            {
-                return Some((end, suf.to_owned()));
-            }
-        }
-        return None;
-    }
-    // Variant 2: directly attached unambiguous multi-char plural (`ها`, `های`, ...).
-    for &suf in ATTACHED_PLURAL_SUFFIXES {
-        let sc: Vec<char> = suf.chars().collect();
-        let end = pos + sc.len();
-        if end <= norm.len()
-            && norm[pos..end] == sc[..]
-            && (end == chars.len() || !is_word_or_zwnj(chars[end].1))
+/// A bare suffix must be a plural. An explicit ZWNJ also allows enclitics.
+fn match_persian_suffix(rest: &str) -> Option<(usize, &'static str)> {
+    let (candidate, suffixes) = match rest.strip_prefix('\u{200c}') {
+        Some(word) => (word, ZWNJ_SUFFIXES),
+        None => (rest, ATTACHED_PLURAL_SUFFIXES),
+    };
+    for &suffix in suffixes {
+        if let Some(after) = candidate.strip_prefix(suffix)
+            && !after.starts_with(is_word_or_zwnj)
         {
-            return Some((end, suf.to_owned()));
+            return Some((rest.len() - after.len(), suffix));
         }
     }
     None
@@ -1107,115 +1033,64 @@ fn is_may_and_number(verb: &str, next: Option<&str>) -> bool {
     verb == "ده" && next.is_some_and(|word| ["روز", "نفر", "هزار", "میلیون", "درصد"].iter().any(|unit| word.starts_with(unit)))
 }
 
-fn clean_persian_typography(text: &str, persian: bool) -> String {
-    let protected = find_protected_spans(text);
-
-    // Step A: token-level Persian ZWNJ fixes (`می ` / `نمی ` + allowlisted verb,
-    // and `<persian_word> ها` / ` های` -> `<persian_word>‌ها` / `‌های`).
-    let mut tokens: Vec<(&str, bool)> = Vec::new();
-    let mut idx = 0;
-    while idx < text.len() {
-        let ch = text[idx..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            idx += ch.len_utf8();
-            continue;
-        }
-        let start = idx;
-        while idx < text.len() {
-            let c = text[idx..].chars().next().unwrap();
-            if c.is_whitespace() {
-                break;
-            }
-            idx += c.len_utf8();
-        }
-        let is_prot = in_spans(start, &protected);
-        tokens.push((&text[start..idx], is_prot));
+fn should_join(tok: &str, next: &str, after_next: Option<&str>) -> bool {
+    let trimmed = next.trim_end_matches(['،', '؛', '؟', '.', '!', ',']);
+    if matches!(tok, "می" | "نمی") && MI_VERB_FORMS.contains(&trimmed) {
+        return !is_may_and_number(next, after_next);
     }
+    matches!(trimmed, "ها" | "های" | "هایی")
+        && tok.ends_with(|c: char| is_persian_letter(c) || c.is_ascii_alphabetic())
+        && tok.chars().nth(1).is_some()
+        && !is_emphatic_ha(tok, next, after_next.is_none())
+}
 
-    let mut joined = String::with_capacity(text.len() + 16);
+/// Normalize spacing after Persian punctuation inside an unprotected token.
+fn append_token(out: &mut String, token: &str) {
+    let mut start = 0;
+    for (i, mark) in token.match_indices(['،', '؛', '؟']) {
+        let after = i + mark.len();
+        if token[after..].starts_with(is_word_char) {
+            out.push_str(&token[start..after]);
+            out.push(' ');
+            start = after;
+        }
+    }
+    out.push_str(&token[start..]);
+}
+
+fn clean_persian_typography(text: &str, persian: bool) -> String {
+    let tokens: Vec<_> = text.split_whitespace().map(|tok| (tok, protected_len(tok) > 0)).collect();
+    let mut out = String::with_capacity(text.len() + 16);
     let mut t = 0;
     while t < tokens.len() {
-        let (tok, prot) = tokens[t];
-        if !joined.is_empty() {
-            joined.push(' ');
-        }
-        let after_next = tokens.get(t + 2).map(|(word, _)| *word);
-        if persian && !prot && (tok == "می" || tok == "نمی") && t + 1 < tokens.len() && !tokens[t + 1].1 {
-            let next_tok = tokens[t + 1].0;
-            let trimmed_next = next_tok.trim_end_matches(['،', '؛', '؟', '.', '!', ',']);
-            if MI_VERB_FORMS.contains(&trimmed_next) && !is_may_and_number(next_tok, after_next) {
-                joined.push_str(tok);
-                joined.push('\u{200c}');
-                joined.push_str(next_tok);
-                t += 2;
-                continue;
-            }
-        }
-        if persian
-            && !prot
-            && t + 1 < tokens.len()
-            && !tokens[t + 1].1
-            && tok
-                .chars()
-                .last()
-                .is_some_and(|c| is_persian_letter(c) || c.is_ascii_alphabetic())
-            && tok.chars().count() >= 2
-        {
-            let next_tok = tokens[t + 1].0;
-            let trimmed_next = next_tok.trim_end_matches(['،', '؛', '؟', '.', '!', ',']);
-            if matches!(trimmed_next, "ها" | "های" | "هایی")
-                && !is_emphatic_ha(tok, next_tok, after_next.is_none())
-            {
-                joined.push_str(tok);
-                joined.push('\u{200c}');
-                joined.push_str(next_tok);
-                t += 2;
-                continue;
-            }
-        }
-        joined.push_str(tok);
+        let (tok, protected) = tokens[t];
         t += 1;
-    }
-
-    // Step B: remove stray spaces before Persian/Latin sentence punctuation
-    // outside protected spans.
-    let prot2 = find_protected_spans(&joined);
-    let chars: Vec<(usize, char)> = joined.char_indices().collect();
-    let mut out = String::with_capacity(joined.len());
-    for (ci, &(bpos, ch)) in chars.iter().enumerate() {
-        if ch == ' '
-            && ci + 1 < chars.len()
-            && !in_spans(chars[ci + 1].0, &prot2)
-            && matches!(chars[ci + 1].1, '،' | '؛' | '؟' | '!' | ',' | ';' | '?')
-        {
-            continue;
-        }
-        if !in_spans(bpos, &prot2)
-            && matches!(ch, '،' | '؛' | '؟')
-            && ci + 1 < chars.len()
-            && is_word_char(chars[ci + 1].1)
-        {
-            out.push(ch);
+        if !out.is_empty() && (protected || !tok.starts_with(['،', '؛', '؟', '!', ',', ';', '?'])) {
             out.push(' ');
+        }
+        if protected {
+            out.push_str(tok);
             continue;
         }
-        out.push(ch);
+        append_token(&mut out, tok);
+        if persian
+            && let Some(&(next, false)) = tokens.get(t)
+            && should_join(tok, next, tokens.get(t + 1).map(|&(word, _)| word))
+        {
+            out.push('\u{200c}');
+            append_token(&mut out, next);
+            t += 1;
+        }
     }
     out
 }
 
-fn strip_terminal_trailing_period(text: &str) -> String {
-    let trimmed = text.trim_end();
-    if trimmed.ends_with('.') && !trimmed.ends_with("..") {
-        let without = &trimmed[..trimmed.len() - 1];
-        // Do not strip if the last token looks like a path or hidden dotfile (e.g. `cd .` or `ls ..`).
-        let last_tok = trimmed.split_whitespace().last().unwrap_or("");
-        if last_tok == "." || last_tok.contains('/') || last_tok.contains('\\') {
-            return trimmed.to_owned();
+fn strip_terminal_trailing_period(text: &mut String) {
+    if text.ends_with('.') && !text.ends_with("..") {
+        let last = text.split_whitespace().next_back().unwrap_or_default();
+        if last != "." && !last.contains(['/', '\\']) {
+            text.pop();
         }
-        without.to_owned()
-    } else {
-        trimmed.to_owned()
     }
 }
 
@@ -1398,6 +1273,20 @@ mod tests {
     }
 
     #[test]
+    fn persian_test_verbs_and_english_commands_respect_user_overrides() {
+        let packs = default_vocab_packs();
+        let opts = default_opts(&packs, &[], &[]);
+        for same in ["لطفاً تست کن", "تست کنی؟", "این رو تست کردیم", "دوباره تست می‌کنم", "cargo test"] {
+            assert_eq!(apply_offline(same, &opts), same);
+        }
+        assert_eq!(apply_offline("تست می کنم", &opts), "تست می‌کنم");
+        assert_eq!(apply_offline("cargo تست", &opts), "cargo test");
+        assert_eq!(apply_offline("تست کنیستر", &opts), "test کنیستر");
+        let custom = [VocabRule { from: "تست".into(), to: "TEST".into(), enabled: true }];
+        assert_eq!(apply_offline("تست کن", &default_opts(&packs, &custom, &[])), "TEST کن");
+    }
+
+    #[test]
     fn arabic_keeps_its_letters_and_words() {
         let packs = default_vocab_packs();
         let opts = PolishOptions { lang: "ar", ..default_opts(&packs, &[], &[]) };
@@ -1419,6 +1308,52 @@ mod tests {
     }
 
     #[test]
+    fn snippets_do_not_overwrite_literal_private_use_characters() {
+        let snippets = [SnippetRule { trigger: "sig".into(), expansion: "A\n  B".into(), enabled: true }];
+        let custom = [VocabRule { from: "icon".into(), to: "\u{e000}".into(), enabled: true }];
+        let opts = default_opts(&[], &custom, &snippets);
+        assert_eq!(
+            apply_offline("\u{e000} SIG icon https://example.org/\u{e000} sig", &opts),
+            "\u{e000} A\n  B \u{e000} https://example.org/\u{e000} A\n  B"
+        );
+    }
+
+    #[test]
+    fn unicode_paths_keep_their_original_spelling_and_punctuation() {
+        let packs = default_vocab_packs();
+        let opts = default_opts(&packs, &[], &[]);
+        assert_eq!(
+            apply_offline("گيت /موسيقي/گيت و كدكس\\گيت ،گيت هاب", &opts),
+            "Git /موسيقي/گيت و كدكس\\گيت، GitHub"
+        );
+    }
+
+    #[test]
+    fn pack_toggles_and_user_rules_apply_per_dictation() {
+        let packs = default_vocab_packs();
+        let ai = ["ai".to_owned()];
+        let custom = [
+            VocabRule { from: "گیت".into(), to: "short".into(), enabled: true },
+            VocabRule { from: "گيت هاب".into(), to: "first".into(), enabled: true },
+            VocabRule { from: "گیت هاب".into(), to: "second".into(), enabled: true },
+        ];
+        let snippets = [SnippetRule { trigger: "گیت".into(), expansion: "sig".into(), enabled: true }];
+        let input = "گیت هاب و کلود کد";
+        assert_eq!(apply_offline(input, &default_opts(&ai, &[], &[])), "گیت هاب و Claude Code");
+        assert_eq!(apply_offline(input, &default_opts(&packs, &custom, &[])), "first و Claude Code");
+        assert_eq!(apply_offline(input, &default_opts(&packs, &custom, &snippets)), "sig هاب و Claude Code");
+        assert_eq!(apply_offline(input, &default_opts(&packs, &[], &[])), "GitHub و Claude Code");
+        assert_eq!(apply_offline(input, &default_opts(&[], &[], &[])), input);
+    }
+
+    #[test]
+    fn paragraph_direction_ignores_leading_numbers_and_punctuation() {
+        assert!(!is_rtl("۱۲۳، Walkie"));
+        assert!(is_rtl("۱۲۳، واکی"));
+        assert!(!is_rtl("؟ 2026"));
+    }
+
+    #[test]
     fn emphatic_ha_and_the_month_of_may_stay_separate_words() {
         let opts = default_opts(&[], &[], &[]);
         for same in ["یادت نره ها", "یادت نره ها!", "تا اول می ده روز مونده"] {
@@ -1427,5 +1362,35 @@ mod tests {
         assert_eq!(apply_offline("کتاب ها رو آوردم", &opts), "کتاب‌ها رو آوردم");
         assert_eq!(apply_offline("این خونه ها", &opts), "این خونه‌ها");
         assert_eq!(apply_offline("اون می ده به من", &opts), "اون می‌ده به من");
+    }
+
+    /// Run with `cargo test --release --lib polish::tests::benchmark_offline -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual timing on synthetic dictation, no CI threshold"]
+    fn benchmark_offline() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let packs = default_vocab_packs();
+        let custom = [VocabRule { from: "پروژه ما".into(), to: "Project X".into(), enabled: true }];
+        let snippets = [SnippetRule { trigger: "امضا".into(), expansion: "Thanks,\nTest".into(), enabled: true }];
+        let long = "نسخه v0.2.0 پروژه ما رو در https://example.org/a بررسی می کنم ، باگها رو توی گیت هاب ببین. ".repeat(30) + "امضا";
+        for (name, input, iterations, opts) in [
+            ("fa", "لطفا گیت هاب رو باز کن و این باگها رو با کلود کد بررسی می کنیم ؟", 5_000, default_opts(&packs, &[], &[])),
+            ("en", "Please check the pull request and let me know when it is ready.", 5_000, PolishOptions { lang: "en", ..default_opts(&packs, &[], &[]) }),
+            ("mixed", long.as_str(), 100, default_opts(&packs, &custom, &snippets)),
+        ] {
+            black_box(apply_offline(input, &opts));
+            let mut samples = [0.0; 7];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    black_box(apply_offline(black_box(input), black_box(&opts)));
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e6 / f64::from(iterations);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!("{name} ({} words): median {:.2} us/call", input.split_whitespace().count(), samples[3]);
+        }
     }
 }

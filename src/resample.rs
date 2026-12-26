@@ -43,6 +43,12 @@ pub fn downmix(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) -> usiz
         out.extend(interleaved.iter().map(|s| clean(*s)));
         return out.len();
     }
+    if channels == 2 {
+        // A fixed pair lets the compiler vectorize the common stereo case.
+        let (pairs, _) = interleaved.as_chunks::<2>();
+        out.extend(pairs.iter().map(|[left, right]| clean((left + right) * 0.5)));
+        return out.len();
+    }
     let scale = 1.0 / channels as f32;
     out.extend(interleaved.chunks_exact(channels).map(|f| clean(f.iter().sum::<f32>() * scale)));
     out.len()
@@ -91,6 +97,9 @@ impl To16k {
         if from_rate == 0 {
             return Err(String::from("the device reported a sample rate of 0 Hz"));
         }
+        if chunk == 0 {
+            return Err(String::from("the resampler requires a non-empty input chunk"));
+        }
         let ratio = SR as f64 / from_rate as f64;
         let params = SincInterpolationParameters {
             sinc_len: 128,
@@ -104,6 +113,7 @@ impl To16k {
         let r = SincFixedIn::<f32>::new(ratio, 1.0, params, chunk, 1).map_err(|e| {
             format!("rubato could not build a {from_rate} Hz -> {SR} Hz resampler: {e:?}")
         })?;
+        me.pending = Vec::with_capacity(chunk);
         me.out = vec![0.0; r.output_frames_max()];
         me.ratio = ratio;
         me.resampler = Some(r);
@@ -136,9 +146,20 @@ impl To16k {
             self.emitted += mono.len() as u64;
             return Ok(());
         }
-        self.pending.extend_from_slice(mono);
         self.real_in += mono.len() as u64;
-        self.drain(sink)
+        // A delayed reader can supply several chunks at once. Fill just one
+        // fixed-size filter input at a time so the backlog never needs shifting.
+        let need = self.next_chunk();
+        let mut rest = mono;
+        while !rest.is_empty() {
+            let take = rest.len().min(need - self.pending.len());
+            self.pending.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.pending.len() == need {
+                self.step(sink, need)?;
+            }
+        }
+        Ok(())
     }
 
     /// Push the filter's tail out and stop. Call once, at the end of the stream:
@@ -174,14 +195,6 @@ impl To16k {
         self.resampler.as_ref().map(|r| r.input_frames_next()).unwrap_or(0)
     }
 
-    fn drain(&mut self, sink: &mut dyn FnMut(&[f32])) -> Result<(), String> {
-        while self.resampler.is_some() && self.pending.len() >= self.next_chunk() {
-            let need = self.next_chunk();
-            self.step(sink, need)?;
-        }
-        Ok(())
-    }
-
     /// One chunk through the filter.
     fn step(&mut self, sink: &mut dyn FnMut(&[f32]), need: usize) -> Result<(), String> {
         let Some(r) = self.resampler.as_mut() else {
@@ -197,7 +210,7 @@ impl To16k {
                 Err(e) => return Err(format!("the resampler failed on a {need}-frame chunk: {e}")),
             }
         };
-        self.pending.drain(..need);
+        self.pending.clear();
 
         let count = produced.min(self.out.len());
         // Clamp sinc overshoot back into the engine's [-1, 1] contract so live
@@ -320,12 +333,32 @@ mod tests {
     }
 
     #[test]
+    fn irregular_and_large_reads_use_one_chunk_and_preserve_every_sample() {
+        let input: Vec<f32> = (0..48_216).map(|n| (n as f32 * 0.125).sin()).collect();
+        let expected = run(&input);
+        let mut r = To16k::new(48_000, CHUNK).unwrap();
+        let mut out = Vec::new();
+        for part in [&input[..49], &input[49..8192], &input[8192..]] {
+            r.push(part, &mut |s| out.extend_from_slice(s)).unwrap();
+            assert!(r.pending.len() < CHUNK);
+            assert_eq!(r.pending.capacity(), CHUNK);
+        }
+        r.flush(&mut |s| out.extend_from_slice(s)).unwrap();
+        assert_eq!(out, expected);
+        assert!(To16k::new(48_000, 0).is_err());
+    }
+
+    #[test]
     fn downmix_averages_channels_and_enforces_the_contract() {
         let mut out = Vec::new();
         assert_eq!(downmix(&[0.5, 0.1, -0.5, -0.1], 2, &mut out), 2);
         assert!((out[0] - 0.3).abs() < 1e-6 && (out[1] + 0.3).abs() < 1e-6);
         assert_eq!(downmix(&[f32::NAN, 4.0, -4.0], 1, &mut out), 3);
         assert_eq!(out, [0.0, 1.0, -1.0]);
+        assert_eq!(downmix(&[f32::NAN, 1.0, 3.0, 1.0, 0.25], 2, &mut out), 2);
+        assert_eq!(out, [0.0, 1.0]);
+        assert_eq!(downmix(&[0.0, -1.0, -0.5], 3, &mut out), 1);
+        assert_eq!(out, [-0.5]);
     }
 
     #[test]

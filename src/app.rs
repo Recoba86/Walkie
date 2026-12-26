@@ -4,6 +4,7 @@
 // window and download/update threads all feed it; the core loop is the only
 // reader, so the state machine lives in exactly one place.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::ai_polish::{AiActivityEntry, AiActivityStats, AiPolishConfig};
@@ -158,16 +159,6 @@ pub enum Cmd {
     UpdateModels,
 }
 
-/// One completed utterance row (legacy compact view for Windows Log list).
-#[derive(Clone, Debug)]
-pub struct LogRow {
-    pub lang: String,
-    pub words: usize,
-    pub spoke_s: f64,
-    pub wrote_ms: f64,
-    pub ok: bool,
-}
-
 /// Immutable snapshot of application state rendered by the Home window.
 #[derive(Clone, Debug, Default)]
 pub struct View {
@@ -181,12 +172,11 @@ pub struct View {
     /// Packs residing in the user-writable folder that can be removed.
     pub removable: Vec<String>,
     pub download: Option<(String, u64, u64)>,
-    pub log: Vec<LogRow>,
     /// Optional permission warning (macOS Microphone / Accessibility).
     pub permission_note: Option<String>,
 
     // --- Walkie v0.2 rich view fields ---
-    pub history: Vec<HistoryEntry>,
+    pub history: Arc<Vec<Arc<HistoryEntry>>>,
     pub weekly: WeeklyStats,
     pub history_enabled: bool,
     pub store_raw_text: bool,

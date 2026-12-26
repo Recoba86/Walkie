@@ -108,20 +108,19 @@ impl Capture {
     /// Stop the device, take what the callback already wrote, flush the
     /// resampler's tail, and close the 16 kHz ring.
     pub fn stop(&mut self) -> Result<CaptureSummary, String> {
+        let handle = self.handle.take().ok_or_else(|| String::from("capture was already stopped"))?;
         self.stop.store(true, Ordering::Release);
-        match self.handle.take() {
-            Some(h) => h.join().map_err(|_| String::from("the capture thread panicked"))?,
-            None => Err(String::from("capture was already stopped")),
-        }
+        // Wake an idle pump immediately when the key is released.
+        handle.thread().unpark();
+        handle.join().map_err(|_| String::from("the capture thread panicked"))?
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         // Never leave a stream open, even on an error path (§8).
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if self.handle.is_some() {
+            let _ = self.stop();
         }
     }
 }
@@ -153,7 +152,7 @@ pub fn start(want: Option<&str>) -> Result<(Capture, Consumer), String> {
         };
         if tx.send(Ok((info, opened.stats.clone(), consumer))).is_err() {
             // The caller went away before the stream was reported ready.
-            return Ok(opened.summary_before_pump());
+            return Ok(opened.summary(0.0));
         }
         opened.pump()
     });
@@ -242,16 +241,16 @@ struct Opened {
 }
 
 impl Opened {
-    fn summary_before_pump(&self) -> CaptureSummary {
+    fn summary(&self, elapsed_ms: f64) -> CaptureSummary {
         CaptureSummary {
-            elapsed_ms: 0.0,
+            elapsed_ms,
             callbacks: self.stats.calls.load(Ordering::Relaxed),
             frames: self.stats.frames.load(Ordering::Relaxed),
             first_ms: self.stats.first_us.load(Ordering::Relaxed) as f64 / 1000.0,
             first_frames: self.stats.first_frames.load(Ordering::Relaxed) as usize,
             max_frames: self.stats.max_frames.load(Ordering::Relaxed) as usize,
             errors: self.stats.errors.load(Ordering::Relaxed),
-            error: None,
+            error: self.stats.error.lock().ok().and_then(|g| g.clone()),
             dropped_in: self.raw.dropped(),
             dropped_out: self.out.dropped(),
             written_out: self.out.written(),
@@ -279,7 +278,7 @@ impl Opened {
                     }
                     break;
                 }
-                thread::sleep(POLL);
+                thread::park_timeout(POLL);
                 continue;
             }
             self.consume(&scratch[..got], channels, &mut mono)?;
@@ -305,19 +304,7 @@ impl Opened {
         })?;
         self.out.close();
 
-        Ok(CaptureSummary {
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            callbacks: self.stats.calls.load(Ordering::Relaxed),
-            frames: self.stats.frames.load(Ordering::Relaxed),
-            first_ms: self.stats.first_us.load(Ordering::Relaxed) as f64 / 1000.0,
-            first_frames: self.stats.first_frames.load(Ordering::Relaxed) as usize,
-            max_frames: self.stats.max_frames.load(Ordering::Relaxed) as usize,
-            errors: self.stats.errors.load(Ordering::Relaxed),
-            error: self.stats.error.lock().ok().and_then(|g| g.clone()),
-            dropped_in: self.raw.dropped(),
-            dropped_out: self.out.dropped(),
-            written_out: self.out.written(),
-        })
+        Ok(self.summary(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
     fn consume(&mut self, interleaved: &[f32], channels: usize, mono: &mut Vec<f32>) -> Result<(), String> {
@@ -407,38 +394,62 @@ pub fn devices() -> Result<Vec<String>, String> {
 /// The saved name exactly if it is there, otherwise the first name containing it
 /// (`--device` takes a part of a name): "AirPods" must not pick "Sam's AirPods Pro"
 /// while a device called just that is connected.
-fn pick_name(names: &[String], want: &str) -> Option<usize> {
+fn pick_name<T>(names: impl Iterator<Item = (T, String)>, want: &str) -> Option<T> {
     let lower = want.to_lowercase();
-    names
-        .iter()
-        .position(|n| n == want)
-        .or_else(|| names.iter().position(|n| n.to_lowercase() == lower))
-        .or_else(|| names.iter().position(|n| n.to_lowercase().contains(&lower)))
+    let mut case_insensitive = None;
+    let mut partial = None;
+    for (device, name) in names {
+        if name == want {
+            return Some(device);
+        }
+        if case_insensitive.is_none() {
+            let folded = name.to_lowercase();
+            if folded == lower {
+                case_insensitive = Some(device);
+            } else if partial.is_none() && folded.contains(&lower) {
+                partial = Some(device);
+            }
+        }
+    }
+    case_insensitive.or(partial)
 }
 
 fn select(host: &cpal::Host, want: Option<&str>) -> Result<Device, String> {
-    let all: Vec<Device> = host
+    // CPAL queries supported formats on every enumerated device. Avoid that
+    // work on each key-down when the system can give us its default directly.
+    if want.is_none()
+        && let Some(device) = host.default_input_device()
+    {
+        return Ok(device);
+    }
+    let mut inputs = host
         .input_devices()
-        .map_err(|e| format!("could not enumerate input devices: {e}"))?
-        .collect();
+        .map_err(|e| format!("could not enumerate input devices: {e}"))?;
     match want {
         Some(want) => {
-            let names: Vec<String> = all.iter().map(|d| d.name().unwrap_or_default()).collect();
-            pick_name(&names, want)
-                .and_then(|index| all.into_iter().nth(index))
-                .ok_or_else(|| {
-                    format!("the microphone {want:?} is not connected — choose another one in Settings")
-                })
+            let names = inputs.map(|device| {
+                let name = device.name().unwrap_or_default();
+                (device, name)
+            });
+            pick_name(names, want).ok_or_else(|| {
+                format!("the microphone {want:?} is not connected — choose another one in Settings")
+            })
         }
-        None => host
-            .default_input_device()
-            .or_else(|| all.into_iter().next())
-            .ok_or_else(|| {
+        None => inputs.next().ok_or_else(|| {
+            if cfg!(target_os = "macos") {
+                String::from(
+                    "no input device\n  Check System Settings > Sound > Input and \
+                     Privacy & Security > Microphone.",
+                )
+            } else if cfg!(windows) {
                 String::from(
                     "no input device\n  Windows may be blocking microphone access:\n  \
                      Settings > Privacy & security > Microphone  (ms-settings:privacy-microphone)",
                 )
-            }),
+            } else {
+                String::from("no input device")
+            }
+        }),
     }
 }
 
@@ -480,10 +491,10 @@ fn make<T: cpal::SizedSample + ToF32>(
     let error_stop = stop;
     let on_error = move |e: cpal::StreamError| {
         error_stats.errors.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut slot) = error_stats.error.lock() {
-            if slot.is_none() {
-                *slot = Some(e.to_string());
-            }
+        if let Ok(mut slot) = error_stats.error.lock()
+            && slot.is_none()
+        {
+            *slot = Some(e.to_string());
         }
         error_stop.store(true, Ordering::Release);
     };
@@ -492,11 +503,9 @@ fn make<T: cpal::SizedSample + ToF32>(
         // after which there is nothing left to record.
         let Ok(producer) = slot.try_lock() else { return };
         let Some(producer) = producer.as_ref() else { return };
-        producer.write_frames_iter(data.iter().map(|s| s.to_f32()), channels);
-
         let frames = (data.len() / channels) as u64;
-        // The first-callback figures are stored before `calls` is published, so a
-        // reader that sees a callback also sees when it happened.
+        // Publish the first callback's timing before any of its samples can
+        // reach a reader that needs to enforce the key-up cutoff.
         if stats.calls.load(Ordering::Relaxed) == 0 {
             stats.first_frames.store(frames, Ordering::Relaxed);
             stats.first_us.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -504,6 +513,7 @@ fn make<T: cpal::SizedSample + ToF32>(
         stats.frames.fetch_add(frames, Ordering::Relaxed);
         stats.max_frames.fetch_max(frames, Ordering::Relaxed);
         stats.calls.fetch_add(1, Ordering::Release);
+        producer.write_frames_iter(data.iter().map(|s| s.to_f32()), channels);
     };
     device
         .build_input_stream::<T, _, _>(config, on_data, on_error, None)
@@ -555,11 +565,15 @@ mod tests {
 
     #[test]
     fn a_saved_microphone_name_is_matched_exactly_before_partially() {
-        let names = ["Sam's AirPods Pro", "AirPods", "USB Mic"].map(String::from);
-        assert_eq!(pick_name(&names, "AirPods"), Some(1));
-        assert_eq!(pick_name(&names, "airpods"), Some(1));
-        assert_eq!(pick_name(&names, "usb"), Some(2));
-        assert_eq!(pick_name(&names, "Studio Display"), None);
+        let names = ["Sam's AirPods Pro", "AIRPODS", "AirPods", "USB Mic"];
+        let devices = || names.into_iter().map(String::from).enumerate();
+        let mut visited = 0;
+        let selected = pick_name(devices().inspect(|_| visited += 1), "AirPods");
+        assert_eq!(selected, Some(2));
+        assert_eq!(visited, 3, "stop querying devices at the first exact match");
+        assert_eq!(pick_name(devices(), "airpods"), Some(1));
+        assert_eq!(pick_name(devices(), "usb"), Some(3));
+        assert_eq!(pick_name(devices(), "Studio Display"), None);
     }
 
     #[test]

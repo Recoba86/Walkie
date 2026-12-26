@@ -212,12 +212,6 @@ pub struct Streamed {
     pub partials: usize,
     pub wall_s: f64,
     pub finish_ms: f64,
-    /// The open sentence as the engine last saw it (`Event::Partial`): the words
-    /// after the last commit, never final, rewritten on every re-decode. Only
-    /// ever shown in the live preview — never typed.
-    pub partial: String,
-    /// Whether the first word of `partial` joins onto the preceding word without a space.
-    partial_join: bool,
     /// Language currently in force; committed words are recorded under it.
     cur_lang: String,
 }
@@ -249,66 +243,20 @@ impl Streamed {
         s
     }
 
-    /// Start over: a different model now writes the same audio, so every word the
-    /// last one committed is no longer evidence of anything.
-    pub fn reset(&mut self) {
-        self.commits.clear();
-        self.partials = 0;
-        self.partial.clear();
-        self.partial_join = false;
-        self.langs.clear();
-        self.cur_lang.clear();
-        self.end_lang.clear();
-    }
-
     pub fn absorb(&mut self, events: Vec<Event>) {
         for e in events {
             match e {
                 Event::Commit(words) => {
                     self.langs.push(self.cur_lang.clone());
-                    self.commits.push(words.iter().map(|w| (w.text.clone(), w.join)).collect());
-                    // Those words are final, so the open sentence starts again.
-                    self.partial.clear();
-                    self.partial_join = false;
+                    self.commits.push(words.into_iter().map(|w| (w.text, w.join)).collect());
                 }
                 // Emitted only when tinypar is bound; never here.
                 Event::Replace(_) => {}
-                // The whole open sentence, replacing the previous one: `open` from
-                // the full-context re-decode, `tail` its streaming continuation.
-                Event::Partial { open, tail } => {
-                    self.partials += 1;
-                    self.partial_join = open
-                        .first()
-                        .or_else(|| tail.first())
-                        .is_some_and(|w| w.join);
-                    let mut s = String::with_capacity(self.partial.capacity());
-                    for w in open.iter().chain(tail.iter()) {
-                        if !s.is_empty() && !w.join {
-                            s.push(' ');
-                        }
-                        s.push_str(&w.text);
-                    }
-                    self.partial = s;
-                }
+                Event::Partial { .. } => self.partials += 1,
                 Event::Language(l) => self.cur_lang = l,
                 Event::Eou { .. } => {}
             }
         }
-    }
-
-    /// Committed words plus the open sentence: what the live preview shows. This
-    /// is deliberately separate from `text()`, which is what may be typed — a
-    /// partial is never final and is still free to change.
-    pub fn display(&self) -> String {
-        if self.partial.is_empty() {
-            return self.text();
-        }
-        let mut s = self.text();
-        if !s.is_empty() && !self.partial_join {
-            s.push(' ');
-        }
-        s.push_str(&self.partial);
-        s
     }
 }
 
@@ -489,8 +437,8 @@ pub fn run_determinism(
     );
     println!();
     println!(
-        "{:>2} {:<6} {:<8} {:<10} {:>6} {:>5} {:>5} {:>7} {:>7} {:<9} {}",
-        "t", "clip", "langs", "variant", "blocks", "run1", "run2", "words", "commits", "verdict", "wall"
+        "{:>2} {:<6} {:<8} {:<10} {:>6} {:>5} {:>5} {:>7} {:>7} {:<9} wall",
+        "t", "clip", "langs", "variant", "blocks", "run1", "run2", "words", "commits", "verdict"
     );
     println!("{}", "-".repeat(118));
 

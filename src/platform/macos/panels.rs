@@ -68,7 +68,7 @@ pub fn set_lang_badge(code: &str) {
 }
 
 struct PillIvars {
-    notice: RefCell<Option<(String, std::time::Instant)>>,
+    notice: RefCell<Option<String>>,
     phase: Cell<f64>,
     smooth: Cell<f64>,
 }
@@ -102,7 +102,7 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, radius - 0.5, radius - 0.5);
             border_path.setLineWidth(1.0);
             border_path.stroke();
-            if let Some((label, _)) = &*self.ivars().notice.borrow() {
+            if let Some(label) = &*self.ivars().notice.borrow() {
                 draw_pill_label(label, 26.0, bounds);
                 return;
             }
@@ -416,7 +416,8 @@ fn show(notice: Option<String>) {
         PANELS.with(|cell| {
             let mut guard = cell.borrow_mut();
             let Some(state) = guard.as_mut() else { return };
-            *state.pill_view.ivars().notice.borrow_mut() = notice.map(|text| (text, std::time::Instant::now()));
+            let animate = notice.is_none();
+            *state.pill_view.ivars().notice.borrow_mut() = notice;
 
             let vis = active_screen_visible_frame(mtm);
             let x = vis.origin.x + (vis.size.width - PILL_W) * 0.5;
@@ -428,26 +429,28 @@ fn show(notice: Option<String>) {
             state.pill_view.setNeedsDisplay(true);
             state.pill.orderFrontRegardless();
 
-            if state.pill_timer.is_none() {
-                let block = RcBlock::new(|_timer: std::ptr::NonNull<NSTimer>| {
-                    PANELS.with(|c| {
-                        if let Some(state) = c.borrow_mut().as_mut() {
-                            let expired = state.pill_view.ivars().notice.borrow().as_ref()
-                                .is_some_and(|(_, start)| start.elapsed().as_millis() >= 1500);
-                            if expired {
-                                if let Some(timer) = state.pill_timer.take() { timer.invalidate(); }
-                                state.pill.orderOut(None);
-                            } else {
-                                state.pill_view.setNeedsDisplay(true);
-                            }
-                        }
-                    });
-                });
-                let timer = unsafe {
-                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0 / 30.0, true, &block)
-                };
-                state.pill_timer = Some(timer);
+            // A profile notice is static. Replace its one-shot expiry when switching
+            // profiles or starting a recording so it can never hide the new pill.
+            if let Some(timer) = state.pill_timer.take() {
+                timer.invalidate();
             }
+            let interval = if animate { 1.0 / 30.0 } else { 1.5 };
+            let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+                PANELS.with(|c| {
+                    let mut guard = c.borrow_mut();
+                    let Some(state) = guard.as_mut() else { return };
+                    if animate {
+                        state.pill_view.setNeedsDisplay(true);
+                    } else {
+                        state.pill_timer = None;
+                        state.pill_view.ivars().notice.borrow_mut().take();
+                        state.pill.orderOut(None);
+                    }
+                });
+            });
+            state.pill_timer = Some(unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_repeats_block(interval, animate, &block)
+            });
         });
     });
 }
@@ -472,40 +475,40 @@ pub fn hide_pill() {
 /// Keep the newest words when live preview text exceeds two comfortable lines
 /// so multi-line RTL/LTR wrapping never clips the start with broken bidi order.
 fn preview_tail(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    if text.len() <= max_chars {
         return text.to_owned();
     }
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let mut kept: Vec<&str> = Vec::new();
-    let mut len = 0usize;
-    for &w in words.iter().rev() {
-        let add = w.chars().count() + usize::from(!kept.is_empty());
-        if !kept.is_empty() && len + add > max_chars {
-            break;
-        }
-        kept.push(w);
-        len += add;
-    }
-    kept.reverse();
-    format!("…{}", kept.join(" "))
+    // Only scan the visible suffix, even for several minutes of dictation.
+    let Some((cut, previous)) = text.char_indices().rev().nth(max_chars) else {
+        return text.to_owned();
+    };
+    let tail = &text[cut + previous.len_utf8()..];
+    // Skip a partial first word if possible. Languages without spaces still
+    // need a bounded tail so the most recent characters fit on screen.
+    let whole = if previous.is_whitespace() {
+        tail
+    } else {
+        tail.split_once(char::is_whitespace).map_or(tail, |(_, rest)| rest)
+    };
+    format!("…{}", whole.trim_start())
 }
 
 /// Show live committed+partial speech preview above the pill with native
 /// CoreText bidirectional layout (Persian RTL + English LTR).
-pub fn show_preview(text: String) {
-    let trimmed = text.trim().to_owned();
+pub fn show_preview(text: &str) {
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         hide_preview();
         return;
     }
-    let shown = preview_tail(&trimmed, 128);
+    let rtl = crate::polish::is_rtl(trimmed);
+    let shown = preview_tail(trimmed, 128);
     DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else { return };
         PANELS.with(|cell| {
             let guard = cell.borrow();
             let Some(state) = guard.as_ref() else { return };
 
-            let rtl = crate::polish::is_rtl(&trimmed);
             let align = if rtl { NSTextAlignment::Right } else { NSTextAlignment::Left };
             let para = NSMutableParagraphStyle::new();
             para.setBaseWritingDirection(if rtl {
@@ -593,5 +596,38 @@ mod tests {
         let trimmed = preview_tail(&long, 40);
         assert!(trimmed.starts_with('…'));
         assert!(trimmed.ends_with("پایان جمله"));
+    }
+
+    #[test]
+    fn preview_tail_never_clips_the_newest_text_for_unbroken_words() {
+        assert_eq!(preview_tail("گفتگو", 5), "گفتگو");
+        assert_eq!(preview_tail("hello سلام", 4), "…سلام");
+        assert_eq!(preview_tail("hello سلام", 7), "…سلام");
+        assert_eq!(preview_tail("نمونه فارسی", 3), "…رسی");
+        let long = format!("{}世界🌐", "声".repeat(2048));
+        assert_eq!(preview_tail(&long, 3), "…世界🌐");
+    }
+
+    /// Run with `cargo test --release --lib benchmark_preview_tail -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual timing of the text suffix only, no AppKit or microphone"]
+    fn benchmark_preview_tail() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let phrase = "می‌خواهم امروز گزارش پروژه را در GitHub مرور کنم و بعد پیغام بفرستم";
+        for (repeats, iterations) in [(1, 100_000), (6, 30_000), (60, 5_000)] {
+            let text = vec![phrase; repeats].join(" ");
+            let mut samples = [0.0; 9];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    black_box(preview_tail(black_box(&text), 128));
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(iterations);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!("{} characters, median {:.0} ns/call", text.chars().count(), samples[4]);
+        }
     }
 }

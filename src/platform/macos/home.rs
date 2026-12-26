@@ -19,6 +19,7 @@
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Weak};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -33,10 +34,10 @@ use objc2_app_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
     NSParagraphStyleAttributeName, NSPopUpButton, NSScrollView, NSScrollerStyle,
     NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWritingDirection,
+    NSViewBoundsDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWritingDirection,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::ai_polish::{
@@ -617,13 +618,7 @@ define_class!(
             } else {
                 NSFont::systemFontOfSize(13.0)
             };
-            let color = if sel {
-                &p.text_primary
-            } else if hov {
-                &p.text_primary
-            } else {
-                &p.text_secondary
-            };
+            let color = if sel || hov { &p.text_primary } else { &p.text_secondary };
             draw_text(
                 self.ivars().title,
                 NSRect::new(NSPoint::new(4.0, (b.size.height - 17.0) * 0.5), NSSize::new(b.size.width - 8.0, 18.0)),
@@ -1787,10 +1782,62 @@ impl HistoryRowView {
     }
 }
 
-struct BarsIvars {
-    counts: RefCell<[usize; 7]>,
-    labels: RefCell<[String; 7]>,
+// Each day owns the full column, including the label and empty space above a
+// short bar. Native tracking areas avoid polling the mouse or rebuilding the
+// entire Studio page on each move.
+struct ActivityDayIvars {
+    index: usize,
 }
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ActivityDayIvars]
+    struct ActivityDayView;
+
+    impl ActivityDayView {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.highlight(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.highlight(false);
+        }
+
+        #[unsafe(method(accessibilityPerformShowAlternateUI))]
+        fn show_details(&self) -> bool {
+            self.highlight(true)
+        }
+
+        #[unsafe(method(accessibilityPerformShowDefaultUI))]
+        fn restore_today(&self) -> bool {
+            self.highlight(false)
+        }
+    }
+);
+
+impl ActivityDayView {
+    fn highlight(&self, active: bool) -> bool {
+        let parent = unsafe { self.superview() };
+        let Some(chart) = parent.and_then(|v| v.downcast::<WeeklyBarsView>().ok()) else { return false };
+        let day = self.ivars().index;
+        // AppKit can enter the next tracking area before exiting the old one.
+        if active || chart.ivars().hover.get() == Some(day) {
+            chart.set_hover(active.then_some(day));
+        }
+        true
+    }
+}
+
+struct BarsIvars {
+    stats: RefCell<WeeklyStats>,
+    hover: Cell<Option<usize>>,
+    columns: [Retained<ActivityDayView>; 7],
+}
+
+const ACTIVITY_HEADER: f64 = 46.0;
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -1801,48 +1848,47 @@ define_class!(
     impl WeeklyBarsView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            let b = self.bounds();
+            let size = self.bounds().size;
             let p = palette(is_dark_view(self));
-            let counts = *self.ivars().counts.borrow();
-            let labels = self.ivars().labels.borrow();
-            let max_val = counts.iter().copied().max().unwrap_or(0).max(1) as f64;
+            let stats = self.ivars().stats.borrow();
+            let hover = self.ivars().hover.get();
+            let day = hover.unwrap_or(6);
+            let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+            let heading = NSFont::systemFontOfSize_weight(13.5, 0.3);
+            let medium = NSFont::systemFontOfSize_weight(11.0, 0.23);
+            let regular = NSFont::systemFontOfSize(11.0);
+            draw_text("7-Day Activity", rect(4.0, size.height - 20.0, 119.0, 18.0), &heading,
+                &p.text_primary, NSTextAlignment::Left, false, false);
+            draw_text(&stats.date(day), rect(120.0, size.height - 20.0, size.width - 124.0, 16.0),
+                &medium, &p.accent_text, NSTextAlignment::Right, false, true);
+            draw_text(&stats.details(day), rect(4.0, size.height - 39.0, size.width - 8.0, 16.0),
+                &regular, &p.text_secondary, NSTextAlignment::Left, false, true);
 
-            let bar_w = 22.0;
-            let gap = ((b.size.width - 8.0 - 7.0 * bar_w) / 6.0).clamp(6.0, 16.0);
-            let max_h = (b.size.height - 22.0).max(10.0);
-
-            for i in 0..7 {
-                let x = 4.0 + i as f64 * (bar_w + gap);
-                let frac = (counts[i] as f64 / max_val).clamp(0.0, 1.0);
-                let h = (5.0 + frac * (max_h - 5.0)).clamp(5.0, max_h);
-                let color = if i == 6 {
-                    p.accent_fill.clone()
-                } else {
-                    p.text_tertiary.colorWithAlphaComponent(0.32)
-                };
-                color.setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    NSRect::new(NSPoint::new(x, 18.0), NSSize::new(bar_w, h)),
-                    4.5,
-                    4.5,
-                )
-                .fill();
-
-                let lbl = labels[i].as_str();
-                let font = if i == 6 {
-                    NSFont::systemFontOfSize_weight(10.5, 0.3)
-                } else {
-                    NSFont::systemFontOfSize(10.5)
-                };
-                draw_text(
-                    lbl,
-                    NSRect::new(NSPoint::new(x, 2.0), NSSize::new(bar_w, 14.0)),
-                    &font,
-                    if i == 6 { &p.accent_text } else { &p.text_secondary },
-                    NSTextAlignment::Center,
-                    false,
-                    false,
-                );
+            let muted = p.text_tertiary.colorWithAlphaComponent(if p.dark { 0.60 } else { 0.39 });
+            let track = p.accent_fill.colorWithAlphaComponent(if p.dark { 0.15 } else { 0.09 });
+            for (i, column) in self.ivars().columns.iter().enumerate() {
+                let frame = column.frame();
+                let x = frame.origin.x;
+                let w = frame.size.width;
+                let active = day == i;
+                if hover == Some(i) {
+                    track.setFill();
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        rect(x + 1.0, 0.0, w - 2.0, frame.size.height), 7.0, 7.0,
+                    ).fill();
+                }
+                if stats.daily_words[i] > 0 {
+                    let h = (stats.fraction(i) * (frame.size.height - 23.0)).max(3.0);
+                    if active { p.accent_fill.setFill() } else { muted.setFill() }
+                    let radius = (h * 0.5).min(4.5);
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        rect(x + (w - 22.0) * 0.5, 18.0, 22.0, h), radius, radius,
+                    ).fill();
+                }
+                draw_text(&stats.daily_labels[i], rect(x, 1.0, w, 15.0),
+                    if active || i == 6 { &medium } else { &regular },
+                    if active || i == 6 { &p.accent_text } else { &p.text_secondary },
+                    NSTextAlignment::Center, false, false);
             }
         }
     }
@@ -1850,16 +1896,41 @@ define_class!(
 
 impl WeeklyBarsView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(BarsIvars {
-            counts: RefCell::new([0; 7]),
-            labels: RefCell::new(std::array::from_fn(|_| String::from("·"))),
+        let w = frame.size.width / 7.0;
+        let columns = std::array::from_fn(|index| {
+            let slot = NSRect::new(NSPoint::new(index as f64 * w, 0.0),
+                NSSize::new(w, frame.size.height - ACTIVITY_HEADER));
+            let this = mtm.alloc::<ActivityDayView>().set_ivars(ActivityDayIvars { index });
+            let column: Retained<ActivityDayView> = unsafe { msg_send![super(this), initWithFrame: slot] };
+            ax_setup(&column, unsafe { NSAccessibilityStaticTextRole }, "");
+            install_hover_tracking(&column);
+            column
         });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let this = mtm.alloc::<Self>().set_ivars(BarsIvars {
+            stats: RefCell::default(),
+            hover: Cell::new(None),
+            columns,
+        });
+        let chart: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        for column in &chart.ivars().columns {
+            chart.addSubview(column);
+        }
+        chart
+    }
+
+    fn set_hover(&self, day: Option<usize>) {
+        if self.ivars().hover.replace(day) != day {
+            self.setNeedsDisplay(true);
+        }
     }
 
     fn update(&self, stats: &WeeklyStats) {
-        *self.ivars().counts.borrow_mut() = stats.daily_words;
-        *self.ivars().labels.borrow_mut() = stats.daily_labels.clone();
+        if *self.ivars().stats.borrow() == *stats { return; }
+        for (i, column) in self.ivars().columns.iter().enumerate() {
+            let label = format!("{}, {}", stats.date(i), stats.details(i));
+            column.setAccessibilityLabel(Some(&NSString::from_str(&label)));
+        }
+        self.ivars().stats.borrow_mut().clone_from(stats);
         self.setNeedsDisplay(true);
     }
 }
@@ -2035,16 +2106,19 @@ enum RecordTarget {
 
 struct HomeTargetIvars {
     tx: Sender<Event>,
+    // The window is kept alive after Close so drafts and scroll positions survive.
+    closed: Cell<bool>,
     tab: Cell<usize>,
     smart_subtab: Cell<usize>,
     ai_subtab: Cell<usize>,
     hist_category: Cell<usize>,
     selected_history_id: Cell<Option<u64>>,
-    filtered_history: RefCell<Vec<HistoryEntry>>,
+    // Pairs of stable id and index in the current immutable snapshot.
+    filtered_rows: RefCell<Vec<(u64, usize)>>,
     history_row_views: RefCell<Vec<Retained<HistoryRowView>>>,
+    history_key: RefCell<Option<HistoryListKey>>,
     // Fingerprints of the data each rebuilt list currently shows.
     recent_key: Cell<Option<u64>>,
-    history_key: Cell<Option<u64>>,
     detail_key: Cell<Option<u64>>,
     activity_key: Cell<Option<u64>>,
     vocab_key: Cell<Option<u64>>,
@@ -2098,8 +2172,10 @@ define_class!(
     unsafe impl NSWindowDelegate for HomeTarget {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
+            self.ivars().closed.set(true);
             HOME.with(|cell| {
                 if let Some(state) = cell.borrow().as_ref() {
+                    state.weekly_bars.set_hover(None);
                     cancel_active_capture(state);
                 }
             });
@@ -2109,6 +2185,13 @@ define_class!(
     }
 
     impl HomeTarget {
+        #[unsafe(method(historyScrolled:))]
+        fn history_scrolled(&self, _notification: &NSNotification) {
+            if self.ivars().tab.get() == TAB_HISTORY && !self.ivars().closed.get() {
+                with_open_window(update_visible_history);
+            }
+        }
+
         #[unsafe(method(onHistorySearch:))]
         fn on_history_search(&self, _sender: Option<&AnyObject>) {
             HOME.with(|cell| {
@@ -2215,15 +2298,16 @@ impl HomeTarget {
     fn new(mtm: MainThreadMarker, tx: Sender<Event>) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(HomeTargetIvars {
             tx,
+            closed: Cell::new(false),
             tab: Cell::new(0),
             smart_subtab: Cell::new(0),
             ai_subtab: Cell::new(0),
             hist_category: Cell::new(0),
             selected_history_id: Cell::new(None),
-            filtered_history: RefCell::new(Vec::new()),
+            filtered_rows: RefCell::new(Vec::new()),
             history_row_views: RefCell::new(Vec::new()),
+            history_key: RefCell::new(None),
             recent_key: Cell::new(None),
-            history_key: Cell::new(None),
             detail_key: Cell::new(None),
             activity_key: Cell::new(None),
             vocab_key: Cell::new(None),
@@ -2278,25 +2362,25 @@ fn dispatch_pill_action(action: PillAction) {
             }
             PillAction::ClearHistory => {
                 s.target.ivars().selected_history_id.set(None);
+                s.target.ivars().history_key.take();
                 let _ = tx.send(Event::Cmd(Cmd::ClearHistory));
             }
             PillAction::CopySelectedHistory => {
-                if let Some(id) = s.target.ivars().selected_history_id.get() {
-                    let list = s.target.ivars().filtered_history.borrow();
-                    if let Some(e) = list.iter().find(|x| x.id == id) {
+                LAST_VIEW.with_borrow(|v| {
+                    if let Some(e) = selected_history(s, v) {
                         let _ = tx.send(Event::Cmd(Cmd::CopyText(e.final_text.clone())));
                     }
-                }
+                });
             }
             PillAction::DeleteSelectedHistory => {
                 if let Some(id) = s.target.ivars().selected_history_id.get() {
                     let next = {
-                        let mut list = s.target.ivars().filtered_history.borrow_mut();
-                        let next = neighbour_id(&list.iter().map(|e| e.id).collect::<Vec<_>>(), id);
-                        list.retain(|e| e.id != id);
+                        let mut ids = s.target.ivars().filtered_rows.borrow_mut();
+                        let next = neighbour_id(&ids, id);
+                        ids.retain(|&(item, _)| item != id);
                         next
                     };
-                    s.target.ivars().history_key.set(None);
+                    s.target.ivars().history_key.take();
                     select_history(s, next);
                     let _ = tx.send(Event::Cmd(Cmd::DeleteHistory(id)));
                 }
@@ -2349,7 +2433,7 @@ fn dispatch_pill_action(action: PillAction) {
                 let api_key_update = if draft.trim().is_empty() {
                     None
                 } else {
-                    // Cleared by `apply_view` once the save is confirmed.
+                    // Cleared by `handle_save_result` once the save is confirmed.
                     *s.target.ivars().ai_key_sent.borrow_mut() = Some(draft.clone());
                     Some(draft)
                 };
@@ -2488,7 +2572,6 @@ fn dispatch_pill_action(action: PillAction) {
             PillAction::StatusBadgePermissions => {
                 s.target.ivars().tab.set(TAB_SETTINGS);
                 apply_tab(s, TAB_SETTINGS);
-                refresh_inline_permissions(s);
                 if !permissions::accessibility_trusted(false) {
                     permissions::open_accessibility_settings();
                 } else {
@@ -2731,6 +2814,21 @@ struct PackRowWidgets {
     remove_btn: Retained<PillButtonView>,
 }
 
+pub(super) fn progress_text(got: u64, total: u64) -> String {
+    if total == 0 {
+        format!("{:.1} MB", got as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{}%", (u128::from(got) * 100 / u128::from(total)).min(100))
+    }
+}
+
+impl PackRowWidgets {
+    fn show_progress(&self, got: u64, total: u64) {
+        let label = format!("Downloading {}", progress_text(got, total));
+        self.status_label.setStringValue(&NSString::from_str(&label));
+    }
+}
+
 struct HomeState {
     window: Retained<NSWindow>,
     target: Retained<HomeTarget>,
@@ -2764,6 +2862,7 @@ struct HomeState {
     recent_scroll: Retained<NSScrollView>,
 
     // History pane
+    hist_summary: Retained<NSTextField>,
     hist_enable_sw: Retained<ToggleSwitchView>,
     hist_raw_sw: Retained<ToggleSwitchView>,
     hist_search_field: Retained<NSTextField>,
@@ -3305,17 +3404,9 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             mtm,
             NSRect::new(NSPoint::new(right_x, 94.0), NSSize::new(right_w, 168.0)),
         );
-        activity_card.addSubview(&make_label(
-            mtm,
-            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(180.0, 18.0)),
-            "7-Day Activity",
-            13.5,
-            0.3,
-            &primary,
-        ));
         let weekly_bars = WeeklyBarsView::new(
             mtm,
-            NSRect::new(NSPoint::new(12.0, 42.0), NSSize::new(240.0, 114.0)),
+            NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(240.0, 144.0)),
         );
         activity_card.addSubview(&weekly_bars);
 
@@ -3422,6 +3513,15 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             PillAction::ClearHistory,
         ));
 
+        let hist_summary = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(214.0, 7.0), NSSize::new(pw - 350.0, 19.0)),
+            "",
+            12.5,
+            0.0,
+            &muted,
+        );
+        p_hist.addSubview(&hist_summary);
         let hist_policy = SurfaceCardView::new(
             mtm,
             NSRect::new(NSPoint::new(0.0, 38.0), NSSize::new(pw, 44.0)),
@@ -3476,6 +3576,14 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             NSRect::new(NSPoint::new(0.0, body_y), NSSize::new(list_w, body_h)),
         );
         p_hist.addSubview(&hist_scroll);
+        let clip = hist_scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        // Notifications are scoped to this clip view and delivered on the main thread.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &target, sel!(historyScrolled:), Some(NSViewBoundsDidChangeNotification), Some(&clip),
+            );
+        }
 
         let detail_card = SurfaceCardView::new(
             mtm,
@@ -5151,6 +5259,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             recent_card,
             recent_empty_lbl,
             recent_scroll,
+            hist_summary,
             hist_enable_sw,
             hist_raw_sw,
             hist_search_field,
@@ -5245,13 +5354,13 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         apply_tab(&state, 0);
         apply_smart_subtab(&state, 0);
         apply_ai_subtab(&state, 0);
-        layout_studio(&state, false);
         LAST_VIEW.with(|v| apply_view(mtm, &state, &v.borrow()));
         *cell.borrow_mut() = Some(state);
     });
 }
 
 fn apply_tab(state: &HomeState, idx: usize) {
+    state.weekly_bars.set_hover(None);
     cancel_active_capture(state);
     let clamped = idx.min(state.panes.len().saturating_sub(1));
     for (i, pane) in state.panes.iter().enumerate() {
@@ -5263,6 +5372,8 @@ fn apply_tab(state: &HomeState, idx: usize) {
     if clamped == TAB_SETTINGS {
         let _ = state.target.ivars().tx.send(Event::Cmd(Cmd::RefreshDevices));
         refresh_inline_permissions(state);
+    } else if clamped == TAB_HISTORY && !state.target.ivars().closed.get() {
+        LAST_VIEW.with_borrow(|v| rebuild_history_list(state, v, true));
     }
 }
 
@@ -5779,9 +5890,7 @@ fn status_tone(status: &str, needs_permission: bool) -> BadgeTone {
     }
 }
 
-fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
-    apply_theme(&state.window, v.theme);
-
+fn apply_status(state: &HomeState, v: &View) {
     let lang_tag = if v.lang_mode.eq_ignore_ascii_case("auto") {
         "Auto"
     } else {
@@ -5800,11 +5909,36 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
 
     // Keep the console detail focused on dictation state (don't repeat the permission banner).
     let console_msg = if v.permission_note.is_some() {
-        String::from("Click Permissions needed to review access in Settings.")
+        "Click Permissions needed to review access in Settings."
     } else {
-        v.detail.clone()
+        &v.detail
     };
-    state.console_detail_lbl.setStringValue(&NSString::from_str(&console_msg));
+    state.console_detail_lbl.setStringValue(&NSString::from_str(console_msg));
+}
+
+fn apply_weekly(state: &HomeState, v: &View) {
+    state
+        .stat_words_lbl
+        .setStringValue(&NSString::from_str(&v.weekly.total_words.to_string()));
+    state
+        .stat_dicts_lbl
+        .setStringValue(&NSString::from_str(&v.weekly.total_dictations.to_string()));
+    state
+        .stat_wpm_lbl
+        .setStringValue(&NSString::from_str(&v.weekly.avg_wpm.to_string()));
+    state.weekly_bars.update(&v.weekly);
+}
+
+pub(super) fn refresh_weekly(stats: WeeklyStats) {
+    DispatchQueue::main().exec_async(move || {
+        LAST_VIEW.with_borrow_mut(|v| v.weekly = stats);
+        with_open_window(apply_weekly);
+    });
+}
+
+fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
+    apply_theme(&state.window, v.theme);
+    apply_status(state, v);
 
     let has_perm = v.permission_note.is_some();
     if let Some(note) = &v.permission_note {
@@ -5817,16 +5951,7 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     state.console_lat_sw.set_on(v.latinize_english_terms);
     state.console_snd_sw.set_on(v.sound_cues);
 
-    state
-        .stat_words_lbl
-        .setStringValue(&NSString::from_str(&v.weekly.total_words.to_string()));
-    state
-        .stat_dicts_lbl
-        .setStringValue(&NSString::from_str(&v.weekly.total_dictations.to_string()));
-    state
-        .stat_wpm_lbl
-        .setStringValue(&NSString::from_str(&v.weekly.avg_wpm.to_string()));
-    state.weekly_bars.update(&v.weekly);
+    apply_weekly(state, v);
 
     state
         .quick_style_seg
@@ -5843,7 +5968,11 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     // History
     state.hist_enable_sw.set_on(v.history_enabled);
     state.hist_raw_sw.set_on(v.store_raw_text);
-    rebuild_history_list(state, v, true);
+    // Each history row owns a native view and hover tracking area. Only build
+    // the list when it is visible, using the latest snapshot on tab entry.
+    if state.target.ivars().tab.get() == TAB_HISTORY {
+        rebuild_history_list(state, v, true);
+    }
 
     // Styles & AI summary
     for (i, cat) in AppCategory::ALL.iter().enumerate() {
@@ -5924,13 +6053,6 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         state.ai_key_badge.setTextColor(Some(&NSColor::secondaryLabelColor()));
         state.ai_clear_key_btn.set_enabled(false);
     }
-    if let Some(saved) = key_save_outcome(&v.status, &v.detail, v.ai_test_status.as_deref()) {
-        let sent = state.target.ivars().ai_key_sent.borrow_mut().take();
-        // Keep the field if the save failed or another key was typed meanwhile.
-        if saved && sent.is_some_and(|key| state.ai_key_field.stringValue().to_string() == key) {
-            state.ai_key_field.setStringValue(&NSString::from_str(""));
-        }
-    }
     if let Some(status) = &v.ai_test_status {
         let line = ai_status_line(status, ai_connection_pending(state, &v.ai_polish));
         state.ai_test_lbl.setStringValue(&NSString::from_str(line));
@@ -5980,15 +6102,8 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     for row in &state.pack_rows {
         let is_installed = v.installed.iter().any(|f| f == row.file);
         let is_removable = can_remove_any && v.removable.iter().any(|f| f == row.file);
-        let is_downloading = v.download.as_ref().is_some_and(|(f, _, _)| f == row.file);
-        if is_downloading {
-            let (_, got, total) = v.download.as_ref().unwrap();
-            let pct = if *total > 0 {
-                format!("Downloading {}%", (*got * 100 / *total).min(100))
-            } else {
-                format!("Downloading {:.1} MB", *got as f64 / (1024.0 * 1024.0))
-            };
-            row.status_label.setStringValue(&NSString::from_str(&pct));
+        if let Some((file, got, total)) = &v.download && file == row.file {
+            row.show_progress(*got, *total);
             row.status_label.setTextColor(Some(&p.accent_text));
             row.download_btn.setHidden(true);
             row.remove_btn.setHidden(true);
@@ -6030,7 +6145,9 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
         *state.target.ivars().mic_rows.borrow_mut() = mic_rows;
     }
     state.set_mic_pop.selectItemAtIndex(mic_sel as isize);
-    refresh_inline_permissions(state);
+    if state.target.ivars().tab.get() == TAB_SETTINGS {
+        refresh_inline_permissions(state);
+    }
     state.set_hands_free_sw.set_on(v.hands_free_double_tap);
     state.set_sound_sw.set_on(v.sound_cues);
     state.set_live_sw.set_on(v.live);
@@ -6104,9 +6221,9 @@ fn replace_document(scroll: &NSScrollView, doc: &NSView, keep_scroll: bool) {
 }
 
 /// The row that takes the selection when `removed` goes away: the one below, else the one above.
-fn neighbour_id(ids: &[u64], removed: u64) -> Option<u64> {
-    let pos = ids.iter().position(|&id| id == removed)?;
-    ids.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|i| ids.get(i))).copied()
+fn neighbour_id(rows: &[(u64, usize)], removed: u64) -> Option<u64> {
+    let pos = rows.iter().position(|&(id, _)| id == removed)?;
+    rows.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|i| rows.get(i))).map(|r| r.0)
 }
 
 /// `spoken → written` for a left-to-right label. The isolates keep a Persian side from
@@ -6148,7 +6265,7 @@ fn rebuild_recent_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     state.recent_empty_lbl.setHidden(true);
     state.recent_scroll.setHidden(false);
 
-    let items: Vec<&HistoryEntry> = v.history.iter().rev().take(10).collect();
+    let items: Vec<&HistoryEntry> = v.history.iter().rev().take(10).map(Arc::as_ref).collect();
     let row_h = 52.0;
     let size = state.recent_scroll.frame().size;
     let key = fingerprint((
@@ -6189,7 +6306,7 @@ fn rebuild_recent_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
             &NSColor::labelColor(),
         );
         txt.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        set_bidi_label(&txt, &e.final_text, 13.0);
+        set_bidi_label(&txt, &e.final_text.chars().take(160).collect::<String>(), 13.0);
         doc.addSubview(&txt);
         doc.addSubview(&PillButtonView::new(
             mtm,
@@ -6202,53 +6319,123 @@ fn rebuild_recent_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     replace_document(&state.recent_scroll, &doc, true);
 }
 
+// The store publishes immutable snapshots. A weak reference lets us skip
+// filtering and hashing unchanged transcripts without retaining deleted text.
+struct HistoryListKey {
+    source: Weak<Vec<Arc<HistoryEntry>>>,
+    query: String,
+    category: usize,
+    enabled: bool,
+    retention_days: u32,
+}
+
+impl HistoryListKey {
+    fn new(v: &View, query: String, category: usize) -> Self {
+        Self {
+            source: Arc::downgrade(&v.history), query, category,
+            enabled: v.history_enabled, retention_days: v.retention_days,
+        }
+    }
+
+    fn matches(&self, v: &View, query: &str, category: usize) -> bool {
+        self.enabled == v.history_enabled
+            && self.retention_days == v.retention_days
+            && self.category == category
+            && self.query == query
+            && self.source.ptr_eq(&Arc::downgrade(&v.history))
+    }
+}
+
+const HISTORY_ROW_HEIGHT: f64 = 60.0;
+
+fn history_viewport(y: f64, height: f64, count: usize) -> std::ops::Range<usize> {
+    let first = (y.max(0.0) / HISTORY_ROW_HEIGHT).floor() as usize;
+    let end = ((y + height).max(0.0) / HISTORY_ROW_HEIGHT).ceil() as usize;
+    // Include two rows of overscan on each side during continuous scrolling.
+    first.saturating_sub(2).min(count)..end.saturating_add(2).min(count)
+}
+
+// Keep the full scroll range and search index, but create AppKit controls and
+// tracking areas only for the visible rows. Scrolling reuses overlapping rows.
+fn update_visible_history(state: &HomeState, v: &View) {
+    let iv = state.target.ivars();
+    let key = iv.history_key.borrow();
+    let Some(key) = key.as_ref() else { return };
+    if !key.source.ptr_eq(&Arc::downgrade(&v.history)) { return; }
+    let Some(doc) = state.hist_scroll.documentView() else { return };
+    let rows = iv.filtered_rows.borrow();
+    let clip = state.hist_scroll.contentView().bounds();
+    let visible = history_viewport(clip.origin.y, clip.size.height, rows.len());
+    let Ok(mut views) = iv.history_row_views.try_borrow_mut() else { return };
+    views.retain(|row| {
+        let keep = rows[visible.clone()].iter().any(|&(id, _)| id == row.ivars().entry_id);
+        if !keep { row.removeFromSuperview(); }
+        keep
+    });
+    for i in visible {
+        let (id, index) = rows[i];
+        if views.iter().any(|row| row.ivars().entry_id == id) { continue; }
+        let e = &v.history[index];
+        let status = if e.ok { "" } else { " · Not typed" };
+        let meta = format!("{} · {} · {}{status}", e.app_name, history::history_time(e.ts), e.style.label());
+        let frame = NSRect::new(
+            NSPoint::new(0.0, i as f64 * HISTORY_ROW_HEIGHT),
+            NSSize::new(doc.frame().size.width - 18.0, HISTORY_ROW_HEIGHT - 6.0),
+        );
+        let row = HistoryRowView::new(
+            state.window.mtm(), frame, id, meta, e.final_text.chars().take(160).collect(),
+            e.ok, iv.selected_history_id.get() == Some(id),
+        );
+        doc.addSubview(&row);
+        views.push(row);
+    }
+}
+
 fn rebuild_history_list(state: &HomeState, v: &View, keep_scroll: bool) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let query = state.hist_search_field.stringValue().to_string().trim().to_ascii_lowercase();
     let cat_idx = state.target.ivars().hist_category.get();
+    let key = &state.target.ivars().history_key;
+    if key.borrow().as_ref().is_some_and(|k| k.matches(v, &query, cat_idx)) {
+        return;
+    }
     let cat_filter = if cat_idx == 0 {
         None
     } else {
         AppCategory::ALL.get(cat_idx - 1).copied()
     };
 
-    let filtered: Vec<&HistoryEntry> = v
-        .history
-        .iter()
-        .rev()
-        .filter(|e| cat_filter.is_none_or(|c| e.category == c))
-        .filter(|e| {
+    let filtered: Vec<_> = v.history.iter().enumerate().rev()
+        .filter(|(_, e)| cat_filter.is_none_or(|c| e.category == c))
+        .filter(|(_, e)| {
             query.is_empty()
                 || e.final_text.to_ascii_lowercase().contains(&query)
                 || e.app_name.to_ascii_lowercase().contains(&query)
         })
+        .map(|(i, e)| (e.id, i))
         .collect();
 
-    let sel_id = state.target.ivars().selected_history_id.get();
-    let active_sel = if sel_id.is_some_and(|id| filtered.iter().any(|x| x.id == id)) {
-        sel_id
-    } else {
-        filtered.first().map(|e| e.id)
-    };
-    let key = fingerprint((v.history_enabled, filtered.iter().map(|e| entry_fingerprint(e)).collect::<Vec<_>>()));
-    if state.target.ivars().history_key.replace(Some(key)) == Some(key) {
-        if active_sel != sel_id {
-            select_history(state, active_sel);
-        }
-        return;
-    }
-    state.target.ivars().selected_history_id.set(active_sel);
-    *state.target.ivars().filtered_history.borrow_mut() = filtered.iter().map(|&e| e.clone()).collect();
-
-    let row_h = 60.0;
+    let iv = state.target.ivars();
+    let active = iv.selected_history_id.get()
+        .filter(|id| filtered.iter().any(|r| r.0 == *id))
+        .or_else(|| filtered.first().map(|r| r.0));
+    iv.selected_history_id.set(active);
+    let count = filtered.len();
+    state.hist_summary.setStringValue(&NSString::from_str(&history::history_summary(
+        count, v.history.len(), v.history_enabled, v.retention_days,
+    )));
+    // Swapping documents triggers synchronous bounds changes. Don't use the
+    // old index with a new document while AppKit restores the scroll offset.
+    key.take();
+    *iv.filtered_rows.borrow_mut() = filtered;
+    iv.history_row_views.borrow_mut().clear();
     let frame_w = state.hist_scroll.frame().size.width;
-    let total_h = ((filtered.len().max(1) as f64) * row_h + 6.0).max(state.hist_scroll.frame().size.height);
+    let total_h = ((count.max(1) as f64) * HISTORY_ROW_HEIGHT + 6.0).max(state.hist_scroll.frame().size.height);
     let doc = FlippedView::new(
         mtm,
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(frame_w, total_h)),
     );
-    let mut row_views = Vec::with_capacity(filtered.len());
-    if filtered.is_empty() {
+    if count == 0 {
         let msg = if v.history_enabled {
             "No matching dictations."
         } else {
@@ -6264,32 +6451,10 @@ fn rebuild_history_list(state: &HomeState, v: &View, keep_scroll: bool) {
         );
         lbl.setMaximumNumberOfLines(2);
         doc.addSubview(&lbl);
-    } else {
-        for (i, e) in filtered.iter().enumerate() {
-            let y = (i as f64) * row_h;
-            let status_mark = if e.ok { "" } else { " · Not typed" };
-            let meta = format!(
-                "{} · {} · {}{}",
-                e.app_name,
-                history::format_hhmm(e.ts),
-                e.style.label(),
-                status_mark
-            );
-            let row = HistoryRowView::new(
-                mtm,
-                NSRect::new(NSPoint::new(0.0, y), NSSize::new(frame_w - 18.0, row_h - 6.0)),
-                e.id,
-                meta,
-                e.final_text.clone(),
-                e.ok,
-                active_sel == Some(e.id),
-            );
-            doc.addSubview(&row);
-            row_views.push(row);
-        }
     }
-    *state.target.ivars().history_row_views.borrow_mut() = row_views;
     replace_document(&state.hist_scroll, &doc, keep_scroll);
+    *key.borrow_mut() = Some(HistoryListKey::new(v, query, cat_idx));
+    update_visible_history(state, v);
     refresh_history_detail(state);
 }
 
@@ -6312,8 +6477,7 @@ fn rebuild_ai_activity_list(mtm: MainThreadMarker, state: &HomeState, v: &View, 
     }
 
     let completed = st.ok + st.timeouts + st.errors;
-    if completed > 0 {
-        let pct = (st.ok * 100) / completed;
+    if let Some(pct) = (st.ok * 100).checked_div(completed) {
         state
             .act_rate_val
             .setStringValue(&NSString::from_str(&format!("{pct}%")));
@@ -6500,10 +6664,19 @@ fn rebuild_ai_activity_list(mtm: MainThreadMarker, state: &HomeState, v: &View, 
     replace_document(&state.act_scroll, &doc, true);
 }
 
+fn selected_history<'a>(state: &HomeState, v: &'a View) -> Option<&'a HistoryEntry> {
+    let id = state.target.ivars().selected_history_id.get()?;
+    // An optimistic deletion has already removed its id from the displayed list.
+    let rows = state.target.ivars().filtered_rows.borrow();
+    let &(_, index) = rows.iter().find(|r| r.0 == id)?;
+    v.history.get(index).filter(|e| e.id == id).map(Arc::as_ref)
+}
+
 fn refresh_history_detail(state: &HomeState) {
-    let sel = state.target.ivars().selected_history_id.get();
-    let list = state.target.ivars().filtered_history.borrow();
-    let entry = sel.and_then(|id| list.iter().find(|x| x.id == id));
+    LAST_VIEW.with_borrow(|v| render_history_detail(state, selected_history(state, v)));
+}
+
+fn render_history_detail(state: &HomeState, entry: Option<&HistoryEntry>) {
     // Leave the text (scroll position, selection) alone while it shows the same entry.
     let key = fingerprint(entry.map(entry_fingerprint));
     if state.target.ivars().detail_key.replace(Some(key)) == Some(key) {
@@ -6514,7 +6687,7 @@ fn refresh_history_detail(state: &HomeState) {
             "{} ({}) · {} · {} word(s) · {}",
             e.app_name,
             e.category.short_label(),
-            history::format_hhmm(e.ts),
+            history::history_time(e.ts),
             e.words,
             e.style.label()
         );
@@ -6546,10 +6719,6 @@ fn refresh_history_detail(state: &HomeState) {
 fn rebuild_vocab_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     let row_h = 44.0;
     let key = fingerprint(format!("{:?}", v.custom_vocab));
-    // The removal failed, so the same rows stay and may be tried again.
-    if v.status == "Not saved" {
-        state.target.ivars().vocab_removing.set(false);
-    }
     if state.target.ivars().vocab_key.replace(Some(key)) == Some(key) {
         return;
     }
@@ -6594,9 +6763,6 @@ fn rebuild_vocab_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
 fn rebuild_snippets_list(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     let row_h = 46.0;
     let key = fingerprint(format!("{:?}", v.snippets));
-    if v.status == "Not saved" {
-        state.target.ivars().snippet_removing.set(false);
-    }
     if state.target.ivars().snippets_key.replace(Some(key)) == Some(key) {
         return;
     }
@@ -6661,6 +6827,9 @@ fn open_tab_opt(tx: Sender<Event>, tab: Option<usize>, ai_subtab: Option<usize>)
                 state.target.ivars().tab.set(t);
                 apply_tab(state, t);
             }
+            if state.target.ivars().closed.replace(false) {
+                LAST_VIEW.with_borrow(|v| apply_view(mtm, state, v));
+            }
             if let Some(sub) = ai_subtab {
                 state.target.ivars().ai_subtab.set(sub);
                 apply_ai_subtab(state, sub);
@@ -6673,25 +6842,91 @@ fn open_tab_opt(tx: Sender<Event>, tab: Option<usize>, ai_subtab: Option<usize>)
     });
 }
 
+// Save acknowledgements must be consumed exactly once, even if the window
+// closed while the command was in flight. Repainting must never replay them.
+fn handle_save_result(state: &HomeState, v: &View) {
+    if v.status == "Not saved" {
+        state.target.ivars().vocab_removing.set(false);
+        state.target.ivars().snippet_removing.set(false);
+    }
+    if let Some(saved) = key_save_outcome(&v.status, &v.detail, v.ai_test_status.as_deref()) {
+        let sent = state.target.ivars().ai_key_sent.borrow_mut().take();
+        // Keep the field if the save failed or another key was typed meanwhile.
+        if saved && sent.is_some_and(|key| state.ai_key_field.stringValue().to_string() == key) {
+            state.ai_key_field.setStringValue(&NSString::from_str(""));
+        }
+    }
+}
+
 pub fn refresh(view: View) {
     DispatchQueue::main().exec_async(move || {
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        LAST_VIEW.with(|v| *v.borrow_mut() = view.clone());
-        HOME.with(|cell| {
-            if let Some(state) = cell.borrow().as_ref() {
-                apply_view(mtm, state, &view);
+        HOME.with_borrow(|home| {
+            if let Some(state) = home {
+                handle_save_result(state, &view);
+            }
+        });
+        LAST_VIEW.set(view);
+        reapply_last_view();
+    });
+}
+
+fn with_open_window(update: impl FnOnce(&HomeState, &View)) {
+    HOME.with_borrow(|home| {
+        if let Some(state) = home && !state.target.ivars().closed.get() {
+            LAST_VIEW.with_borrow(|v| update(state, v));
+        }
+    });
+}
+
+fn reapply_last_view() {
+    with_open_window(|state, v| apply_view(state.window.mtm(), state, v));
+}
+
+/// Key-down changes just the console and badge. The next full refresh still
+/// carries the final outcome and any changes to history or settings.
+pub(super) fn listening(detail: String) {
+    DispatchQueue::main().exec_async(move || {
+        let warning = LAST_VIEW.with_borrow_mut(|v| {
+            v.status = String::from("Listening…");
+            v.detail = detail;
+            // The user may have just granted permission in System Settings.
+            let warning = v.permission_note.is_some();
+            if warning {
+                v.permission_note = permissions::missing_summary();
+            }
+            warning
+        });
+        if warning {
+            reapply_last_view();
+            return;
+        }
+        with_open_window(apply_status);
+    });
+}
+
+// Progress updates follow the initial full snapshot on the same serial queue.
+// Do not overwrite the current dictation status with a background download.
+pub(super) fn pack_progress(file: String, got: u64, total: u64) {
+    DispatchQueue::main().exec_async(move || {
+        LAST_VIEW.with_borrow_mut(|v| v.download = Some((file, got, total)));
+        with_open_window(|state, v| {
+            if let Some((file, _, _)) = &v.download
+                && let Some(row) = state.pack_rows.iter().find(|row| row.file == file)
+            {
+                row.show_progress(got, total);
             }
         });
     });
 }
 
-fn reapply_last_view() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let view = LAST_VIEW.with(|v| v.borrow().clone());
-    HOME.with(|cell| {
-        if let Some(state) = cell.borrow().as_ref() {
-            apply_view(mtm, state, &view);
-        }
+pub(super) fn model_progress(status: String) {
+    DispatchQueue::main().exec_async(move || {
+        LAST_VIEW.with_borrow_mut(|v| v.model_update_status = Some(status));
+        with_open_window(|state, v| {
+            if let Some(status) = &v.model_update_status {
+                state.set_model_update_lbl.setStringValue(&NSString::from_str(status));
+            }
+        });
     });
 }
 
@@ -6699,6 +6934,7 @@ pub fn teardown() {
     DispatchQueue::main().exec_async(|| {
         HOME.with(|cell| {
             if let Some(state) = cell.borrow_mut().take() {
+                unsafe { NSNotificationCenter::defaultCenter().removeObserver(&state.target) };
                 state.window.orderOut(None);
             }
         });
@@ -6708,6 +6944,30 @@ pub fn teardown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_progress_handles_unknown_and_large_totals() {
+        assert_eq!(progress_text(1_572_864, 0), "1.5 MB");
+        assert_eq!(progress_text(1, 3), "33%");
+        assert_eq!(progress_text(4, 3), "100%");
+        assert_eq!(progress_text(u64::MAX, u64::MAX), "100%");
+    }
+
+    #[test]
+    fn history_rows_only_reuse_the_same_snapshot_and_filters() {
+        let mut v = View::default();
+        let key = HistoryListKey::new(&v, "term".into(), 2);
+        v.detail = "Listening".into();
+        assert!(key.matches(&v, "term", 2));
+        assert!(!key.matches(&v, "other", 2));
+        assert!(!key.matches(&v, "term", 1));
+        v.history_enabled = true;
+        assert!(!key.matches(&v, "term", 2));
+        v.history_enabled = false;
+        v.history = Arc::new(Vec::new());
+        assert!(!key.matches(&v, "term", 2));
+        assert!(key.source.upgrade().is_none());
+    }
 
     #[test]
     fn a_disconnected_saved_microphone_stays_selected() {
@@ -6723,12 +6983,22 @@ mod tests {
     }
 
     #[test]
+    fn history_scrolling_reaches_oldest_entry_without_building_the_entire_archive() {
+        assert_eq!(history_viewport(0.0, 438.0, 0), 0..0);
+        assert_eq!(history_viewport(-12.0, 438.0, 1), 0..1);
+        assert_eq!(history_viewport(0.0, 438.0, 100_000), 0..10);
+        assert_eq!(history_viewport(60_001.0, 438.0, 100_000), 998..1_010);
+        assert_eq!(history_viewport(6_000_006.0 - 438.0, 438.0, 100_000), 99_990..100_000);
+        assert_eq!(history_viewport(6_000_000.0, 438.0, 4), 4..4);
+    }
+
+    #[test]
     fn deleting_history_selects_the_adjacent_row() {
-        assert_eq!(neighbour_id(&[9, 7, 5], 7), Some(5));
-        assert_eq!(neighbour_id(&[9, 7, 5], 9), Some(7));
-        assert_eq!(neighbour_id(&[9, 7, 5], 5), Some(7));
-        assert_eq!(neighbour_id(&[9], 9), None);
-        assert_eq!(neighbour_id(&[9, 7], 1), None);
+        assert_eq!(neighbour_id(&[(9, 8), (7, 6), (5, 4)], 7), Some(5));
+        assert_eq!(neighbour_id(&[(9, 8), (7, 6), (5, 4)], 9), Some(7));
+        assert_eq!(neighbour_id(&[(9, 8), (7, 6), (5, 4)], 5), Some(7));
+        assert_eq!(neighbour_id(&[(9, 8)], 9), None);
+        assert_eq!(neighbour_id(&[(9, 8), (7, 6)], 1), None);
     }
 
     #[test]

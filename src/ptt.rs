@@ -9,16 +9,9 @@
 // is only the shape — capture starts on key-down and the decoder is fed as the
 // audio arrives, instead of running over a finished buffer.
 //
-// Only `Commit` and `finish()` text is ever returned for injection. `Partial`
-// events reach the caller only through `on_live` — the live preview strip — and
-// never the text that is typed: a re-decode legitimately rewrites the open
-// sentence, and typing it into the user's document would mean backspacing there.
-//
-// The language is not chosen by the user. A model file writes one or two
-// languages, and the session starts in the model that wrote the last sentence.
-// When tinylid hears a language another model writes, the hold is decoded again
-// with that model before `finish()` decides the text: the words are written by the
-// model that matches what was said, and the keyboard layout is never consulted.
+// Only final words may reach the caret. In auto mode a confident language
+// switch can require a different model. It gets the finished recording in
+// one full-context pass, without replaying the live stream or its previews.
 
 use std::sync::Arc;
 use std::thread;
@@ -28,8 +21,9 @@ use tinyasr::{Models, Session};
 
 use crate::SR;
 use crate::capture;
-use crate::engine::{self, Streamed};
+use crate::engine;
 use crate::langs::{self, Detector, Pools};
+use crate::text::Text;
 
 /// What the caller wants done with the recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,15 +59,52 @@ fn samples_until(at: Instant, from: Instant) -> usize {
     (at.saturating_duration_since(from).as_secs_f64() * SR as f64).round() as usize
 }
 
-/// Wait until `arrived` reaches `need`, the source closes, or `limit` passes.
-fn await_tail(need: usize, limit: Duration, mut arrived: impl FnMut() -> (usize, bool)) {
+/// Wait until the source has delivered the tail or closed, with a hard deadline.
+fn await_tail(limit: Duration, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + limit;
-    loop {
-        let (have, closed) = arrived();
-        if have >= need || closed || Instant::now() >= deadline {
-            return;
-        }
+    while !ready() && Instant::now() < deadline {
         thread::sleep(POLL);
+    }
+}
+
+/// Only automatic language detection needs a replay of the whole hold.
+/// In that mode the pending decoder blocks are a slice of the replay buffer.
+/// Otherwise only an incomplete block survives between reads.
+struct AudioBuffer {
+    samples: Vec<f32>,
+    decoded: usize,
+    block: usize,
+    replay: bool,
+}
+
+impl AudioBuffer {
+    fn new(block: usize, replay: bool) -> Self {
+        Self { samples: Vec::new(), decoded: 0, block, replay }
+    }
+
+    fn accepted(&self) -> usize {
+        if self.replay { self.samples.len() } else { self.decoded + self.samples.len() }
+    }
+
+    /// The cutoff is absolute, even after a decoded block has been discarded.
+    /// Return the suffix so a pending double tap can keep it separate.
+    fn append<'a>(&mut self, input: &'a [f32], cutoff: Option<usize>) -> &'a [f32] {
+        let take = cutoff.map_or(input.len(), |n| n.saturating_sub(self.accepted()).min(input.len()));
+        self.samples.extend_from_slice(&input[..take]);
+        &input[take..]
+    }
+
+    fn forward(&mut self, flush: bool, push: &mut impl FnMut(&[f32])) {
+        let start = if self.replay { self.decoded } else { 0 };
+        let pending = &self.samples[start..];
+        let consumed = if flush { pending.len() } else { pending.len() / self.block * self.block };
+        for block in pending[..consumed].chunks(self.block) {
+            push(block);
+        }
+        self.decoded += consumed;
+        if !self.replay && consumed > 0 {
+            self.samples.drain(..consumed);
+        }
     }
 }
 
@@ -126,14 +157,16 @@ pub struct Utterance {
     pub frames: u64,
     pub dropped: u64,
 
-    /// Decode accounting.
+    /// Timings of the actual streaming pushes, even if the language switches.
     pub pushes: usize,
     pub push_ms: Vec<f64>,
+    /// Time spent finalizing the live stream or transcribing the complete
+    /// recording in the detected language, excluding model loading.
     pub finish_ms: f64,
 
     /// Milliseconds from key-down to the release being noticed.
     pub held_ms: f64,
-    /// Milliseconds from noticing the release (or cap) to `finish()` returning.
+    /// Milliseconds from the release edge (or cap) to final text.
     pub release_to_text_ms: f64,
     pub end: End,
 }
@@ -162,44 +195,43 @@ fn session_codes(models: &Models, listed: &[&str]) -> Vec<String> {
     out
 }
 
-/// Decode a finished recording in `pack` for `lang`.
-///
-/// This is the second pass: it exists because a model file can only write its own
-/// languages, and it runs over the whole hold, so it is only paid when the
-/// language of this hold is not covered by the pack the session started in.
-fn decode_whole(
-    pools: &mut Pools,
-    cfg: &Config,
-    audio: &[f32],
-    pack: &'static langs::Pack,
-    lang: &str,
-) -> Result<(String, Streamed, Vec<f64>, String, String, f64), String> {
-    let models = pools.get(pack.file)?;
-    let declared: Vec<String> = models.langs().iter().map(|l| l.to_string()).collect();
-    let active = langs::session_langs(&declared, lang);
-    let block = (SR * cfg.blocks_ms / 1000).max(1);
-    let mut session = Session::new(&models, &refs(&active), engine::options(cfg.beam, false));
-    let mut acc = Streamed::default();
-    acc.set_lang(session.lang());
-    let mut push_ms = Vec::with_capacity(audio.len() / block + 1);
-    for chunk in audio.chunks(block) {
-        let t = Instant::now();
-        let events = session.push(chunk);
-        push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-        acc.absorb(events);
+/// A lock only suppresses detection if its pack is actually installed.
+fn start_language<'a>(pools: &Pools, cfg: &'a Config) -> Result<(&'static langs::Pack, Option<&'a str>), String> {
+    let preferred = cfg.start_pack.as_deref();
+    if let Some(code) = cfg.lang_lock.as_deref().map(str::trim)
+        && !code.is_empty() && !code.eq_ignore_ascii_case("auto")
+        && let Some(pack) = pools.pack_for_installed(code, preferred.unwrap_or(""))
+    {
+        return Ok((pack, Some(code)));
     }
-    let t = Instant::now();
-    let events = session.finish();
-    let finish_ms = t.elapsed().as_secs_f64() * 1000.0;
-    acc.absorb(events);
-    Ok((
-        cleanup(&acc.text()),
-        acc,
-        push_ms,
-        String::from(pack.file),
-        session.lang().to_string(),
-        finish_ms,
-    ))
+    pools.start_pack(preferred)
+        .map(|pack| (pack, None))
+        .ok_or_else(|| String::from("no language model is installed"))
+}
+
+/// When another pack is needed, the whole recording is available. Replaying
+/// it through a second live Session would repeatedly decode partial sentences
+/// that nobody will see. The file decoder uses the same beam and language set.
+fn transcribe_switch(
+    pools: &mut Pools,
+    current: &str,
+    detected: &str,
+    audio: &[f32],
+    beam: usize,
+) -> Option<(&'static str, engine::Run)> {
+    let pack = pools.pack_for_installed(detected, current)?;
+    if pack.file == current {
+        return None;
+    }
+    let models = match pools.get(pack.file) {
+        Ok(models) => models,
+        Err(e) => {
+            eprintln!("walkie: second-pass decode with {} failed: {e}", pack.file);
+            return None;
+        }
+    };
+    let active = langs::session_langs(&declared(&models), detected);
+    Some((pack.file, engine::run_transcription(&models, audio, beam, &active)))
 }
 
 /// Open the microphone and decode until `poll` says stop.
@@ -220,31 +252,9 @@ pub fn record(
     // key-down, or it would disarm the recording that key-down starts.
     mut on_ended_early: impl FnMut(),
 ) -> Result<Utterance, String> {
-    let locked = cfg
-        .lang_lock
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-
-    let (start, locked_active) = if let Some(code) = locked {
-        let preferred = cfg.start_pack.as_deref().unwrap_or("");
-        if let Some(pack) = pools.pack_for_installed(code, preferred) {
-            (pack, Some(code.to_owned()))
-        } else {
-            let fallback = pools
-                .start_pack(cfg.start_pack.as_deref())
-                .ok_or_else(|| String::from("no language model is installed"))?;
-            (fallback, None)
-        }
-    } else {
-        let fallback = pools
-            .start_pack(cfg.start_pack.as_deref())
-            .ok_or_else(|| String::from("no language model is installed"))?;
-        (fallback, None)
-    };
-    let pack_file = String::from(start.file);
-    let models = pools.get(&pack_file)?;
-    let active = if let Some(ref code) = locked_active {
+    let (start, locked_active) = start_language(pools, cfg)?;
+    let models = pools.get(start.file)?;
+    let active = if let Some(code) = locked_active {
         // Strict language lock: pass ONLY the single locked language code (never
         // bilingual `session_langs`, and resolving `zh` -> `zh-Hans`).
         let dec = declared(&models);
@@ -262,95 +272,79 @@ pub fn record(
     let device = capture.info.device.clone();
 
     let mut session = Session::new(&models, &refs(&active), engine::options(cfg.beam, false));
-    let mut acc = Streamed::default();
-    acc.set_lang(session.lang());
+    let mut acc = Text::default();
 
     let block = (SR * cfg.blocks_ms / 1000).max(1);
-    let mut pending: Vec<f32> = Vec::with_capacity(block * 4);
+    // A language lock or a single installed model leaves no alternative
+    // decoder. In both cases, bound the buffer to the unprocessed tail.
+    let detector = detector.filter(|_| locked_active.is_none() && pools.can_switch_from(start));
+    let mut audio = AudioBuffer::new(block, detector.is_some());
     let mut gap_buf: Vec<f32> = Vec::new();
     let mut scratch = vec![0f32; 4096];
     let mut push_ms: Vec<f64> = Vec::new();
-    // Everything the microphone gave, at 16 kHz: the language decided at the end
-    // is decided on all of it, and a second decode needs all of it.
-    let mut history: Vec<f32> = Vec::new();
 
     let started = Instant::now();
     let mut end = End::Released;
     let mut released_at = started;
-    let mut stop_cutoff: Option<usize> = None;
+    let mut stop_at = None;
     let mut finished = false;
-    let mut cancelled = false;
-    let mut in_gap = false;
     let mut hands_free = false;
 
-    // The preview only changes when the decoder says something new, which is far
-    // less often than audio arrives; the comparison keeps it to one string build
-    // per actual change. A partial is shown, never typed — `finish()` decides the
-    // text, and this loop still injects only `acc.text()`.
+    // Most blocks produce no events. Rebuilding the entire transcript on each
+    // one would make the live preview steadily more expensive during long holds.
+    let mut preview = String::new();
     let mut shown = String::new();
-    macro_rules! preview {
-        () => {
-            if cfg.live {
-                let now = cleanup(&acc.display());
-                if now != shown {
-                    shown = now.clone();
-                    on_live(&shown);
-                }
+    let mut decode = |chunk: &[f32]| {
+        let t = Instant::now();
+        let events = session.push(chunk);
+        push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        if events.is_empty() {
+            return;
+        }
+        if acc.take_with_preview(events, cfg.live.then_some(&mut preview)) {
+            let now = cleanup(&preview);
+            if now != shown {
+                shown = now;
+                on_live(&shown);
             }
-        };
-    }
+        }
+    };
 
     while !finished {
-        // Poll state transitions BEFORE draining/pushing newly arrived audio so
-        // `HoldGap`, `Stop`, and `Cancel` are honored at the exact hook-edge timestamp.
-        match poll() {
-            Signal::Continue => {}
-            Signal::HoldGap(at) => {
-                if !in_gap {
-                    in_gap = true;
-                    released_at = at;
-                    let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
-                    stop_cutoff = Some(max_pre);
+        // Apply the same transitions before and after each read. A release
+        // arriving during the read must take effect before this audio reaches ASR.
+        let mut check_signal = || {
+            match poll() {
+                Signal::Continue => {}
+                Signal::HoldGap(at) => {
+                    stop_at.get_or_insert(at);
                 }
-            }
-            Signal::ResumeFromGap => {
-                in_gap = false;
-                hands_free = true;
-                stop_cutoff = None;
-                if !gap_buf.is_empty() {
-                    pending.extend_from_slice(&gap_buf);
-                    history.extend_from_slice(&gap_buf);
-                    gap_buf.clear();
-                    while pending.len() >= block {
-                        let t = Instant::now();
-                        let events = session.push(&pending[..block]);
-                        push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                        acc.absorb(events);
-                        preview!();
-                        pending.drain(..block);
+                Signal::ResumeFromGap => {
+                    hands_free = true;
+                    stop_at = None;
+                    if !gap_buf.is_empty() {
+                        audio.append(&gap_buf, None);
+                        gap_buf.clear();
+                        audio.forward(false, &mut decode);
                     }
                 }
-            }
-            Signal::Stop(at) => {
-                if !in_gap {
-                    released_at = at;
-                    let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
-                    stop_cutoff = Some(max_pre);
+                Signal::Stop(at) => {
+                    // A pending double tap keeps the original key-up boundary.
+                    released_at = *stop_at.get_or_insert(at);
+                    finished = true;
                 }
-                finished = true;
+                Signal::Cancel => {
+                    released_at = Instant::now();
+                    end = End::Cancelled;
+                    finished = true;
+                }
             }
-            Signal::Cancel => {
-                released_at = Instant::now();
-                end = End::Cancelled;
-                cancelled = true;
-                finished = true;
-            }
-        }
+            finished
+        };
 
-        if finished {
+        if check_signal() {
             break;
         }
-
         let got = consumer.read(&mut scratch);
         if got > 0 {
             let peak = scratch[..got]
@@ -358,84 +352,19 @@ pub fn record(
                 .fold(0.0f32, |loudest, sample| loudest.max(sample.abs()));
             on_level(peak);
 
-            // Re-poll immediately AFTER reading the audio chunk so a key-up
-            // (`HoldGap` / `Stop`) or `Cancel` that arrived while reading is
-            // honored BEFORE any post-release samples are committed to ASR.
-            let mut cutoff_samples: Option<usize> = None;
-            match poll() {
-                Signal::Continue => {}
-                Signal::HoldGap(at) => {
-                    if !in_gap {
-                        in_gap = true;
-                        released_at = at;
-                        let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
-                        cutoff_samples = Some(max_pre);
-                        stop_cutoff = Some(max_pre);
-                    }
-                }
-                Signal::ResumeFromGap => {
-                    in_gap = false;
-                    hands_free = true;
-                    stop_cutoff = None;
-                    if !gap_buf.is_empty() {
-                        pending.extend_from_slice(&gap_buf);
-                        history.extend_from_slice(&gap_buf);
-                        gap_buf.clear();
-                    }
-                }
-                Signal::Stop(at) => {
-                    if !in_gap {
-                        released_at = at;
-                        let max_pre = samples_until(at, capture.first_sample_at().unwrap_or(started));
-                        cutoff_samples = Some(max_pre);
-                        stop_cutoff = Some(max_pre);
-                    }
-                    finished = true;
-                }
-                Signal::Cancel => {
-                    released_at = Instant::now();
-                    end = End::Cancelled;
-                    cancelled = true;
-                    finished = true;
-                }
-            }
-
-            if cancelled {
+            if check_signal() && end == End::Cancelled {
                 break;
             }
 
-            // Use `stop_cutoff` uniformly (whether `HoldGap`/`Stop` arrived at
-            // the top of the loop or after `consumer.read`) so unread pre-release
-            // samples still reach ASR while post-release samples go to `gap_buf`.
-            if let Some(max_pre) = cutoff_samples.or(stop_cutoff) {
-                let take_pre = max_pre.saturating_sub(history.len()).min(got);
-                if take_pre > 0 {
-                    pending.extend_from_slice(&scratch[..take_pre]);
-                    history.extend_from_slice(&scratch[..take_pre]);
-                }
-                if in_gap && take_pre < got {
-                    gap_buf.extend_from_slice(&scratch[take_pre..got]);
-                }
-            } else if in_gap {
-                // Hold gap audio separately until we know whether tap 2 latches.
-                gap_buf.extend_from_slice(&scratch[..got]);
-            } else {
-                pending.extend_from_slice(&scratch[..got]);
-                history.extend_from_slice(&scratch[..got]);
-            }
-
-            if !finished && !in_gap {
-                while pending.len() >= block {
-                    let t = Instant::now();
-                    let events = session.push(&pending[..block]);
-                    push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                    acc.absorb(events);
-                    preview!();
-                    pending.drain(..block);
-                }
-            }
+            let cutoff = stop_at.map(|at| samples_until(at, capture.first_sample_at().unwrap_or(started)));
+            let after = audio.append(&scratch[..got], cutoff);
             if finished {
                 break;
+            }
+            if stop_at.is_some() {
+                gap_buf.extend_from_slice(after);
+            } else {
+                audio.forward(false, &mut decode);
             }
         }
 
@@ -458,7 +387,7 @@ pub fn record(
             end = End::DeviceLost;
             finished = true;
         }
-        if !finished {
+        if !finished && consumer.available() == 0 {
             thread::sleep(POLL);
         }
     }
@@ -466,24 +395,26 @@ pub fn record(
     if matches!(end, End::Capped | End::DeviceLost) {
         on_ended_early();
     }
-    // The last moments before key-up are still on their way from the device.
+    // A quick tap can end before the first callback. Once it arrives, use
+    // its actual start time rather than the time the stream was opened.
     if end == End::Released
-        && let Some(need) = stop_cutoff
+        && let Some(at) = stop_at
     {
-        await_tail(need.saturating_sub(history.len()), TAIL_WAIT, || {
-            (consumer.available(), consumer.is_closed())
+        await_tail(TAIL_WAIT, || {
+            let need = samples_until(at, capture.first_sample_at().unwrap_or(started));
+            consumer.is_closed() || consumer.available() >= need.saturating_sub(audio.accepted())
         });
     }
 
     // Close the device cleanly before either discarding or finishing.
     let summary = capture.stop()?;
-    if cancelled {
+    if end == End::Cancelled {
         return Ok(Utterance {
             text: String::new(),
             words: 0,
             commits: 0,
             lang: session.lang().to_string(),
-            pack: pack_file,
+            pack: start.file.to_owned(),
             device,
             open_ms,
             blocks_ms: cfg.blocks_ms,
@@ -500,85 +431,40 @@ pub fn record(
         });
     }
 
-    // Always discard `gap_buf` if stopped on PendingGap expiry, and drain ONLY
-    // unread pre-release samples up to `stop_cutoff` so nothing spoken before
-    // key-up is lost and nothing spoken after key-up can enter ASR.
-    if in_gap {
-        gap_buf.clear();
-    }
-    loop {
-        if let Some(max_pre) = stop_cutoff
-            && history.len() >= max_pre
-        {
-            break;
-        }
+    // The last callback may have arrived during shutdown. Clamp the drain to
+    // the original release edge and never forward an unconfirmed double-tap gap.
+    let cutoff = stop_at.map(|at| samples_until(at, capture.first_sample_at().unwrap_or(started)));
+    while cutoff.is_none_or(|limit| audio.accepted() < limit) {
         let got = consumer.read(&mut scratch);
         if got == 0 {
             break;
         }
-        let take = match stop_cutoff {
-            Some(max_pre) => max_pre.saturating_sub(history.len()).min(got),
-            None => got,
-        };
-        if take == 0 {
-            break;
-        }
-        pending.extend_from_slice(&scratch[..take]);
-        history.extend_from_slice(&scratch[..take]);
-        if take < got {
-            break;
+        audio.append(&scratch[..got], cutoff);
+        if !audio.replay {
+            audio.forward(false, &mut decode);
         }
     }
-    while pending.len() >= block {
-        let t = Instant::now();
-        let events = session.push(&pending[..block]);
-        push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-        acc.absorb(events);
-        preview!();
-        pending.drain(..block);
-    }
-    if !pending.is_empty() {
-        let t = Instant::now();
-        let events = session.push(&pending);
-        push_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-        acc.absorb(events);
-        preview!();
-        pending.clear();
-    }
 
-    let t_finish = Instant::now();
-    let events = session.finish();
-    let mut finish_ms = t_finish.elapsed().as_secs_f64() * 1000.0;
-    acc.absorb(events);
-
-    let mut text = cleanup(&acc.text());
-    let mut words = acc.word_count();
-    let mut commits = acc.commits.len();
-    let mut lang = session.lang().to_string();
-    let mut pack_used = pack_file;
-
-    // Bypass tinylid second-pass re-decode when the user locked a specific language.
-    if locked_active.is_none()
-        && let Some(det) = detector
-        && let Some((found, _p)) = det.sure(&history, 0.60)
-        && let Some(pack) = pools.pack_for_installed(&found, &pack_used)
-        && pack.file != pack_used
-    {
-        match decode_whole(pools, cfg, &history, pack, &found) {
-            Ok((again, words2, push_ms2, pack2, lang2, finish2)) => {
-                text = again;
-                words = words2.word_count();
-                commits = words2.commits.len();
-                lang = lang2;
-                pack_used = pack2;
-                push_ms = push_ms2;
-                finish_ms = finish2;
-            }
-            Err(e) => {
-                eprintln!("walkie: second-pass decode with {} failed: {e}", pack.file);
-            }
+    // Decide before paying for the original model's final decode. Keep that
+    // session intact as a fallback if the detected pack cannot be loaded.
+    let switched = detector
+        .and_then(|det| det.sure(&audio.samples, 0.60))
+        .and_then(|(found, _)| {
+            transcribe_switch(pools, start.file, &found, &audio.samples, cfg.beam)
+        });
+    let (pack_used, result, finish_ms) = match switched {
+        Some((file, run)) => (file, run.text, run.wall_s * 1000.0),
+        None => {
+            audio.forward(true, &mut decode);
+            let t_finish = Instant::now();
+            let events = session.finish();
+            let ms = t_finish.elapsed().as_secs_f64() * 1000.0;
+            acc.take(events);
+            acc.lang = session.lang().to_owned();
+            (start.file, acc, ms)
         }
-    }
+    };
+    let text = cleanup(&result.text);
 
     // Measured after the last decode returned, so it contains the drain, the
     // finish and the resampler tail: do not add `finish_ms` on top of it.
@@ -586,10 +472,10 @@ pub fn record(
 
     Ok(Utterance {
         text,
-        words,
-        commits,
-        lang,
-        pack: pack_used,
+        words: result.words,
+        commits: result.commits,
+        lang: result.lang,
+        pack: pack_used.to_owned(),
         device,
         open_ms,
         blocks_ms: cfg.blocks_ms,
@@ -646,6 +532,95 @@ pub fn cleanup(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn only_installed_locks_can_override_auto_and_a_failed_switch_preserves_the_session() {
+        let dir = std::env::temp_dir().join(format!("walkie-ptt-packs-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut pools = Pools::with_dirs(dir.clone(), dir.join("bundle"), langs::VAD_FILE.into(), 1);
+        let mut cfg = Config {
+            beam: 4, blocks_ms: 20, device: None, live: true, max_hold_s: 10.0,
+            start_pack: Some("fa.tzf".into()), lang_lock: Some(" en ".into()),
+        };
+        assert!(start_language(&pools, &cfg).is_err());
+        fs::write(dir.join("fa.tzf"), []).unwrap();
+        let (start, locked) = start_language(&pools, &cfg).unwrap();
+        assert_eq!((start.file, locked), ("fa.tzf", None));
+        assert!(transcribe_switch(&mut pools, start.file, "en", &[], 4).is_none());
+        fs::write(dir.join("en-ru-uk.tzf"), b"corrupt pack").unwrap();
+        fs::write(dir.join(langs::VAD_FILE), b"corrupt VAD").unwrap();
+        let (start, locked) = start_language(&pools, &cfg).unwrap();
+        assert_eq!((start.file, locked), ("en-ru-uk.tzf", Some("en")));
+        cfg.lang_lock = Some("AUTO".into());
+        let (start, locked) = start_language(&pools, &cfg).unwrap();
+        assert_eq!((start.file, locked), ("fa.tzf", None));
+        assert!(transcribe_switch(&mut pools, start.file, "fa", &[], 4).is_none());
+        assert!(transcribe_switch(&mut pools, start.file, "en", &[0.1; 4000], 4).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs local starter models and a spoken English clips/clip_3s.wav"]
+    fn a_detected_switch_transcribes_the_complete_clip_once_in_the_new_language() {
+        let dir = Path::new("models");
+        let mut pools = Pools::with_dirs(dir.join("unused"), dir.to_owned(), langs::VAD_FILE.into(), 2);
+        let detector = Detector::load(&dir.join(langs::DETECTOR)).unwrap();
+        let wav = crate::wav::read_wav(Path::new("clips/clip_3s.wav")).unwrap();
+        assert_eq!(wav.rate as usize, SR);
+        let (lang, _) = detector.sure(&wav.samples, 0.60).expect("confident language");
+        let (pack, result) = transcribe_switch(&mut pools, "fa.tzf", &lang, &wav.samples, 4).unwrap();
+        assert_eq!(pack, "en-ru-uk.tzf");
+        assert_eq!(result.text.lang, "en");
+        assert_eq!(result.mode, "transcription");
+        assert!(result.push_ms.is_empty());
+        assert!(!result.text.text.trim().is_empty() && result.text.words > 0);
+        assert!(transcribe_switch(&mut pools, pack, &lang, &wav.samples, 4).is_none());
+    }
+
+    #[test]
+    fn recording_preserves_block_boundaries_and_only_retains_audio_for_replay() {
+        let input: Vec<f32> = (0..16_123).map(|n| n as f32).collect();
+        for replay in [false, true] {
+            let mut audio = AudioBuffer::new(320, replay);
+            let mut blocks = Vec::new();
+            for part in input.chunks(341) {
+                audio.append(part, None);
+                audio.forward(false, &mut |chunk| blocks.push(chunk.to_vec()));
+                if !replay {
+                    assert!(audio.samples.len() < 320);
+                }
+            }
+            audio.forward(true, &mut |chunk| blocks.push(chunk.to_vec()));
+            assert_eq!(blocks, input.chunks(320).collect::<Vec<_>>());
+            assert_eq!(audio.accepted(), input.len());
+            assert_eq!(audio.samples, if replay { &input[..] } else { &[] });
+        }
+    }
+
+    #[test]
+    fn a_gap_can_resume_or_end_at_an_absolute_cutoff_after_decoded_blocks() {
+        let input: Vec<f32> = (0..25).map(|n| n as f32).collect();
+        for replay in [false, true] {
+            for resume in [false, true] {
+                let mut audio = AudioBuffer::new(4, replay);
+                let mut output = Vec::new();
+                let mut push = |chunk: &[f32]| output.extend_from_slice(chunk);
+                audio.append(&input[..9], None);
+                audio.forward(false, &mut push);
+                let mut gap = audio.append(&input[9..18], Some(13)).to_vec();
+                gap.extend_from_slice(audio.append(&input[18..], Some(13)));
+                assert_eq!(audio.accepted(), 13);
+                assert_eq!(gap, input[13..]);
+                if resume {
+                    audio.append(&gap, None);
+                }
+                audio.forward(true, &mut push);
+                assert_eq!(output, if resume { &input[..] } else { &input[..13] });
+            }
+        }
+    }
 
     #[test]
     fn cleanup_keeps_words_and_collapses_spaces() {
@@ -661,15 +636,15 @@ mod tests {
     fn the_tail_before_key_up_is_waited_for_but_not_forever() {
         // Two buffers arrive after key-up before the cutoff is covered.
         let mut have = 0;
-        await_tail(320, Duration::from_secs(5), || {
+        await_tail(Duration::from_secs(5), || {
             have += 160;
-            (have, false)
+            have >= 320
         });
         assert_eq!(have, 320);
         // A device that delivers nothing more, or is gone, cannot hold the text back.
         let started = Instant::now();
-        await_tail(320, Duration::from_millis(20), || (0, false));
-        await_tail(320, Duration::from_secs(5), || (0, true));
+        await_tail(Duration::from_millis(20), || false);
+        await_tail(Duration::from_secs(5), || true);
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let from = Instant::now();

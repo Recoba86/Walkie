@@ -32,6 +32,15 @@ struct Shared {
     dropped: AtomicU64,
 }
 
+impl Shared {
+    /// Split a read or write into at most two contiguous runs across the wrap.
+    fn runs(&self, start: usize, len: usize) -> [&[AtomicU32]; 2] {
+        let start = start & self.mask;
+        let first = len.min(self.buf.len() - start);
+        [&self.buf[start..start + first], &self.buf[..len - first]]
+    }
+}
+
 /// Create a connected pair: one producer (the audio callback) and one consumer
 /// (the thread that downmixes, resamples and feeds the engine).
 pub struct Ring;
@@ -68,31 +77,13 @@ impl Producer {
     /// Allocation-free and lock-free, so this is safe on the audio callback. Any
     /// sample that does not fit is counted as dropped.
     pub fn write(&self, samples: &[f32]) -> usize {
-        let head = self.shared.head.load(Ordering::Relaxed);
-        let tail = self.shared.tail.load(Ordering::Acquire);
-        // The consumer only ever advances `tail`, so this difference can only be
-        // an underestimate of the free space — never more than the capacity.
-        let used = head.wrapping_sub(tail);
-        let space = self.shared.buf.len().saturating_sub(used);
-        let n = samples.len().min(space);
-        for (i, s) in samples[..n].iter().enumerate() {
-            self.shared.buf[head.wrapping_add(i) & self.shared.mask].store(s.to_bits(), Ordering::Relaxed);
-        }
-        if n > 0 {
-            // Release: the samples written above are visible before the index is.
-            self.shared.head.store(head.wrapping_add(n), Ordering::Release);
-        }
-        self.shared.written.fetch_add(n as u64, Ordering::Relaxed);
-        if n < samples.len() {
-            self.shared.dropped.fetch_add((samples.len() - n) as u64, Ordering::Relaxed);
-        }
-        n
+        self.write_frames_iter(samples.iter().copied(), 1)
     }
 
     /// Write interleaved samples directly from an iterator without allocating,
     /// rounding down to whole `frame_stride`-sample frames on overrun so multi-channel
     /// streams (e.g. 3/5/6-channel mic arrays) never lose channel alignment.
-    pub fn write_frames_iter<I>(&self, samples: I, frame_stride: usize) -> usize
+    pub fn write_frames_iter<I>(&self, mut samples: I, frame_stride: usize) -> usize
     where
         I: ExactSizeIterator<Item = f32>,
     {
@@ -100,17 +91,20 @@ impl Producer {
         let stride = frame_stride.max(1);
         let head = self.shared.head.load(Ordering::Relaxed);
         let tail = self.shared.tail.load(Ordering::Acquire);
+        // The consumer only advances `tail`, so this can only underestimate space.
         let used = head.wrapping_sub(tail);
         let space = self.shared.buf.len().saturating_sub(used);
         let n = (total.min(space) / stride) * stride;
-        for (i, s) in samples.take(n).enumerate() {
-            self.shared.buf[head.wrapping_add(i) & self.shared.mask]
-                .store(s.to_bits(), Ordering::Relaxed);
-        }
         if n > 0 {
+            for run in self.shared.runs(head, n) {
+                for (slot, sample) in run.iter().zip(&mut samples) {
+                    slot.store(sample.to_bits(), Ordering::Relaxed);
+                }
+            }
+            // Release: the samples written above are visible before the index is.
             self.shared.head.store(head.wrapping_add(n), Ordering::Release);
+            self.shared.written.fetch_add(n as u64, Ordering::Relaxed);
         }
-        self.shared.written.fetch_add(n as u64, Ordering::Relaxed);
         if n < total {
             self.shared.dropped.fetch_add((total - n) as u64, Ordering::Relaxed);
         }
@@ -151,15 +145,18 @@ impl Consumer {
         let tail = self.shared.tail.load(Ordering::Relaxed);
         let head = self.shared.head.load(Ordering::Acquire);
         let n = out.len().min(head.wrapping_sub(tail));
-        for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = f32::from_bits(
-                self.shared.buf[tail.wrapping_add(i) & self.shared.mask].load(Ordering::Relaxed),
-            );
-        }
         if n > 0 {
+            let mut rest = out;
+            for run in self.shared.runs(tail, n) {
+                let (dest, remaining) = rest.split_at_mut(run.len());
+                for (slot, sample) in run.iter().zip(dest) {
+                    *sample = f32::from_bits(slot.load(Ordering::Relaxed));
+                }
+                rest = remaining;
+            }
             self.shared.tail.store(tail.wrapping_add(n), Ordering::Release);
+            self.shared.read.fetch_add(n as u64, Ordering::Relaxed);
         }
-        self.shared.read.fetch_add(n as u64, Ordering::Relaxed);
         n
     }
 
@@ -252,5 +249,21 @@ mod tests {
         assert_eq!(p.write_frames_iter(input.iter().copied(), 3), 6);
         assert_eq!(p.dropped(), 6);
         assert_eq!(c.available(), 6);
+    }
+
+    #[test]
+    fn multichannel_frames_wrap_without_advancing_past_a_partial_frame() {
+        let (p, c) = Ring::new(8);
+        let mut out = [-1.0; 9];
+        assert_eq!(p.write_frames_iter((0..6).map(|i| i as f32), 3), 6);
+        assert_eq!(c.read(&mut out), 6);
+        // The next frame straddles the end of the ring, and its third sample
+        // lands in slot 0. Only two complete frames fit.
+        assert_eq!(p.write_frames_iter((6..15).map(|i| i as f32), 3), 6);
+        assert_eq!(c.read(&mut out), 6);
+        assert_eq!(out, [6., 7., 8., 9., 10., 11., -1., -1., -1.]);
+        assert_eq!(c.read_total(), 12);
+        assert_eq!(p.written(), 12);
+        assert_eq!(p.dropped(), 3);
     }
 }

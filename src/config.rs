@@ -153,7 +153,7 @@ pub struct Config {
     pub history_enabled: bool,
     /// Whether to also store pre-polish `raw_text` alongside `final_text` (default `false`).
     pub store_raw_text: bool,
-    /// Number of days to retain persisted history (`0` = keep up to max entries/bytes).
+    /// Number of days to retain persisted history (`0` = keep until manually deleted).
     pub history_retention_days: u32,
 }
 
@@ -197,7 +197,7 @@ impl Default for Config {
             translation: Default::default(),
             history_enabled: false,
             store_raw_text: false,
-            history_retention_days: 30,
+            history_retention_days: 0,
         }
     }
 }
@@ -601,6 +601,15 @@ mod tests {
     #[test]
     fn autostart_is_off_until_the_user_turns_it_on() {
         assert!(!Config::default().autostart);
+    }
+
+    #[test]
+    fn history_is_opt_in_and_only_an_explicit_retention_expires_text() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.history_enabled && !cfg.store_raw_text);
+        assert_eq!(cfg.history_retention_days, 0);
+        let cfg: Config = serde_json::from_str(r#"{"history_retention_days":14}"#).unwrap();
+        assert_eq!(cfg.history_retention_days, 14);
     }
 
     #[test]

@@ -482,12 +482,20 @@ fn run() -> Result<(), String> {
         tell(&error, true);
     }
     let mut queued = std::collections::VecDeque::new();
+    let mut shown_day = walkie::history::calendar_wait().0;
     loop {
+        let (day, wait) = walkie::history::calendar_wait();
+        if day != shown_day {
+            shown_day = day;
+            let stats = app.history.weekly_stats();
+            home::update(|v| v.weekly = stats);
+        }
         let event = match queued.pop_front() {
             Some(e) => e,
-            None => match rx.recv() {
+            None => match rx.recv_timeout(wait) {
                 Ok(e) => e,
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
 
@@ -583,14 +591,14 @@ fn run() -> Result<(), String> {
                 }
                 tray::set_active(true);
                 sound::play(Cue::Start, app.cfg.sound_cues);
+                let detail = match selected.and_then(|s| app.cfg.translation.profiles.get(s.index)) {
+                    Some(profile) => format!("{} → {}", profile.name, profile.target),
+                    None => format!("Release {} to write it · Esc cancels", app.chord.describe()),
+                };
                 home::update(|v| {
                     v.status = String::from("Listening…");
-                    v.detail = format!("Release {} to write it · Esc cancels", app.chord.describe());
+                    v.detail = detail;
                 });
-
-                if let Some(profile) = selected.and_then(|selection| app.cfg.translation.profiles.get(selection.index)) {
-                    publish_app(&pools, &app, "Listening…", &format!("{} → {}", profile.name, profile.target), detector.is_some());
-                }
                 let mut deferred: Vec<Event> = Vec::new();
                 let mut quit_requested = false;
                 let sound_enabled = app.cfg.sound_cues;
@@ -754,7 +762,6 @@ fn run() -> Result<(), String> {
                     pools.forget(&file);
                     app.downloading = None;
                     app.download_progress = None;
-                    home::update(|v| v.download = None);
                     if let Some(e) = &error {
                         tell(&format!("{file} could not be installed.\n\n{e}"), true);
                     }
@@ -1051,10 +1058,19 @@ fn run() -> Result<(), String> {
                     }
                 }
                 Cmd::RemovePack(file) => {
-                    pools.forget(&file);
-                    app.pending_model_updates.retain(|u| u.file != file);
-                    if let Err(e) = langs::remove(&file) {
+                    if let Err(e) = pools.remove_pack(&file) {
+                        publish_app(&pools, &app, "Ready", "Could not remove language", detector.is_some());
                         tell(&format!("Could not remove {file}.\n\n{e}"), true);
+                        continue;
+                    }
+                    app.pending_model_updates.retain(|u| u.file != file);
+                    if let Some(ref locked) = app.ptt_cfg.lang_lock
+                        && pools.pack_for_installed(locked, "").is_none()
+                    {
+                        app.cfg.lang_mode = String::from("auto");
+                        app.persisted_cfg.lang_mode = String::from("auto");
+                        app.ptt_cfg.lang_lock = None;
+                        persist_settings!();
                     }
                     publish_app(&pools, &app, "Ready", "Language removed", detector.is_some());
                 }
@@ -1395,82 +1411,53 @@ fn mode_line(live: bool) -> String {
 }
 
 fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: bool) {
-    let entries = app.history.entries().to_vec();
-    let weekly = app.history.weekly_stats();
-    let history_enabled = app.cfg.history_enabled;
-    let store_raw_text = app.cfg.store_raw_text;
-    let retention_days = app.cfg.history_retention_days;
-    let latinize = app.cfg.latinize_english_terms;
-    let packs = app.cfg.enabled_vocab_packs.clone();
-    let custom_vocab = app.cfg.custom_vocab.clone();
-    let snippets = app.cfg.snippets.clone();
-    let styles = app.cfg.styles.clone();
-    let style = app.cfg.styles.get(walkie::polish::AppCategory::Other);
-    let lang_mode = app.cfg.lang_mode.clone();
-    let hands_free = app.cfg.hands_free_double_tap;
-    let sound_cues = app.cfg.sound_cues;
-    let delivery_mode = app.cfg.delivery_mode;
-    let theme = app.cfg.theme;
-    let removable: Vec<String> = pools
-        .installed_packs()
-        .iter()
-        .filter(|p| pools.is_removable(p.file))
-        .map(|p| p.file.to_owned())
-        .collect();
-    let updated_builtins: Vec<String> = pools
-        .installed_packs()
-        .iter()
-        .filter(|p| pools.is_user_updated_builtin(p.file))
-        .map(|p| p.file.to_owned())
-        .collect();
-    let translation = app.cfg.translation.clone();
-    let translation_enabled = app.cfg.translation.enabled;
-    let active_icon_color = app.cfg.active_icon_color.clone();
-    let device = app.cfg.device.clone();
-    let devices = app.devices.clone();
-    let ai_polish = app.cfg.ai_polish.clone();
-    let ai_has_saved_key = walkie::secret::has_ai_api_key(&ai_polish);
-    let ai_test_status = app.ai_test_status.clone();
+    // Build the snapshot outside the window lock and publish it atomically.
+    let cfg = &app.cfg;
+    let packs = pools.pack_inventory();
     let (ai_activity, ai_activity_stats) = ai_polish::activity_snapshot();
-    let update_status = app.update_status.clone();
-    let model_update_status = app.model_update_status.clone();
-    let model_updates_ready = app.pending_model_updates.len();
-    let model_updating = app.model_checking || app.model_updating;
-    publish(pools, &app.cfg, status, detail, detecting, app.download_progress.clone());
-    home::update(move |v| {
-        v.history = entries;
-        v.weekly = weekly;
-        v.history_enabled = history_enabled;
-        v.store_raw_text = store_raw_text;
-        v.retention_days = retention_days;
-        v.latinize_english_terms = latinize;
-        v.enabled_vocab_packs = packs;
-        v.custom_vocab = custom_vocab;
-        v.snippets = snippets;
-        v.styles = styles;
-        v.default_style = style;
-        v.lang_mode = lang_mode;
-        v.hands_free = hands_free;
-        v.sound_cues = sound_cues;
-        v.delivery_mode = delivery_mode;
-        v.theme = theme;
-        v.active_icon_color = active_icon_color;
-        v.device = device;
-        v.devices = devices;
-        v.removable = removable;
-        v.updated_builtins = updated_builtins;
-        v.ai_polish = ai_polish;
-        v.translation = translation;
-        v.translation_enabled = translation_enabled;
-        v.ai_has_saved_key = ai_has_saved_key;
-        v.ai_test_status = ai_test_status;
-        v.ai_activity = ai_activity;
-        v.ai_activity_stats = ai_activity_stats;
-        v.update_status = update_status;
-        v.model_update_status = model_update_status;
-        v.model_updates_ready = model_updates_ready;
-        v.model_updating = model_updating;
-    });
+    let view = home::View {
+        status: status.to_owned(),
+        detail: detail.to_owned(),
+        chord: app.chord.describe(),
+        live: app.live,
+        autostart: autostart::is_enabled(),
+        detecting,
+        installed: packs.installed,
+        removable: packs.removable,
+        updated_builtins: packs.updated_builtins,
+        download: app.download_progress.clone(),
+        history: app.history.snapshot(),
+        weekly: app.history.weekly_stats(),
+        history_enabled: cfg.history_enabled,
+        store_raw_text: cfg.store_raw_text,
+        retention_days: cfg.history_retention_days,
+        latinize_english_terms: cfg.latinize_english_terms,
+        enabled_vocab_packs: cfg.enabled_vocab_packs.clone(),
+        custom_vocab: cfg.custom_vocab.clone(),
+        snippets: cfg.snippets.clone(),
+        styles: cfg.styles.clone(),
+        default_style: cfg.styles.get(walkie::polish::AppCategory::Other),
+        lang_mode: cfg.lang_mode.clone(),
+        hands_free: cfg.hands_free_double_tap,
+        sound_cues: cfg.sound_cues,
+        delivery_mode: cfg.delivery_mode,
+        theme: cfg.theme,
+        active_icon_color: cfg.active_icon_color.clone(),
+        device: cfg.device.clone(),
+        devices: app.devices.clone(),
+        ai_polish: cfg.ai_polish.clone(),
+        translation: cfg.translation.clone(),
+        translation_enabled: cfg.translation.enabled,
+        ai_has_saved_key: walkie::secret::has_ai_api_key(&cfg.ai_polish),
+        ai_test_status: app.ai_test_status.clone(),
+        ai_activity,
+        ai_activity_stats,
+        update_status: app.update_status.clone(),
+        model_update_status: app.model_update_status.clone(),
+        model_updates_ready: app.pending_model_updates.len(),
+        model_updating: app.model_checking || app.model_updating,
+    };
+    home::update(move |v| *v = view);
 }
 
 /// Mirror the application's state into the window in one go: every value it shows
@@ -1536,14 +1523,5 @@ fn finish_dictation(app: &mut App, pools: &Pools, detecting: bool, dry_run: bool
     }
     let status = if u.end == End::DeviceLost { "Microphone disconnected" } else { "Ready" };
     publish_app(pools, app, status, &done.detail, detecting);
-    if keep {
-        home::add_log(home::LogRow {
-            lang: langs::label(&u.lang).to_owned(),
-            words: u.words,
-            spoke_s: u.held_ms / 1000.0,
-            wrote_ms: u.release_to_text_ms,
-            ok: done.typed,
-        });
-    }
 }
 }

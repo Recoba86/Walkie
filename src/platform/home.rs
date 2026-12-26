@@ -19,7 +19,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics, HTCAPTION,
-    IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
     SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -217,8 +217,7 @@ pub struct View {
     pub installed: Vec<String>,
     pub removable: Vec<String>,
     pub download: Option<(String, u64, u64)>,
-    pub log: Vec<LogRow>,
-    pub history: Vec<HistoryEntry>,
+    pub history: Arc<Vec<Arc<HistoryEntry>>>,
     pub weekly: WeeklyStats,
     pub history_enabled: bool,
     pub store_raw_text: bool,
@@ -244,15 +243,6 @@ pub struct View {
     pub model_updating: bool,
 }
 
-#[derive(Clone)]
-pub struct LogRow {
-    pub lang: String,
-    pub words: usize,
-    pub spoke_s: f64,
-    pub wrote_ms: f64,
-    pub ok: bool,
-}
-
 impl Default for View {
     fn default() -> View {
         View {
@@ -272,12 +262,11 @@ impl Default for View {
             installed: Vec::new(),
             removable: Vec::new(),
             download: None,
-            log: Vec::new(),
-            history: Vec::new(),
+            history: Arc::default(),
             weekly: WeeklyStats::default(),
             history_enabled: false,
             store_raw_text: false,
-            retention_days: 30,
+            retention_days: 0,
             latinize_english_terms: true,
             enabled_vocab_packs: crate::polish::default_vocab_packs(),
             custom_vocab: Vec::new(),
@@ -318,13 +307,6 @@ impl View {
         }
         let names = langs::list_label(&codes);
         if self.detecting { format!("{names} (auto-detected)") } else { names }
-    }
-
-    pub fn summary(&self) -> (usize, usize, f64) {
-        let words = self.log.iter().map(|r| r.words).sum();
-        let total: f64 = self.log.iter().map(|r| r.wrote_ms).sum();
-        let average = if self.log.is_empty() { 0.0 } else { total / self.log.len() as f64 };
-        (self.log.len(), words, average)
     }
 }
 
@@ -383,16 +365,6 @@ pub fn update(change: impl FnOnce(&mut View)) {
 /// The AI Polish timeout as the window shows it now.
 pub fn polish_timeout_secs() -> u64 {
     lock_view().ai_polish.effective_timeout_secs()
-}
-
-pub fn add_log(row: LogRow) {
-    update(move |view| {
-        view.log.push(row);
-        let extra = view.log.len().saturating_sub(40);
-        if extra > 0 {
-            view.log.drain(..extra);
-        }
-    });
 }
 
 pub fn open_languages() {
@@ -560,6 +532,7 @@ enum Zone {
     SoundCues,
     CopyLast,
     OpenSettingsDlg,
+    ActivityDay(usize),
     QuickStyle(usize),
     OpenAiTab,
     OpenHistoryTab,
@@ -758,22 +731,38 @@ fn seg_item_rect(dpi: i32, l: i32, t: i32, w: i32, h: i32, count: usize, idx: us
     rect(dpi, x, t + pad, right, t + h - pad)
 }
 
-fn filtered_history<'a>(view: &'a View, cat_idx: usize) -> Vec<&'a HistoryEntry> {
-    let cat_filter = if cat_idx == 0 { None } else { AppCategory::ALL.get(cat_idx - 1).copied() };
-    view.history
-        .iter()
-        .rev()
-        .filter(|e| cat_filter.is_none_or(|c| e.category == c))
-        .collect()
+// In the unfiltered view, jumping to an old row is a slice offset. Neither
+// hit-testing nor painting should allocate an index of every saved dictation.
+fn history_category(idx: usize) -> Option<AppCategory> {
+    idx.checked_sub(1).and_then(|i| AppCategory::ALL.get(i)).copied()
 }
 
-fn active_history_id(m: &Model, filtered: &[&HistoryEntry]) -> Option<u64> {
-    if let Some(id) = m.selected_history_id
-        && filtered.iter().any(|e| e.id == id)
-    {
-        return Some(id);
+fn history_count(view: &View, idx: usize) -> usize {
+    match history_category(idx) {
+        None => view.history.len(),
+        Some(cat) => view.history.iter().filter(|e| e.category == cat).count(),
     }
-    filtered.first().map(|e| e.id)
+}
+
+fn visible_history<'a>(view: &'a View, m: &Model) -> impl Iterator<Item = (usize, &'a HistoryEntry)> {
+    let skip = (m.scroll_history.max(0) / 60) as usize;
+    let category = history_category(m.hist_category);
+    let all = view.history.iter().rev().map(Arc::as_ref);
+    all.skip(if category.is_none() { skip } else { 0 })
+        .filter(move |e| category.is_none_or(|c| e.category == c))
+        .skip(if category.is_some() { skip } else { 0 })
+        .take((CONTENT_H / 60 + 2) as usize)
+        .enumerate()
+        .map(move |(i, e)| (skip + i, e))
+}
+
+fn active_history<'a>(m: &Model, view: &'a View) -> Option<&'a HistoryEntry> {
+    let cat = history_category(m.hist_category);
+    let mut matching = view.history.iter().rev().map(Arc::as_ref)
+        .filter(|e| cat.is_none_or(|c| e.category == c));
+    let first = matching.next()?;
+    let Some(id) = m.selected_history_id.filter(|&id| id != first.id) else { return Some(first) };
+    matching.find(|e| e.id == id).or(Some(first))
 }
 
 // ---------------------------------------------------------------------------
@@ -788,8 +777,8 @@ fn list_max_scroll(rows: usize, row_h: i32, top: i32) -> i32 {
 fn max_scroll_for(m: &Model, view: &View) -> i32 {
     match m.page {
         Page::History => {
-            let count = filtered_history(view, m.hist_category).len() as i32;
-            let content = count * 60;
+            let count = history_count(view, m.hist_category);
+            let content = count.saturating_mul(60).min(i32::MAX as usize) as i32;
             let viewport = (CONTENT_Y + CONTENT_H) - (CONTENT_Y + 132);
             (content - viewport).max(0)
         }
@@ -854,6 +843,10 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
 
             // Right Activity + Writing Style
             let act_y = y0 + 94;
+            for day in 0..7 {
+                let x = rx + 12 + day as i32 * 34;
+                out.push((Zone::ActivityDay(day), rect(dpi, x, act_y + 58, x + 34, act_y + 156)));
+            }
             let st_x = rx + 272;
             let st_w = rw - 272 - 16;
             for i in 0..3 {
@@ -884,8 +877,7 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
             let body_y = y0 + 132;
             let body_b = y0 + ph;
 
-            let filtered = filtered_history(view, m.hist_category);
-            for (i, e) in filtered.iter().enumerate() {
+            for (i, e) in visible_history(view, m) {
                 let top = body_y - m.scroll_history + (i as i32) * 60;
                 let bot = top + 54;
                 if bot <= body_y || top >= body_b {
@@ -896,7 +888,7 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                     rect(dpi, x0, top.max(body_y), x0 + list_w, bot.min(body_b)),
                 ));
             }
-            if active_history_id(m, &filtered).is_some() {
+            if active_history(m, view).is_some() {
                 out.push((
                     Zone::HistoryCopySelected,
                     rect(dpi, det_x + 16, body_b - 44, det_x + det_w - 108, body_b - 12),
@@ -1230,8 +1222,8 @@ fn run(tx: Sender<Event>, start_hidden: bool, ready: Sender<Result<isize, String
         );
 
         HWND_SLOT.store(hwnd as isize, Ordering::Relaxed);
-        redraw(hwnd);
         if !start_hidden {
+            redraw(hwnd);
             ShowWindow(hwnd, SW_SHOW);
         }
         let _ = ready.send(Ok(hwnd as isize));
@@ -1294,7 +1286,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 sync_model_from_view(m, &view);
                 clamp_scroll(m, &view);
             }
-            unsafe { redraw(hwnd) };
+            // Opening the window paints from the latest view. Avoid building
+            // a full layered bitmap for updates while the window is hidden.
+            if unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
+                unsafe { redraw(hwnd) };
+            }
             0
         }
         WM_HOME_PROF_ASYNC => {
@@ -2110,6 +2106,7 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             }
         }
         Zone::Autostart => send(Cmd::ToggleAutostart),
+        Zone::ActivityDay(_) => {}
         Zone::QuickStyle(idx) => {
             send(Cmd::SetAppStyle {
                 category: AppCategory::Other,
@@ -2135,17 +2132,13 @@ fn act(m: &mut Model, zone: Zone) -> bool {
         }
         Zone::HistoryCopySelected => {
             let v = lock_view();
-            let filtered = filtered_history(&v, m.hist_category);
-            if let Some(id) = active_history_id(m, &filtered)
-                && let Some(e) = filtered.iter().find(|x| x.id == id)
-            {
+            if let Some(e) = active_history(m, &v) {
                 send(Cmd::CopyText(e.final_text.clone()));
             }
         }
         Zone::HistoryDeleteSelected => {
             let v = lock_view();
-            let filtered = filtered_history(&v, m.hist_category);
-            if let Some(id) = active_history_id(m, &filtered) {
+            if let Some(id) = active_history(m, &v).map(|e| e.id) {
                 m.selected_history_id = None;
                 send(Cmd::DeleteHistory(id));
             }
@@ -2760,29 +2753,35 @@ fn draw_studio(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     // Right Column Mid: 7-Day Activity + Default Writing Style
     let act_y = y0 + 94;
     draw_surface_card(c, p, dpi, rx, act_y, rx + rw, act_y + 168);
-    c.text("7-Day Activity", &rect(dpi, rx + 16, act_y + 14, rx + 220, act_y + 34), f.heading.as_ref(), p.text_primary, Align::Left);
+    let hover = match m.hover { Some(Zone::ActivityDay(i)) => Some(i), _ => None };
+    let day = hover.unwrap_or(6);
+    c.text("7-Day Activity", &rect(dpi, rx + 16, act_y + 12, rx + 142, act_y + 34),
+        f.heading.as_ref(), p.text_primary, Align::Left);
+    c.text(&view.weekly.date(day), &rect(dpi, rx + 140, act_y + 12, rx + 248, act_y + 34),
+        f.small_bold.as_ref(), p.accent_text, Align::Right);
+    c.text(&view.weekly.details(day), &rect(dpi, rx + 16, act_y + 34, rx + 252, act_y + 52),
+        f.tiny.as_ref(), p.text_secondary, Align::Left);
 
-    let max_val = view.weekly.daily_words.iter().copied().max().unwrap_or(0).max(1) as f64;
-    let bar_w = 22;
-    let bar_gap = 12;
-    let base_y = act_y + 136;
-    let max_h = 86;
+    let base_y = act_y + 138;
     for i in 0..7 {
-        let bx = rx + 18 + (i as i32) * (bar_w + bar_gap);
-        let frac = (view.weekly.daily_words[i] as f64 / max_val).clamp(0.0, 1.0);
-        let bh = (6.0 + frac * (max_h as f64 - 6.0)).round() as i32;
-        if i == 6 {
-            c.round(&rect(dpi, bx, base_y - bh, bx + bar_w, base_y), px(4, dpi) as f32, Some(p.accent_fill), None);
-        } else {
-            c.round_tinted(&rect(dpi, bx, base_y - bh, bx + bar_w, base_y), px(4, dpi) as f32, Some(fade(p.text_tertiary, 82)), None);
+        let x = rx + 12 + i as i32 * 34;
+        if hover == Some(i) {
+            c.round_tinted(&rect(dpi, x + 1, act_y + 58, x + 33, act_y + 156),
+                px(7, dpi) as f32, Some(fade(p.accent_fill, if p.dark { 38 } else { 23 })), None);
         }
-        c.text(
-            view.weekly.daily_labels[i].as_str(),
-            &rect(dpi, bx, base_y + 4, bx + bar_w, base_y + 20),
-            if i == 6 { f.small_bold.as_ref() } else { f.tiny.as_ref() },
-            if i == 6 { p.accent_text } else { p.text_secondary },
-            Align::Center,
-        );
+        if view.weekly.daily_words[i] > 0 {
+            let bh = (view.weekly.fraction(i) * 75.0).round().max(3.0) as i32;
+            let bar = rect(dpi, x + 6, base_y - bh, x + 28, base_y);
+            let radius = (px(bh, dpi) as f32 * 0.5).min(px(4, dpi) as f32);
+            if day == i {
+                c.round(&bar, radius, Some(p.accent_fill), None);
+            } else {
+                c.round_tinted(&bar, radius, Some(fade(p.text_tertiary, if p.dark { 153 } else { 99 })), None);
+            }
+        }
+        c.text(&view.weekly.daily_labels[i], &rect(dpi, x, base_y + 2, x + 34, base_y + 18),
+            if i == 6 || day == i { f.small_bold.as_ref() } else { f.tiny.as_ref() },
+            if i == 6 || day == i { p.accent_text } else { p.text_secondary }, Align::Center);
     }
 
     let st_x = rx + 272;
@@ -2876,13 +2875,16 @@ fn draw_history(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     let body_y = y0 + 132;
     let body_b = y0 + CONTENT_H;
 
-    let filtered = filtered_history(view, m.hist_category);
-    let sel_id = active_history_id(m, &filtered);
+    let selected = active_history(m, view);
+    let summary = history::history_summary(
+        history_count(view, m.hist_category), view.history.len(), view.history_enabled, view.retention_days,
+    );
+    c.text(&summary, &rect(dpi, x0 + 212, y0, x0 + pw - 128, y0 + 28), f.small.as_ref(), p.text_secondary, Align::Left);
 
     // Left scrollable list
     let vp = rect(dpi, x0, body_y, x0 + list_w, body_b);
     let saved = c.clip(&vp);
-    if filtered.is_empty() {
+    if selected.is_none() {
         draw_surface_card(c, p, dpi, x0, body_y, x0 + list_w, body_y + 92);
         let msg = if view.history_enabled {
             "No matching dictations."
@@ -2891,13 +2893,13 @@ fn draw_history(m: &Model, c: &Canvas, p: &Palette, view: &View) {
         };
         c.text_wrap(msg, &rect(dpi, x0 + 16, body_y + 24, x0 + list_w - 16, body_y + 76), f.small.as_ref(), p.text_secondary, Align::Left);
     } else {
-        for (i, e) in filtered.iter().enumerate() {
+        for (i, e) in visible_history(view, m) {
             let top = body_y - m.scroll_history + (i as i32) * 60;
             let bot = top + 54;
             if bot <= body_y || top >= body_b {
                 continue;
             }
-            let is_sel = sel_id == Some(e.id);
+            let is_sel = selected.is_some_and(|row| row.id == e.id);
             let is_hov = m.hover == Some(Zone::HistorySelect(e.id));
             let row_rc = rect(dpi, x0, top, x0 + list_w, bot);
             if is_sel {
@@ -2913,7 +2915,7 @@ fn draw_history(m: &Model, c: &Canvas, p: &Palette, view: &View) {
             let meta = format!(
                 "{} · {} · {}{}",
                 e.app_name,
-                history::format_hhmm(e.ts),
+                history::history_time(e.ts),
                 e.style.label(),
                 if e.ok { "" } else { " · Not typed" }
             );
@@ -2934,12 +2936,12 @@ fn draw_history(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     draw_surface_card(c, p, dpi, det_x, body_y, det_x + det_w, body_b);
     c.round(&rect(dpi, det_x + 16, body_y + 46, det_x + det_w - 16, body_y + 47), 0.0, Some(p.hairline), None);
     c.round(&rect(dpi, det_x + 16, body_b - 54, det_x + det_w - 16, body_b - 53), 0.0, Some(p.hairline), None);
-    if let Some(e) = sel_id.and_then(|id| filtered.iter().find(|x| x.id == id)) {
+    if let Some(e) = selected {
         let meta = format!(
             "{} ({}) · {} · {} word(s) · {}",
             e.app_name,
             e.category.short_label(),
-            history::format_hhmm(e.ts),
+            history::history_time(e.ts),
             e.words,
             e.style.label()
         );
