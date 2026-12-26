@@ -62,10 +62,7 @@ The [**latest release**](https://github.com/Recoba86/Walkie/releases/latest) inc
 <details>
 <summary><strong>macOS First-Launch Notes (Gatekeeper &amp; Fn Key Setup)</strong></summary>
 
-- **Ad-hoc signed open-source build:** If Gatekeeper shows *"cannot be opened"* or *"damaged"*, run once in Terminal:
-  ```bash
-  xattr -cr /Applications/Walkie.app
-  ```
+- Starting with `v0.3.7`, official macOS downloads include a **Developer ID** signature and an Apple notarization ticket. Open Walkie from **Applications**. If macOS reports a damaged download, stop installation and compare the file’s SHA-256 digest with the entry in `SHA256SUMS.txt` for that release.
 - **Clean `Fn` (🌐) key trigger:** In **System Settings → Keyboard**, set **"Press 🌐 key to"** → **`Do Nothing`**.
 - **After upgrading `Walkie.app`:** If the shortcut stops responding, review both permissions and click **Recheck Permissions** in Walkie’s **Settings**. If necessary, remove Walkie from **Accessibility** and add `/Applications/Walkie.app` again.
 

@@ -64,16 +64,7 @@
 <details dir="rtl">
 <summary><strong>نکات اولین اجرا در مک (Gatekeeper و تنظیم کلید Fn)</strong></summary>
 
-- **باز کردن نسخهٔ متن‌باز روی مک:** اگر macOS پیام *"cannot be opened"* یا *"damaged"* نشان داد (به‌دلیل نداشتن گواهی پولی Apple Developer ID)، یک بار در Terminal اجرا کنید:
-
-<div dir="ltr">
-
-```bash
-xattr -cr /Applications/Walkie.app
-```
-
-</div>
-
+- از نسخهٔ `0.3.7`، بسته‌های رسمی مک با گواهی **Developer ID** امضا می‌شوند و تأییدیهٔ **Apple Notarization** دارند. هنگام نصب، برنامه را از پوشهٔ **Applications** باز کنید. اگر مک دربارهٔ سلامت فایل هشدار داد، نصب را متوقف کنید و مقدار SHA-256 فایل دانلودشده را با مقدار ثبت‌شده در `SHA256SUMS.txt` همان نسخه مقایسه کنید.
 - **استفادهٔ بی‌دردسر از کلید <code dir="ltr">Fn</code> (🌐):** در مسیر **System Settings → Keyboard** گزینهٔ **"Press 🌐 key to"** را روی <code dir="ltr">Do Nothing</code> بگذارید.
 - **آپدیت نسخهٔ جدید در مک:** اگر میانبر پس از به‌روزرسانی کار نکرد، دسترسی‌های واکی را بررسی کنید و در **Settings** روی **Recheck Permissions** بزنید. در صورت نیاز، واکی را از فهرست **Accessibility** حذف و دوباره اضافه کنید.
 
