@@ -2329,7 +2329,9 @@ fn act(m: &mut Model, zone: Zone) -> bool {
                 let secs = cfg.timeout_secs;
                 m.prof_status = String::from("Translating a sample…");
                 m.prof_status_ok = None;
-                std::thread::spawn(move || {
+                let worker = std::thread::Builder::new().name(String::from("walkie-profile-test"));
+                let worker = if profile.offline { worker.stack_size(8 * 1024 * 1024) } else { worker };
+                let _ = worker.spawn(move || {
                     let result = translation::test_profile(&provider, &profile, secs);
                     post_profile_result(ProfAsync::Tested { rev, result });
                 });

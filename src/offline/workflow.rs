@@ -222,6 +222,10 @@ pub fn translate(
 }
 
 fn detect(text: &str) -> Option<&'static str> {
+    detect_with(text, |code| tiny::installed(code).0)
+}
+
+fn detect_with(text: &str, has_source: impl Fn(&str) -> bool) -> Option<&'static str> {
     let sample: String = text.chars().take(4096).collect();
     if !sample.chars().any(char::is_alphabetic) {
         return None;
@@ -268,11 +272,54 @@ fn detect(text: &str) -> Option<&'static str> {
         whatlang::Lang::Slv => Some("sl"),
         whatlang::Lang::Ori => Some("or"),
         whatlang::Lang::Sin => Some("si"),
-        whatlang::Lang::Ara | whatlang::Lang::Urd | whatlang::Lang::Pes
-            if sample.contains(['گ', 'چ', 'پ', 'ژ', 'ی', 'ک'])
-                && !sample.contains(['ے', 'ں', 'ٹ', 'ڑ', 'ڈ', 'ھ']) =>
-        {
-            Some("fa")
+        whatlang::Lang::Ara | whatlang::Lang::Urd | whatlang::Lang::Pes => {
+            let has_persian = sample.contains(['گ', 'چ', 'پ', 'ژ', 'ی', 'ک']);
+            let has_urdu = sample.contains(['ے', 'ں', 'ٹ', 'ڑ', 'ڈ', 'ھ', 'ہ']);
+            let has_arabic = sample.contains(['ة', 'ي', 'ك', 'ى']);
+            if has_persian && !has_urdu {
+                return Some("fa");
+            }
+            if has_urdu {
+                return Some("ur");
+            }
+            if has_arabic && !has_persian {
+                return Some("ar");
+            }
+            let persian_word = sample
+                .split(|c: char| !c.is_alphabetic())
+                .any(|word| {
+                    matches!(
+                        word,
+                        "دوستان"
+                            | "ممنون"
+                            | "است"
+                            | "هست"
+                            | "لطفا"
+                            | "لطفاً"
+                            | "خوب"
+                            | "بفرست"
+                            | "فردا"
+                            | "امروز"
+                            | "دیروز"
+                            | "شما"
+                            | "خداحافظ"
+                            | "تشکر"
+                            | "سلامت"
+                    )
+                });
+            if persian_word {
+                return Some("fa");
+            }
+            if !info.is_reliable() {
+                let mut installed = ["fa", "ar", "ur"].into_iter().filter(|code| has_source(code));
+                if let (Some(only), None) = (installed.next(), installed.next()) {
+                    return Some(only);
+                }
+                if sample.split_whitespace().count() < 5 {
+                    return None;
+                }
+            }
+            language_code(lang.eng_name())
         }
         _ => language_code(lang.eng_name()),
     }
@@ -1095,11 +1142,24 @@ mod tests {
 
     #[test]
     fn offline_detection_and_profile_names() {
-        assert_eq!(detect("این یک متن فارسی است"), Some("fa"));
-        assert_eq!(detect("This text was selected in a browser."), Some("en"));
-        assert_eq!(detect("123"), None);
-        assert_eq!(detect("Hello world"), Some("en"));
-        assert_eq!(detect("سلام دنیا"), Some("fa"));
+        let none = |_: &str| false;
+        assert_eq!(detect_with("این یک متن فارسی است", none), Some("fa"));
+        assert_eq!(detect_with("This text was selected in a browser.", none), Some("en"));
+        assert_eq!(detect_with("123", none), None);
+        assert_eq!(detect_with("Hello world", none), Some("en"));
+        assert_eq!(detect_with("سلام دنیا", none), Some("fa"));
+        // Short Persian phrases without Persian-only letters must not be misread as Urdu.
+        assert_eq!(detect_with("سلام دوستان", none), Some("fa"));
+        assert_eq!(detect_with("فردا آماده است", none), Some("fa"));
+        assert_eq!(detect_with("ممنون", none), Some("fa"));
+        // Distinct Arabic and Urdu scripts still resolve to their own languages.
+        assert_eq!(detect_with("الرسالة الجديدة", none), Some("ar"));
+        assert_eq!(detect_with("آپ کیسے ہیں", none), Some("ur"));
+        // Ambiguous short Arabic-script phrases prefer the sole installed source pack,
+        // and otherwise open the source picker instead of guessing a pack to download.
+        assert_eq!(detect_with("سلام", |c| c == "fa"), Some("fa"));
+        assert_eq!(detect_with("سلام", |c| c == "ar"), Some("ar"));
+        assert_eq!(detect_with("سلام", none), None);
         for &(code, name) in tiny::LANGUAGES {
             assert_eq!(language_code(name), Some(code));
         }

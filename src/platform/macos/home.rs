@@ -5821,7 +5821,9 @@ fn test_selected_profile(state: &HomeState) {
         (cfg.profiles[idx].clone(), cfg.timeout_secs)
     };
     set_prof_status(state, "Translating a sample…", None);
-    std::thread::spawn(move || {
+    let worker = std::thread::Builder::new().name(String::from("walkie-profile-test"));
+    let worker = if profile.offline { worker.stack_size(8 * 1024 * 1024) } else { worker };
+    let _ = worker.spawn(move || {
         let result = translation::test_profile(&provider, &profile, seconds);
         DispatchQueue::main().exec_async(move || {
             HOME.with(|cell| {

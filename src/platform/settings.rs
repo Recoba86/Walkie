@@ -1966,7 +1966,13 @@ unsafe fn run_ai_test(hwnd: HWND, raw: *mut Model) {
     let progress = if translation.is_some() { "Translating a sample…" } else { "Testing connection…" };
     set_hint_hwnd(status_ctl, progress);
     let target_hwnd = hwnd as isize;
-    let _ = thread::Builder::new().name(String::from("walkie-ai-test-dlg")).spawn(move || {
+    let worker = thread::Builder::new().name(String::from("walkie-ai-test-dlg"));
+    let worker = if translation.as_ref().is_some_and(|(profile, _)| profile.offline) {
+        worker.stack_size(8 * 1024 * 1024)
+    } else {
+        worker
+    };
+    let _ = worker.spawn(move || {
         let text = if let Some((profile, seconds)) = translation {
             match crate::translation::test_profile(&ai_cfg, &profile, seconds) {
                 Ok(text) => format!("{} · {text}", profile.name),
