@@ -411,13 +411,12 @@ impl Pipeline {
             output.push(' ');
         }
         let delivery = inject::deliver(&output, &job.target, cfg.delivery_mode);
-        if delivery.is_err() {
-            if let Err(error) = session
+        if delivery.is_err()
+            && let Err(error) = session
                 .check()
                 .and_then(|_| inject::validate_for_send(&job.target, 0))
-            {
-                return Some(Err(error));
-            }
+        {
+            return Some(Err(error));
         }
         if !job.target.allows_history() {
             return Some(delivery.map(|_| "Translation delivered without saving to History".into()));

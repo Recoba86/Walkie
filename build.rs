@@ -11,13 +11,12 @@ fn main() {
     println!("cargo:rerun-if-changed=res/walkie.rc");
     println!("cargo:rerun-if-changed=res/walkie.ico");
     println!("cargo:rerun-if-changed=res/walkie.manifest");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        embed_resource::compile("res/walkie.rc", embed_resource::NONE)
-            .manifest_required()
-            .expect("failed to compile res/walkie.rc");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        #[cfg(windows)]
+        {
+            embed_resource::compile("res/walkie.rc", embed_resource::NONE)
+                .manifest_required()
+                .expect("failed to compile res/walkie.rc");
+        }
     }
 }

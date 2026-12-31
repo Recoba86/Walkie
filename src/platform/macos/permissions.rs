@@ -69,8 +69,8 @@ pub fn accessibility_trusted(prompt: bool) -> bool {
     }
     let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
     let val = CFBoolean::new(true);
-    let keys: [&CFString; 1] = [&*key];
-    let vals: [&CFBoolean; 1] = [&*val];
+    let keys: [&CFString; 1] = [&key];
+    let vals: [&CFBoolean; 1] = [&val];
     let dict = CFDictionary::from_slices(&keys, &vals);
     unsafe { AXIsProcessTrustedWithOptions(Some(dict.as_opaque())) }
 }

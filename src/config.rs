@@ -321,10 +321,8 @@ fn adopt_old_folder(path: &Path) {
         return;
     }
     // Target directory already exists (e.g., created for models): migrate the file directly.
-    if fs::create_dir_all(dir).is_ok() {
-        if fs::rename(&old_cfg, path).is_err() {
-            let _ = fs::copy(&old_cfg, path);
-        }
+    if fs::create_dir_all(dir).is_ok() && fs::rename(&old_cfg, path).is_err() {
+        let _ = fs::copy(&old_cfg, path);
     }
 }
 
@@ -654,8 +652,7 @@ mod tests {
         assert!(first.first_run);
         assert!(first.note.is_none());
 
-        let mut cfg = Config::default();
-        cfg.chord = String::from("shift+f9");
+        let cfg = Config { chord: String::from("shift+f9"), ..Config::default() };
         save_to(&cfg_path, &cfg).expect("save");
         let loaded = load_from(&cfg_path);
         assert!(!loaded.first_run);

@@ -1224,33 +1224,34 @@ unsafe extern "C-unwind" fn tap_callback(
                 let mut swallow = swallowed && (!pressed || is_repeat);
 
                 if pressed {
-                    if code == configured.code && configured.matches(&inner.keys, &inner.mouse) {
-                        if !is_repeat {
-                            // Reconcile physical state so stale latched keys cannot misfire.
-                            // For a single-modifier trigger (e.g. Fn, RightOpt, RightCmd), the
-                            // fresh FlagsChanged event that just fired at HeadInsertEventTap
-                            // is itself authoritative before CombinedSessionState updates.
-                            let physically_held =
-                                (configured.modifier_only && code == configured.code)
-                                    || configured.is_physically_held();
-                            if physically_held {
-                                let prefix = crate::translation::matching(|chord| configured.blocks(*chord)).is_some();
-                                if let Some(act) = inner.gesture.primary_down(now, prefix) {
-                                    if matches!(act, GestureAction::Start | GestureAction::LockHandsFree) {
-                                        inner.active_chord = Some(configured);
-                                    } else if act == GestureAction::Finish && !inner.gesture.is_awaiting_release() {
-                                        inner.active_chord = None;
-                                    }
-                                    ptt = Some(if prefix && act == GestureAction::Start { Ptt::Prefix } else { action_to_ptt(act, now) });
+                    if code == configured.code
+                        && configured.matches(&inner.keys, &inner.mouse)
+                        && !is_repeat
+                    {
+                        // Reconcile physical state so stale latched keys cannot misfire.
+                        // For a single-modifier trigger (e.g. Fn, RightOpt, RightCmd), the
+                        // fresh FlagsChanged event that just fired at HeadInsertEventTap
+                        // is itself authoritative before CombinedSessionState updates.
+                        let physically_held =
+                            (configured.modifier_only && code == configured.code)
+                                || configured.is_physically_held();
+                        if physically_held {
+                            let prefix = crate::translation::matching(|chord| configured.blocks(*chord)).is_some();
+                            if let Some(act) = inner.gesture.primary_down(now, prefix) {
+                                if matches!(act, GestureAction::Start | GestureAction::LockHandsFree) {
+                                    inner.active_chord = Some(configured);
+                                } else if act == GestureAction::Finish && !inner.gesture.is_awaiting_release() {
+                                    inner.active_chord = None;
                                 }
-                                if !is_modifier(code) && code == configured.code {
-                                    inner.swallowed[code as usize] = true;
-                                    swallow = true;
-                                }
-                            } else {
-                                inner.keys = [false; 256];
-                                inner.mouse = [false; 8];
+                                ptt = Some(if prefix && act == GestureAction::Start { Ptt::Prefix } else { action_to_ptt(act, now) });
                             }
+                            if !is_modifier(code) && code == configured.code {
+                                inner.swallowed[code as usize] = true;
+                                swallow = true;
+                            }
+                        } else {
+                            inner.keys = [false; 256];
+                            inner.mouse = [false; 8];
                         }
                     }
                 } else {
@@ -1445,10 +1446,10 @@ fn handle_capture(shared: &SharedState, code: u16, pressed: bool) -> Option<bool
             }
         }
 
-        if let Some(outcome) = finish_outcome {
-            if let Some(taken) = guard.take() {
-                done_cb = Some((taken.on_done, outcome));
-            }
+        if let Some(outcome) = finish_outcome
+            && let Some(taken) = guard.take()
+        {
+            done_cb = Some((taken.on_done, outcome));
         }
         swallow
     };
