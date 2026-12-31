@@ -8,7 +8,7 @@
 
 <br />
 
-**[Download Latest Release](https://github.com/Recoba86/Walkie/releases/latest)** · **[How It Works](#how-it-works)** · **[Features](#features)** · **[History](#history-and-activity)** · **[Install](#install)** · **[Build](#building-from-source)**
+**[Download Latest Release](https://github.com/Recoba86/Walkie/releases/latest)** · **[How It Works](#how-it-works)** · **[Features](#features)** · **[Offline Translation](#offline-translation)** · **[History](#history-and-activity)** · **[Install](#install)** · **[Build](#building-from-source)**
 
 </div>
 
@@ -40,7 +40,7 @@
 
 Walkie replaces a verified editable selection. For read-only or changed selections, the result appears with **Copy translation** for 30 seconds. Only choosing Copy changes the clipboard. Apps must expose selected text through their native accessibility or text controls.
 
-[**tinytranslate**](https://github.com/dkaraush/tinytranslate) runs on your device with no API key. The engine supports 82 languages and 6,642 directions. Dictation sources depend on installed speech packs. Regional targets share their base pack. The first translation downloads missing model components from GitHub. No text or audio is sent for translation. For travel, choose **From** and **To** in settings and click **Download** for each direction you need. **Set default** moves a target to the top of your favorites. Without favorites, Walkie uses the last target or English. **Remove** deletes both directions for that language. The shared core stays until the last pack is removed.
+[**tinytranslate**](https://github.com/dkaraush/tinytranslate) runs on your device with no API key. The engine supports 82 languages and 6,642 directions. Dictation sources depend on installed speech packs. Regional targets share their base pack. The first translation downloads missing model components from GitHub. No text or audio is sent for translation. For travel, choose **From** and **To** in settings and click **Download** (Windows) or **Download pair** (macOS) for each direction you need. **Set default** moves a target to the top of your favorites. Without favorites, Walkie uses the last target or English. **Remove** deletes both directions for that language. The shared core stays until the last pack is removed.
 
 See [offline setup and safety limits](docs/offline-translation.md) and [verification steps](docs/offline-qa.md).
 
@@ -48,7 +48,7 @@ See [offline setup and safety limits](docs/offline-translation.md) and [verifica
 
 On Windows, use **Ctrl+Tab** to change pages, **Tab** to move between controls and **Enter** or **Space** to activate them. Hold **Shift** to navigate backwards. **Clear history** remains available even when saving is off and the list is empty. Select it twice to confirm, or press **Esc** to cancel.
 
-Open **History** and enable **Save history locally** to keep future dictations on this device. There is no entry count or file size cap. History shows the number of entries, the date and time of each dictation, and your retention policy. Use **Delete** to remove one entry or **Clear History** to remove all entries and saved activity totals. Turning saving back on leaves earlier session-only text off disk.
+Open **History** and enable **Save history locally** to keep future dictations on this device. There is no entry count or file size cap. History shows the number of entries, the date and time of each dictation, and your retention policy. Use **Delete** to remove one entry or **Clear History** (with confirmation) to remove all entries and saved activity totals—even if the visible list is empty or saving is currently off. Turning saving back on leaves earlier session-only text off disk.
 
 **Upgrading from a previous version** preserves your retention setting. If History shows **30-day retention** and you want to keep every entry, quit Walkie, set `"history_retention_days": 0` in your configuration file, then reopen Walkie. **No automatic deletion** means entries stay until you delete them. This is the default for new configurations. The file grows as you dictate.
 
@@ -66,6 +66,7 @@ The [**latest release**](https://github.com/Recoba86/Walkie/releases/latest) inc
 1. Extract `Walkie-vX.Y.Z-windows-x64.zip` anywhere (keep `models/` next to `Walkie.exe`).
 2. Run `Walkie.exe` and pick or capture your shortcut (default: `Ctrl+Alt+D`, or any single key like `RightCtrl` / `PgDn`).
 3. Hold your key to speak and release to type — or double-tap for **Hands-Free** (`Esc` cancels).
+4. **Full keyboard navigation in Windows Studio:** Use `Ctrl+Tab` to switch pages, `Tab` / `Shift+Tab` to move focus, `Enter` or `Space` to activate, and `Esc` to cancel confirmations.
 
 ### macOS (13+ · Apple Silicon)
 
@@ -134,8 +135,8 @@ cargo test --release --lib
 
 ## Acknowledgments & License
 
-- Special thanks to **[@Extellligence](https://github.com/Extellligence)** for the initial idea and early help with the core.
-- Speech &amp; language engines: [`tinyasr`](https://github.com/dkaraush/tinyasr) · [`tinylid`](https://github.com/dkaraush/tinylid) · Silero VAD
+- Special thanks to **[@Extellligence](https://github.com/Extellligence)** for the initial idea, early core contributions, offline translation integration, and the Windows Studio refresh.
+- Speech &amp; translation engines: [`tinyasr`](https://github.com/dkaraush/tinyasr) · [`tinylid`](https://github.com/dkaraush/tinylid) · [`tinytranslate`](https://github.com/dkaraush/tinytranslate) (`Apache-2.0`) · Silero VAD
 - Persian UI typography: [`Vazirmatn`](https://github.com/rastikerdar/vazirmatn) (`SIL OFL 1.1`)
 
 Licensed under **GPL-3.0-or-later** — see [LICENSE](LICENSE).
