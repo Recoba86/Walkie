@@ -14,12 +14,8 @@
 // it must not take focus, or the text would be typed into nothing. It sits below
 // the card's `BOTTOM_GAP`, so the two never overlap.
 //
-// The pill shows the change from sound to text instead of only saying "Listening":
-// five bars move with the level of the microphone, and as soon as the engine has
-// words, the bars go orange and a line grows under them with the count. That is
-// the whole idea of the app in one small picture — a voice on the left becoming
-// words on the right — and it is drawn, not animated by Windows, so it stays
-// smooth at any scale.
+// The meter follows the microphone while the count tracks recognized words.
+// The reduced-motion setting keeps the count and suppresses movement.
 //
 // The picture is a 32-bit premultiplied bitmap handed to Windows whole
 // (`UpdateLayeredWindow`), so the pill's own edge is anti-aliased over whatever is
@@ -34,20 +30,20 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     HWND_TOPMOST, KillTimer, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW,
+    RegisterClassW, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW,
     SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_DESTROY,
     WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::platform::icon;
-use crate::platform::surface::{Align, Canvas, Families, Font};
+use crate::platform::surface::{Align, Canvas, Families, Font, recording_monitor};
 
 const CLASS_NAME: &str = "Walkie.Indicator";
 
@@ -69,12 +65,6 @@ const WIN_W: i32 = WIDTH + SHADOW * 2;
 const WIN_H: i32 = HEIGHT + SHADOW * 2;
 /// Clear of the taskbar. The preview card sits above this, at its own gap.
 const BOTTOM_GAP: i32 = 40;
-
-const BG: u32 = 0x0024_1811; // COLORREF 0x00BBGGRR: Walkie deep slate
-const FG: u32 = 0x00FA_F7F4;
-const MUTED: u32 = 0x00B8_A394;
-const ACCENT: u32 = 0x00A6_B814; // Walkie Studio Teal (#14B8A6)
-const DOT: u32 = 0x005E_C522; // Semantic Emerald Green
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 /// The last level the microphone reported, as `f32` bits.
@@ -142,8 +132,7 @@ impl Indicator {
         LEVEL.store(peak.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// How many words the engine has heard so far, so the bars can turn into an
-    /// orange line and the label can count.
+    /// How many words the engine has heard so far.
     pub fn words(&self, count: usize) {
         WORDS.store(count, Ordering::Relaxed);
     }
@@ -179,16 +168,13 @@ fn screen_dpi() -> i32 {
     if dpi <= 0 { 96 } else { dpi }
 }
 
-/// The usable desktop, without the taskbar.
-fn work_area() -> RECT {
-    let mut work = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    let ok = unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work) as *mut RECT as *mut core::ffi::c_void, 0)
-    };
-    if ok == 0 {
-        return RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+fn animations_enabled() -> bool {
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0,
+        ) != 0 && enabled != 0
     }
-    work
 }
 
 struct Model {
@@ -196,6 +182,11 @@ struct Model {
     dpi: i32,
     label: Option<Font>,
     small: Option<Font>,
+    persian: Option<Font>,
+    families: Families,
+    dark: bool,
+    animate: bool,
+    since: Instant,
 }
 
 pub fn spawn() -> Result<Indicator, String> {
@@ -267,6 +258,11 @@ fn run(ready: mpsc::Sender<Result<isize, String>>) {
             dpi,
             label: families.font(13.0 * dpi as f32 / 96.0, true, false),
             small: families.font(12.0 * dpi as f32 / 96.0, false, false),
+            persian: families.persian_font(15.0 * dpi as f32 / 96.0, false),
+            families,
+            dark: true,
+            animate: false,
+            since: Instant::now(),
         });
         let raw = Box::into_raw(model);
         windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -292,12 +288,10 @@ fn run(ready: mpsc::Sender<Result<isize, String>>) {
             DispatchMessageW(&msg);
         }
     }
-    drop(families);
 }
 
 /// Bottom centre of the work area, below the preview card's gap.
-unsafe fn place(hwnd: HWND, dpi: i32) {
-    let work = work_area();
+unsafe fn place(hwnd: HWND, dpi: i32, work: RECT) {
     let avail = work.right - work.left;
     let width = px(WIN_W, dpi);
     let height = px(WIN_H, dpi);
@@ -328,15 +322,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if raw.is_null() {
                 return 0;
             }
-            let (win, dpi) = {
-                let m = unsafe { &*raw };
-                (m.hwnd, m.dpi)
+            let (work, dpi) = recording_monitor();
+            let dark = super::home::recording_dark();
+            let animate = animations_enabled();
+            let win = {
+                let m = unsafe { &mut *raw };
+                if dpi != m.dpi {
+                    m.dpi = dpi;
+                    let scale = dpi as f32 / 96.0;
+                    m.label = m.families.font(13.0 * scale, true, false);
+                    m.small = m.families.font(12.0 * scale, false, false);
+                    m.persian = m.families.persian_font(15.0 * scale, false);
+                }
+                m.dark = dark;
+                m.animate = animate;
+                m.since = Instant::now();
+                m.hwnd
             };
             unsafe {
-                place(win, dpi);
+                place(win, dpi, work);
                 redraw(win);
                 ShowWindow(win, SW_SHOWNOACTIVATE);
-                SetTimer(win, TIMER_ID, TICK_MS, None);
+                SetTimer(win, TIMER_ID, if animate { TICK_MS } else { 100 }, None);
             }
             0
         }
@@ -388,15 +395,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// Seconds since the epoch, for the phase of the bars. Only a clock: nothing here
-/// is a time measurement of the audio.
-fn clock() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
 fn rect(dpi: i32, l: i32, t: i32, r: i32, b: i32) -> RECT {
     RECT {
         left: px(SHADOW + l, dpi),
@@ -428,13 +426,25 @@ unsafe fn redraw(hwnd: HWND) {
     if let Some(canvas) = Canvas::new(client.right.max(1), client.bottom.max(1)) {
         canvas.clear();
         draw(m, &canvas);
-        canvas.present(hwnd);
+        // Reuse the level meter tick for a brief entrance. The first frame
+        // is already legible, and reduced motion skips the transition.
+        let opacity = if m.animate {
+            160 + m.since.elapsed().as_millis().min(95) as u8
+        } else {
+            255
+        };
+        canvas.present_alpha(hwnd, opacity);
     }
 }
 
 fn draw(m: &Model, c: &Canvas) {
     let dpi = m.dpi;
     let words = WORDS.load(Ordering::Relaxed);
+    let (bg, border, fg, muted, accent) = if m.dark {
+        (0x0027_1C15, 0x004B_3D31, 0x00FA_F7F4, 0x00C6_B4A5, 0x00BF_D42D)
+    } else {
+        (0x00FF_FFFF, 0x00E6_E2DC, 0x0021_1B0F, 0x006C_6555, 0x0066_7009)
+    };
 
     // The level, smoothed: up quickly, down slowly, so the bars follow a voice
     // rather than flicker with every sample.
@@ -452,15 +462,19 @@ fn draw(m: &Model, c: &Canvas) {
     // without becoming a grey frame around it.
     let pill = rect(dpi, 0, 0, WIDTH, HEIGHT);
     c.shadow(&pill, px(HEIGHT, dpi) as f32 / 2.0, px(5, dpi), 70);
-    c.round(&pill, px(HEIGHT, dpi) as f32 / 2.0, Some(BG), Some((0x0035_3134, 1.0)));
+    c.round(&pill, px(HEIGHT, dpi) as f32 / 2.0, Some(bg), Some((border, (dpi as f32 / 96.0).max(1.0))));
     if let Some((text, _)) = NOTICE.lock().unwrap_or_else(|error| error.into_inner()).as_ref() {
-        c.text(text, &rect(dpi, 10, 0, WIDTH - 10, HEIGHT), m.label.as_ref(), FG, Align::Center);
+        let area = rect(dpi, 18, 0, WIDTH - 18, HEIGHT);
+        if crate::polish::has_persian(text) {
+            c.text_bidi(text, &area, m.label.as_ref(), m.persian.as_ref(), fg);
+        } else {
+            c.text(text, &area, m.label.as_ref(), fg, Align::Center);
+        }
         return;
     }
 
-    // The bars: five of them, moving with the level. Once there are words they
-    // stand at one height and turn orange, which is the sound becoming text.
-    let phase = clock() * 7.0;
+    // Keep the meter tied to real amplitude, including during transcription.
+    let phase = m.since.elapsed().as_secs_f64() * 7.0;
     // A bar is at least as tall as it is wide, so a silent room still shows five
     // marks rather than five dots, and a loud word makes them grow and shrink.
     let base = px(7, dpi);
@@ -470,7 +484,7 @@ fn draw(m: &Model, c: &Canvas) {
     let mid = px(SHADOW + HEIGHT / 2, dpi);
     for i in 0..5 {
         let wave = 0.4 + 0.6 * ((phase + i as f64 * 1.15).sin() as f32 * 0.5 + 0.5);
-        let amount = if words > 0 { 0.3 } else { 0.35 + 0.65 * shown };
+        let amount = if m.animate { shown } else { 0.0 };
         let height = base as f32 + px(24, dpi) as f32 * amount * wave;
         let half = (height / 2.0).max(width as f32 / 2.0) as i32;
         let x = left + i * (width + gap);
@@ -480,7 +494,7 @@ fn draw(m: &Model, c: &Canvas) {
             right: x + width,
             bottom: mid + half,
         };
-        c.round(&bar, width as f32 / 2.0, Some(if words > 0 { ACCENT } else { DOT }), None);
+        c.round(&bar, width as f32 / 2.0, Some(accent), None);
     }
 
     // The label: what the app is doing, active language badge, and word count.
@@ -498,39 +512,23 @@ fn draw(m: &Model, c: &Canvas) {
             &format!("Listening… · {badge}"),
             &RECT { left: text_left, top: px(SHADOW + 10, dpi), right: text_right, bottom: px(SHADOW + HEIGHT - 10, dpi) },
             m.label.as_ref(),
-            FG,
+            fg,
             Align::Left,
         );
     } else {
         let label = if long_badge { badge } else { format!("{badge} · {}", count_word(words)) };
-        let detail = if long_badge { format!("Listening · {}", count_word(words)) } else { "turning it into text".to_owned() };
-        c.text(
+        let detail = if long_badge { format!("Listening · {}", count_word(words)) } else { "Listening…".to_owned() };
+        c.text_bidi(
             &label,
             &RECT { left: text_left, top: px(SHADOW + 7, dpi), right: text_right, bottom: mid + px(1, dpi) },
-            m.label.as_ref(),
-            FG,
-            Align::Left,
+            m.label.as_ref(), m.persian.as_ref(), fg,
         );
         c.text(
             &detail,
-            &RECT { left: text_left, top: mid + px(1, dpi), right: text_right, bottom: px(SHADOW + HEIGHT - 12, dpi) },
+            &RECT { left: text_left, top: mid + px(1, dpi), right: text_right, bottom: px(SHADOW + HEIGHT - 6, dpi) },
             m.small.as_ref(),
-            MUTED,
+            muted,
             Align::Left,
         );
-        // A line that grows with the words: the voice on the left has become text.
-        let track = RECT {
-            left: text_left,
-            top: px(SHADOW + HEIGHT - 9, dpi),
-            right: px(SHADOW + WIDTH - 22, dpi),
-            bottom: px(SHADOW + HEIGHT - 6, dpi),
-        };
-        let width_of = track.right - track.left;
-        let part = ((words as f32 / 12.0).min(1.0) * width_of as f32) as i32;
-        if part > 0 {
-            let mut done = track;
-            done.right = track.left + part.max(px(3, dpi));
-            c.round(&done, px(1, dpi) as f32 + 1.0, Some(ACCENT), None);
-        }
     }
 }

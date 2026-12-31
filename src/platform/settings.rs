@@ -20,8 +20,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    EndPaint, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, GetDC, GetDeviceCaps,
-    HBRUSH, HDC, InvalidateRect, LOGPIXELSY, OUT_TT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject,
+    EndPaint, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect,
+    HBRUSH, HDC, InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, SelectObject,
     SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
@@ -35,13 +35,13 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CallNextHookEx, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
-    GetClientRect, GetMessageW, GetSystemMetrics,
+    GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, IsDialogMessageW,
     KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT,
@@ -214,15 +214,15 @@ pub(crate) fn palette(dark: bool) -> Palette {
             surface: 0x0027_1C15,       // #151C27
             surface_inset: 0x0022_1710, // #101722
             surface_press: 0x003B_291E, // #1E293B
-            hairline: 0x003A_2D23,      // subtle slate border
+            hairline: 0x004B_3D31,      // subtle slate border
             text_primary: 0x00FA_F7F4,  // #F4F7FA
             text_secondary: 0x00C6_B4A5,// #A5B4C6
-            text_tertiary: 0x008B_7464, // #64748B
+            text_tertiary: 0x00C3_AD9D, // #9DADC3
             accent_text: 0x00BF_D42D,   // #2DD4BF
             accent_fill: 0x00A6_B814,   // #14B8A6
-            accent_press: 0x0088_940D,  // #0D9488
+            accent_press: 0x009F_B010,  // #10B09F
             accent_tint: 0x002E_2C13,   // subtle dark teal tint
-            on_accent: 0x00FF_FFFF,
+            on_accent: 0x001B_130E,
         }
     } else {
         Palette {
@@ -234,10 +234,10 @@ pub(crate) fn palette(dark: bool) -> Palette {
             hairline: 0x00E4_DFDA,      // cool mist border
             text_primary: 0x0021_1B0F,  // #0F1B21
             text_secondary: 0x006C_6555,// #55656C
-            text_tertiary: 0x009D_978A, // #8A979D
-            accent_text: 0x0072_7C0B,   // #0B7C72
-            accent_fill: 0x0088_940E,   // #0E9488
-            accent_press: 0x0072_7C0B,  // #0B7C72
+            text_tertiary: 0x006D_6256, // #56626D
+            accent_text: 0x005B_6408,   // #08645B
+            accent_fill: 0x0066_7009,   // #097066
+            accent_press: 0x0052_5A07,  // #075A52
             accent_tint: 0x00F0_F4E6,   // #E6F4F0 light teal tint
             on_accent: 0x00FF_FFFF,
         }
@@ -664,16 +664,6 @@ fn px(value: i32, dpi: i32) -> i32 {
     ((value as f64) * (dpi as f64) / 96.0).round() as i32
 }
 
-fn screen_dpi() -> i32 {
-    let hdc = unsafe { GetDC(std::ptr::null_mut()) };
-    if hdc.is_null() {
-        return 96;
-    }
-    let dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) };
-    unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
-    if dpi <= 0 { 96 } else { dpi }
-}
-
 unsafe fn read_edit_text(hwnd: HWND) -> String {
     if hwnd.is_null() {
         return String::new();
@@ -721,7 +711,7 @@ fn run(
     mode: SettingsMode,
     ready: Sender<Result<isize, String>>,
 ) {
-    let dpi = screen_dpi();
+    let (work, monitor_dpi) = super::surface::recording_monitor();
     let pal = palette(resolve_dark(theme));
     let (client_w, client_h, win_title) = match mode {
         SettingsMode::ShortcutMic => (SHORTCUT_W, SHORTCUT_H, "Walkie · Shortcut & Microphone"),
@@ -749,12 +739,19 @@ fn run(
         RegisterClassW(&wc);
 
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut frame = RECT { left: 0, top: 0, right: px(client_w, dpi), bottom: px(client_h, dpi) };
-        AdjustWindowRectEx(&mut frame, style, 0, 0);
+        let mut frame = RECT::default();
+        windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
+            &mut frame, style, 0, 0, monitor_dpi as u32,
+        );
+        let available_w = work.right - work.left - (frame.right - frame.left);
+        let available_h = work.bottom - work.top - (frame.bottom - frame.top);
+        let dpi = monitor_dpi.min(available_w * 96 / client_w).min(available_h * 96 / client_h).max(48);
+        frame.right += px(client_w, dpi);
+        frame.bottom += px(client_h, dpi);
         let width = frame.right - frame.left;
         let height = frame.bottom - frame.top;
-        let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-        let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 3).max(24);
+        let x = work.left + (work.right - work.left - width) / 2;
+        let y = work.top + (work.bottom - work.top - height) / 3;
         let title = wide(win_title);
         let hwnd = CreateWindowExW(
             0,

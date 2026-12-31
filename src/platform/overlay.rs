@@ -51,11 +51,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA,
+    HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WM_DESTROY, WM_PAINT, WNDCLASSW,
+    TranslateMessage, WM_DESTROY, WM_PAINT, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+use super::surface::{is_rtl, recording_monitor};
 
 const CLASS_NAME: &str = "Walkie.Preview";
 
@@ -75,8 +77,9 @@ const MAX_LINES: usize = 4;
 /// Clear of the taskbar and the indicator pill below it.
 const BOTTOM_GAP: i32 = 112;
 
-const BG: u32 = 0x0023_2020; // COLORREF 0x00BBGGRR: warm near-black
-const FG: u32 = 0x00F5_F2EE;
+const BG: u32 = 0x0027_1C15;
+const FG: u32 = 0x00FA_F7F4;
+static DARK: AtomicBool = AtomicBool::new(true);
 
 static TEXT: OnceLock<Mutex<String>> = OnceLock::new();
 /// Whether the card is currently on screen, so an update in the middle of a hold
@@ -149,29 +152,6 @@ fn wide(text: &str) -> Vec<u16> {
 // ---------------------------------------------------------------------------
 // Text: direction, measuring, shaping
 // ---------------------------------------------------------------------------
-
-/// Is the first strong character of `text` a right-to-left letter? That is what
-/// decides the paragraph's base direction, as it is in the target application.
-/// Digits (including Persian/Arabic-Indic digits) and punctuation are skipped.
-fn is_rtl(text: &str) -> bool {
-    for c in text.chars() {
-        if !c.is_alphabetic() {
-            continue;
-        }
-        let u = c as u32;
-        // Hebrew, Arabic, Syriac, Thaana, NKo, and Arabic/Hebrew presentation forms.
-        if (0x0590..=0x08FF).contains(&u)
-            || (0xFB1D..=0xFDFF).contains(&u)
-            || (0xFE70..=0xFEFC).contains(&u)
-        {
-            return true;
-        }
-        // Any other letter makes the paragraph left-to-right: Latin, Greek,
-        // Cyrillic and CJK alike.
-        return false;
-    }
-    false
-}
 
 /// `text` split into units that may not be broken across lines: a word, or one
 /// space.
@@ -359,30 +339,18 @@ fn layout(hdc: HDC, text: &str, width: i32, max_lines: usize) -> Vec<Line> {
     }
 }
 
-/// The usable desktop, without the taskbar.
-fn work_area() -> RECT {
-    let mut work = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    let ok = unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work) as *mut RECT as *mut core::ffi::c_void, 0)
-    };
-    if ok == 0 {
-        return RECT { left: 0, top: 0, right: 1280, bottom: 800 };
-    }
-    work
-}
-
 /// `WIDTH`, scaled by DPI, never wider than the screen allows for.
 fn card_width(work: &RECT, dpi: i32) -> i32 {
     let avail = work.right - work.left;
-    px(WIDTH, dpi).min(avail - px(80, dpi)).max(px(320, dpi))
+    px(WIDTH, dpi).min((avail - px(64, dpi)).max(avail / 2)).max(1)
 }
 
-fn measure(text: &str, dpi: i32) -> i32 {
+fn measure(text: &str, dpi: i32, work: &RECT) -> i32 {
     let pad_x = px(PAD_X, dpi);
     let pad_top = px(PAD_TOP, dpi);
     let pad_bottom = px(PAD_BOTTOM, dpi);
     let line_h = px(LINE_H, dpi);
-    let width = card_width(&work_area(), dpi) - 2 * pad_x;
+    let width = card_width(work, dpi) - 2 * pad_x;
     let hdc = unsafe { GetDC(std::ptr::null_mut()) };
     if hdc.is_null() {
         return pad_top + line_h + pad_bottom;
@@ -431,6 +399,25 @@ fn screen_dpi() -> i32 {
 /// 17 DIP at the screen's DPI, so the card matches the text it holds.
 fn font_height(dpi: i32) -> i32 {
     -px(17, dpi)
+}
+
+fn refresh_fonts(dpi: i32) {
+    for (name, slot) in [("Segoe UI", &FONT), ("Vazirmatn", &PERSIAN_FONT)] {
+        let font = unsafe {
+            CreateFontW(
+                font_height(dpi), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                0, wide(name).as_ptr(),
+            )
+        };
+        if !font.is_null() {
+            let old = slot.swap(font as isize, Ordering::Relaxed) as HFONT;
+            if !old.is_null() {
+                unsafe { DeleteObject(old) };
+            }
+        }
+    }
 }
 
 fn run(ready: mpsc::Sender<Result<isize, String>>) {
@@ -487,46 +474,7 @@ fn run(ready: mpsc::Sender<Result<isize, String>>) {
         if !mem_font.is_null() {
             MEM_FONT.store(mem_font as isize, Ordering::Relaxed);
         }
-        let face = wide("Segoe UI");
-        let font = CreateFontW(
-            font_height(dpi),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_TT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            face.as_ptr(),
-        );
-        if !font.is_null() {
-            FONT.store(font as isize, Ordering::Relaxed);
-        }
-        let persian_face = wide("Vazirmatn");
-        let persian_font = CreateFontW(
-            font_height(dpi),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_TT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            persian_face.as_ptr(),
-        );
-        if !persian_font.is_null() {
-            PERSIAN_FONT.store(persian_font as isize, Ordering::Relaxed);
-        }
+        refresh_fonts(dpi);
         let brush = CreateSolidBrush(BG);
         if !brush.is_null() {
             BRUSH.store(brush as isize, Ordering::Relaxed);
@@ -548,10 +496,9 @@ fn run(ready: mpsc::Sender<Result<isize, String>>) {
 
 /// Bottom centre of the work area, so the card never sits over a menu bar or the
 /// taskbar, sized to the text it holds.
-unsafe fn place(hwnd: HWND, height: i32, dpi: i32) {
-    let work = work_area();
+unsafe fn place(hwnd: HWND, height: i32, dpi: i32, work: &RECT) {
     let avail = work.right - work.left;
-    let width = card_width(&work, dpi);
+    let width = card_width(work, dpi);
     let x = work.left + (avail - width) / 2;
     let y = (work.bottom - height - px(BOTTOM_GAP, dpi)).max(work.top);
     unsafe {
@@ -582,10 +529,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some(t) if !t.is_empty() => t,
                 _ => return 0,
             };
-            let dpi = DPI.load(Ordering::Relaxed);
-            let height = measure(&text, dpi);
+            let (work, dpi) = recording_monitor();
+            if DPI.swap(dpi, Ordering::Relaxed) != dpi {
+                refresh_fonts(dpi);
+            }
+            if !VISIBLE.load(Ordering::Relaxed) {
+                let dark = super::home::recording_dark();
+                if dark != DARK.load(Ordering::Relaxed) {
+                    let brush = unsafe { CreateSolidBrush(if dark { BG } else { 0x00F7_F6F4 }) };
+                    if !brush.is_null() {
+                        DARK.store(dark, Ordering::Relaxed);
+                        let old = BRUSH.swap(brush as isize, Ordering::Relaxed) as HBRUSH;
+                        if !old.is_null() {
+                            unsafe { DeleteObject(old) };
+                        }
+                    }
+                }
+            }
+            let height = measure(&text, dpi, &work);
             unsafe {
-                place(hwnd, height, dpi);
+                place(hwnd, height, dpi, &work);
                 if !VISIBLE.swap(true, Ordering::Relaxed) {
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -650,7 +613,7 @@ unsafe fn paint(hwnd: HWND) {
     let old = if font.is_null() { std::ptr::null_mut() } else { unsafe { SelectObject(hdc, font) } };
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, FG);
+        SetTextColor(hdc, if DARK.load(Ordering::Relaxed) { FG } else { 0x0021_1B0F });
     }
 
     let dpi = DPI.load(Ordering::Relaxed);
@@ -663,7 +626,7 @@ unsafe fn paint(hwnd: HWND) {
     // application: Persian hangs off the right edge, English sits on the left.
     let rtl = is_rtl(&text);
     for (i, line) in lines.iter().enumerate() {
-        let top = rc.top + pad_top + i as i32 * line_h;
+        let top = rc.top + pad_top + i as i32 * line_h + px(4, dpi);
         if line.width < 0 {
             // Uniscribe refused this line — draw it with GDI as a fallback. Its own
             // text, not the paragraph: the other lines are drawn already, and the
@@ -726,6 +689,9 @@ mod tests {
         assert!(!is_rtl("۱۲۳ hello"));
         assert!(!is_rtl("، hello"));
         assert!(!is_rtl("récit"));
+        assert!(!is_rtl("… 東京، تهران"));
+        assert!(is_rtl("2026: تهران / Tokyo"));
+        assert!(!is_rtl("۱۲۳ ٤٥٦"));
     }
 
     #[test]

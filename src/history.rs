@@ -1141,6 +1141,24 @@ mod tests {
     }
 
     #[test]
+    fn clear_removes_saved_history_after_restart_with_saving_off() {
+        let path = tmp_path("clear-after-restart");
+        let mut store = HistoryStore::load_from(path.clone(), true, false, 30);
+        store.record("Demo".into(), AppCategory::Other, "en".into(), WritingStyle::Clean,
+            "saved", "saved".into(), 1, 1.0, 1.0, true, String::new());
+        store.set_policy(false, false, 30);
+        drop(store);
+
+        let mut restarted = HistoryStore::load_from(path.clone(), false, false, 30);
+        assert!(restarted.entries().is_empty());
+        assert!(path.is_file());
+        restarted.clear().unwrap();
+        assert!(!path.exists());
+        assert!(HistoryStore::load_from(path.clone(), true, false, 30).entries().is_empty());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn unreadable_history_is_preserved_until_explicit_clear() {
         let path = tmp_path("corrupt");
         fs::write(&path, "broken").unwrap();

@@ -1032,6 +1032,7 @@ fn run() -> Result<(), String> {
                     }
                     app.persisted_cfg = candidate;
                     app.cfg.chord = saved;
+                    app.cfg.onboarding_done = true;
                     app.cfg.device = device.clone();
                     app.ptt_cfg.device = device;
                     let changed = parsed != app.chord;
@@ -1233,6 +1234,7 @@ fn run() -> Result<(), String> {
                     hotkey::set_chord(parsed);
                     app.chord = parsed;
                     app.cfg.chord = saved;
+                    app.cfg.onboarding_done = true;
                     app.cfg.device = next_device.clone();
                     app.ptt_cfg.device = next_device;
                     if changed && let Err(error) = translation::configure(&mut app.cfg) {
@@ -1460,6 +1462,7 @@ fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: 
         ai_polish: cfg.ai_polish.clone(),
         translation: cfg.translation.clone(),
         translation_enabled: cfg.translation.enabled,
+        onboarding_done: cfg.onboarding_done,
         ai_has_saved_key: walkie::secret::has_ai_api_key(&cfg.ai_polish),
         ai_test_status: app.ai_test_status.clone(),
         ai_activity,

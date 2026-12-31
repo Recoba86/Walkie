@@ -25,7 +25,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     CombineModeIntersect, FillModeAlternate, GdiplusStartup, GdiplusStartupInput,
-    GdiplusStartupOutput, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromScan0,
+    GdiplusStartupOutput, GdipAddPathArc, GdipAddPathRectangle, GdipClosePathFigure, GdipCreateBitmapFromScan0,
     GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreatePath, GdipCreatePen1,
     GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
@@ -33,11 +33,11 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipDrawPath, GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext,
     GdipNewPrivateFontCollection, GdipPrivateAddMemoryFont, GdipRestoreGraphics, GdipSaveGraphics,
     GdipSetClipRectI, GdipSetInterpolationMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GpBitmap,
+    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GpBitmap,
     GpBrush, GpFont, GpFontCollection, GpFontFamily, GpGraphics, GpImage, GpPath, GpSolidFill,
     GpStringFormat, InterpolationModeHighQualityBicubic, RectF, SmoothingModeAntiAlias,
-    StringAlignmentCenter, StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap,
-    TextRenderingHintAntiAlias, UnitPixel,
+    StringAlignmentCenter, StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap, StringTrimmingEllipsisCharacter,
+    TextRenderingHintAntiAliasGridFit, UnitPixel,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
@@ -53,6 +53,54 @@ const FONT_BOLD: i32 = 1;
 
 /// GDI+ `StringFormatFlagsDirectionRightToLeft` (0x0001).
 const STRING_FORMAT_RTL: i32 = 0x0000_0001;
+
+/// Is the first strong character of `text` a right-to-left letter? That is what
+/// decides the paragraph's base direction, as it is in the target application.
+/// Digits (including Persian/Arabic-Indic digits) and punctuation are skipped.
+pub(super) fn is_rtl(text: &str) -> bool {
+    for c in text.chars() {
+        if !c.is_alphabetic() {
+            continue;
+        }
+        let u = c as u32;
+        // Hebrew, Arabic, Syriac, Thaana, NKo, and Arabic/Hebrew presentation forms.
+        if (0x0590..=0x08FF).contains(&u)
+            || (0xFB1D..=0xFDFF).contains(&u)
+            || (0xFE70..=0xFEFC).contains(&u)
+        {
+            return true;
+        }
+        // Any other letter makes the paragraph left-to-right: Latin, Greek,
+        // Cyrillic and CJK alike.
+        return false;
+    }
+    false
+}
+
+/// Use the same physical monitor and effective DPI for both nonactivating
+/// windows. A foreground window can be DPI-unaware, so query its monitor.
+pub(super) fn recording_monitor() -> (RECT, i32) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe {
+        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return (RECT { left: 0, top: 0, right: 1280, bottom: 800 }, 96);
+        }
+        let (mut x, mut y) = (0, 0);
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) == 0 && x > 0 {
+            x as i32
+        } else {
+            96
+        };
+        (info.rcWork, dpi)
+    }
+}
 
 /// Start GDI+ once. `false` means it is not available, and every window falls
 /// back to plain GDI rather than showing nothing.
@@ -82,7 +130,7 @@ pub fn argb(color: u32) -> u32 {
 
 /// The same colour at a fraction of its opacity.
 pub fn fade(color: u32, alpha: u32) -> u32 {
-    (argb(color) & 0x00FF_FFFF) | ((alpha.min(255) << 24))
+    (argb(color) & 0x00FF_FFFF) | (alpha.min(255) << 24)
 }
 
 pub struct Canvas {
@@ -157,10 +205,9 @@ impl Canvas {
         unsafe {
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
             GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-            // Smooth grayscale antialiasing without grid-fitting: avoids uneven
-            // stroke weights on dark premultiplied layered windows and keeps
-            // connected Persian/Arabic cursive glyphs evenly aligned.
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+            // Snap stems to device pixels. Grayscale antialiasing works on the
+            // premultiplied surface without the colour fringes of ClearType.
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
         }
         Some(Canvas { width, height, dc, dib, old, bits: bits as *mut u8, bitmap, g })
     }
@@ -259,6 +306,12 @@ impl Canvas {
             return None;
         }
         unsafe {
+            // Zero-size arcs are invalid in GDI+. Use a true rectangle for
+            // separators, progress bars and other square-cornered fills.
+            if r == 0.0 {
+                GdipAddPathRectangle(path, l, t, width, height);
+                return Some(path);
+            }
             // Four quarter arcs, clockwise from the top-left corner.
             GdipAddPathArc(path, l, t, r * 2.0, r * 2.0, 180.0, 90.0);
             GdipAddPathArc(path, right - r * 2.0, t, r * 2.0, r * 2.0, 270.0, 90.0);
@@ -287,7 +340,7 @@ impl Canvas {
         persian_font: Option<&Font>,
         color: u32,
     ) {
-        let rtl = crate::polish::is_rtl(body);
+        let rtl = is_rtl(body);
         let chosen = if crate::polish::has_persian(body) {
             persian_font.or(font)
         } else {
@@ -306,7 +359,7 @@ impl Canvas {
         persian_font: Option<&Font>,
         color: u32,
     ) {
-        let rtl = crate::polish::is_rtl(body);
+        let rtl = is_rtl(body);
         let chosen = if crate::polish::has_persian(body) {
             persian_font.or(font)
         } else {
@@ -356,6 +409,7 @@ impl Canvas {
         }
         unsafe {
             GdipSetStringFormatFlags(format, flags);
+            GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
             GdipSetStringFormatLineAlign(
                 format,
                 if top_align { StringAlignmentNear } else { StringAlignmentCenter },
@@ -422,12 +476,16 @@ impl Canvas {
     /// Hand the whole picture to Windows. The position is left alone: passing the
     /// window's current place would pin it while it is being dragged.
     pub(crate) fn present(&self, hwnd: HWND) -> bool {
+        self.present_alpha(hwnd, 255)
+    }
+
+    pub(super) fn present_alpha(&self, hwnd: HWND, opacity: u8) -> bool {
         let size = SIZE { cx: self.width, cy: self.height };
         let origin = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: opacity,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         // SAFETY: every pointer is to a local that outlives the call, and the
@@ -486,6 +544,7 @@ pub enum Align {
 pub struct Families {
     display: *mut GpFontFamily,
     text: *mut GpFontFamily,
+    semibold: Option<*mut GpFontFamily>,
     persian: Option<*mut GpFontFamily>,
     private_fonts: *mut GpFontCollection,
 }
@@ -498,13 +557,16 @@ impl Families {
         let display = first_family(&["Segoe UI", "Tahoma"])?;
         let text = first_family(&["Segoe UI", "Tahoma"])?;
         let (private_fonts, persian) = load_vazirmatn_family();
-        Some(Families { display, text, persian, private_fonts })
+        let semibold = first_family(&["Segoe UI Semibold"]);
+        Some(Families { display, text, semibold, persian, private_fonts })
     }
 
     /// A font at `px` pixels of em size, in the display or the text face.
     pub fn font(&self, px: f32, bold: bool, display: bool) -> Option<Font> {
-        let family = if display { self.display } else { self.text };
-        let style = if bold { FONT_BOLD } else { 0 };
+        let (family, style) = match (display, bold, self.semibold) {
+            (false, true, Some(face)) => (face, 0),
+            _ => (if display { self.display } else { self.text }, if bold { FONT_BOLD } else { 0 }),
+        };
         let mut raw: *mut GpFont = std::ptr::null_mut();
         if unsafe { GdipCreateFont(family, px.max(1.0), style, UnitPixel, &mut raw) } != 0 {
             return None;
@@ -538,6 +600,9 @@ impl Drop for Families {
             }
             GdipDeleteFontFamily(self.display);
             GdipDeleteFontFamily(self.text);
+            if let Some(face) = self.semibold {
+                GdipDeleteFontFamily(face);
+            }
         }
     }
 }
@@ -669,10 +734,17 @@ mod tests {
             0x00FF_FFFF,
             Align::Left,
         );
-        // Antialiased text on an empty area changes the alpha of its pixels, so the
-        // count of painted pixels must have grown.
-        let after = all.chunks_exact(4).filter(|p| p[3] > 0).count();
-        assert!(after >= painted, "text removed pixels");
+        // The entire text area is opaque already. Inspect the colour of the
+        // glyphs inside the panel, excluding its white border.
+        let white = |rgba: &[u8]| rgba.iter().all(|&channel| channel > 220);
+        assert!(all.chunks_exact(4).enumerate().any(|(i, pixel)| {
+            (12..108).contains(&(i % 120)) && (15..49).contains(&(i / 120)) && white(pixel)
+        }), "text did not paint any glyphs");
+
+        canvas.clear();
+        canvas.round(&RECT { left: 4, top: 8, right: 116, bottom: 9 }, 0.0, Some(0xffffff), None);
+        assert!(all.chunks_exact(4).filter(|p| p[3] > 0).count() >= 100,
+                "a zero-radius separator disappeared");
     }
 
     #[test]

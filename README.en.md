@@ -46,6 +46,8 @@ See [offline setup and safety limits](docs/offline-translation.md) and [verifica
 
 ## History and activity
 
+On Windows, use **Ctrl+Tab** to change pages, **Tab** to move between controls and **Enter** or **Space** to activate them. Hold **Shift** to navigate backwards. **Clear history** remains available even when saving is off and the list is empty. Select it twice to confirm, or press **Esc** to cancel.
+
 Open **History** and enable **Save history locally** to keep future dictations on this device. There is no entry count or file size cap. History shows the number of entries, the date and time of each dictation, and your retention policy. Use **Delete** to remove one entry or **Clear History** to remove all entries and saved activity totals. Turning saving back on leaves earlier session-only text off disk.
 
 **Upgrading from a previous version** preserves your retention setting. If History shows **30-day retention** and you want to keep every entry, quit Walkie, set `"history_retention_days": 0` in your configuration file, then reopen Walkie. **No automatic deletion** means entries stay until you delete them. This is the default for new configurations. The file grows as you dictate.
