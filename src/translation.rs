@@ -13,12 +13,45 @@ pub struct Profile {
     pub shortcut: String,
     pub target: String,
     pub instruction: String,
+    /// Existing profiles use their configured AI provider until explicitly changed.
+    #[serde(default)]
+    pub offline: bool,
     pub enabled: bool,
     #[serde(default = "include_in_cycle")]
     pub in_cycle: bool,
 }
 
 fn include_in_cycle() -> bool { true }
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Profile {
+    fn offline_target(&self) -> Result<&'static str, String> {
+        crate::offline::language_code(&self.target)
+            .ok_or_else(|| format!("{} needs a supported offline target language or code", self.name))
+    }
+
+    fn translate_offline(
+        &self,
+        source: &str,
+        text: &str,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, String> {
+        if stop.load(Ordering::Acquire) {
+            return Err("Translation cancelled".into());
+        }
+        let target = self.offline_target()?;
+        let source = crate::offline::language_code(source)
+            .ok_or("The speech language is unsupported for offline translation")?;
+        if crate::tiny::normalize(source) == crate::tiny::normalize(target) {
+            return Ok(text.to_owned());
+        }
+        let translated = crate::offline::translate(source, target, text, stop)?;
+        if translated.trim().is_empty() || translated.contains('\0') {
+            return Err("Offline translation returned no usable text".into());
+        }
+        Ok(translated)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Cycle, Normal, Direct(usize) }
@@ -82,7 +115,7 @@ impl Default for TranslationConfig {
             ("short", "Short & Clear", "Be brief and direct. Retain all important details and constraints."),
         ].into_iter().map(|(id, name, instruction)| Profile {
             id: id.into(), name: name.into(), shortcut: String::new(), in_cycle: true,
-            target: "English".into(), instruction: instruction.into(), enabled: true,
+            target: "English".into(), instruction: instruction.into(), enabled: true, offline: false,
         }).collect();
         Self {
             enabled: false,
@@ -110,6 +143,14 @@ pub fn compact_badge(name: &str) -> String {
 }
 
 impl TranslationConfig {
+    /// Mixed profiles remain usable when the AI provider is not configured.
+    /// AI requests still check the provider at dispatch.
+    pub fn requires_ai_provider(&self) -> bool {
+        self.enabled
+            && self.profiles.iter().any(|p| p.enabled)
+            && !self.profiles.iter().any(|p| p.enabled && p.offline)
+    }
+
     pub fn switch_hint(&self, primary: &str) -> String {
         let shortcut = self.cycle_shortcut.trim();
         if !self.enabled || !self.profiles.iter().any(|profile| profile.enabled) {
@@ -177,6 +218,10 @@ impl TranslationConfig {
     pub fn badge(&self) -> String {
         let Some(index) = self.active_index() else { return "DICT".into() };
         let profile = &self.profiles[index];
+        #[cfg(any(windows, target_os = "macos"))]
+        if profile.offline {
+            return profile.offline_target().ok().and_then(crate::tiny::normalize).unwrap_or("OFF").to_ascii_uppercase();
+        }
         match profile.id.as_str() {
             "natural" if profile.target.eq_ignore_ascii_case("English") => "EN".into(),
             "natural" => "NAT".into(),
@@ -249,6 +294,7 @@ impl TranslationConfig {
             shortcut: String::new(),
             target: "English".into(),
             instruction: "Write clearly and naturally.".into(),
+            offline: false,
             enabled: true,
             in_cycle: true,
         }
@@ -262,7 +308,7 @@ impl TranslationConfig {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn validated_bindings(&self, primary: &str) -> Result<Vec<(Chord, Mode)>, String> {
         if !self.enabled { return Ok(Vec::new()); }
-        if !(1..=60).contains(&self.timeout_secs) {
+        if self.profiles.iter().any(|p| p.enabled && !p.offline) && !(1..=60).contains(&self.timeout_secs) {
             return Err("Timeout must be 1–60 seconds".into());
         }
         let primary = Chord::parse(primary)?;
@@ -278,7 +324,12 @@ impl TranslationConfig {
             if !profile.enabled {
                 continue;
             }
-            if profile.name.trim().is_empty()
+            if profile.offline {
+                if profile.name.trim().is_empty() {
+                    return Err(format!("Profile {} needs a name", index + 1));
+                }
+                profile.offline_target()?;
+            } else if profile.name.trim().is_empty()
                 || profile.target.trim().is_empty()
                 || profile.instruction.trim().is_empty()
             {
@@ -397,6 +448,21 @@ pub fn test_profile(
     profile: &Profile,
     seconds: u64,
 ) -> Result<String, String> {
+    if profile.offline {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let started = std::time::Instant::now();
+            let (source, sample) = if crate::tiny::normalize(profile.offline_target()?) == Some("en") {
+                ("fa", "لطفاً قبل از ساعت چهار گزارش را برای سارا بفرست.")
+            } else {
+                ("en", "Please send the report to Sara before four.")
+            };
+            let text = profile.translate_offline(source, sample, &std::sync::atomic::AtomicBool::new(false))?;
+            return Ok(format!("Offline · {} ms · {}", started.elapsed().as_millis(), text.trim()));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        return Err("Offline translation is unavailable on this platform".into());
+    }
     if profile.target.trim().is_empty() || profile.instruction.trim().is_empty() || !(1..=60).contains(&seconds) {
         return Err("Enter a target language, style instructions and a timeout of 1–60 seconds.".into());
     }
@@ -416,6 +482,55 @@ pub use runtime::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    #[ignore = "requires installed English source and Persian target packs"]
+    fn offline_profile_translates_with_no_provider() {
+        assert!(crate::tiny::installed("en").0 && crate::tiny::installed("fa").1);
+        let profile = Profile {
+            offline: true,
+            target: "Persian".into(),
+            ..Profile::default()
+        };
+        let provider = crate::ai_polish::AiPolishConfig {
+            model: String::new(),
+            endpoint: String::new(),
+            ..Default::default()
+        };
+        let result = test_profile(&provider, &profile, 0).unwrap();
+        assert!(result.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)));
+        assert!(crate::ai_polish::translate_session(None, "Private", &profile, &provider, 5)
+            .unwrap_err().contains("Offline"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn mixed_cycle_keeps_legacy_profiles_and_validates_local_targets_only() {
+        let legacy: Profile = serde_json::from_str(r#"{"id":"natural","target":"English"}"#).unwrap();
+        assert!(!legacy.offline);
+        let mut settings = TranslationConfig { enabled: true, ..Default::default() };
+        settings.profiles.truncate(2);
+        assert!(settings.requires_ai_provider());
+        settings.profiles[0].offline = true;
+        assert!(!settings.requires_ai_provider());
+        settings.profiles[0].target = "Persian".into();
+        settings.profiles[0].instruction.clear();
+        let mut settings: TranslationConfig = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert!(settings.bindings("F9").is_ok());
+        assert!(settings.select(Mode::Cycle));
+        assert_eq!(settings.badge(), "FA");
+        assert!(settings.select(Mode::Cycle));
+        assert_eq!(settings.badge(), "PRO");
+        let local = &mut settings.profiles[0];
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(local.translate_offline("fa", "سلام", &stop).unwrap(), "سلام");
+        stop.store(true, Ordering::Release);
+        assert!(local.translate_offline("en", "Hello", &stop).is_err());
+        local.target = "invalid language".into();
+        assert!(test_profile(&Default::default(), local, 0).unwrap_err().contains("offline target"));
+        assert!(settings.bindings("F9").is_err());
+    }
 
     #[test]
     fn invalid_sample_is_an_error_without_contacting_a_provider() {

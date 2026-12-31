@@ -38,6 +38,9 @@ pub mod secret;
 pub mod sysinfo;
 pub mod text;
 pub mod translation;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod tiny;
+pub mod offline;
 pub mod update;
 pub mod wav;
 

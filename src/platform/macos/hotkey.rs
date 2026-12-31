@@ -98,7 +98,7 @@ pub struct Chord {
 /// Physical key-down query safe for every macOS key including `Fn` / Globe.
 /// On macOS, `CGEventSource::key_state(..., KC_FN)` returns `false` even while
 /// `Fn` is physically held; the live `MaskSecondaryFn` flag reflects it instead.
-pub(super) fn is_key_physically_down(kc: u16) -> bool {
+pub(crate) fn is_key_physically_down(kc: u16) -> bool {
     if kc == KC_FN {
         CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState)
             .contains(CGEventFlags::MaskSecondaryFn)
@@ -1164,6 +1164,12 @@ unsafe extern "C-unwind" fn tap_callback(
             return event.as_ptr();
         };
 
+        if pressed && !inner.gesture.is_active() && !is_mouse(code)
+            && crate::offline::picker::key(code)
+        {
+            inner.swallowed[code as usize] = true;
+            return std::ptr::null_mut();
+        }
         // Route Esc to cancel ONLY when capture is active (or finishing a swallowed
         // cancel Esc) AND the configured shortcut itself is not an Esc chord like Ctrl+Esc.
         if code == KC_ESCAPE
@@ -1192,18 +1198,20 @@ unsafe extern "C-unwind" fn tap_callback(
                 inner.reconcile_modifiers(code, |key| {
                     (key == KC_FN && flags.contains(CGEventFlags::MaskSecondaryFn)) || is_key_physically_down(key)
                 });
-                crate::translation::matching(|chord| {
+                let exact = |chord: &Chord| {
                     chord.code == code && chord.matches_profile(&inner.keys, &inner.mouse)
                         && (!chord.function || CGEvent::flags(Some(ev_ref)).contains(CGEventFlags::MaskSecondaryFn)
                             || is_key_physically_down(KC_FN))
                         && Chord { function: false, ..*chord }.modifiers_held()
-                })
+                };
+                crate::offline::shortcut().filter(exact).map(|chord| (chord, None))
+                    .or_else(|| crate::translation::matching(exact).map(|(chord, request)| (chord, Some(request))))
             } else { None };
-            if let Some((chord, request)) = selector {
+            if let Some((chord, event)) = selector {
                 let switch = inner.gesture.select_mode(configured.blocks(chord));
                 if switch { inner.active_chord = Some(chord); }
                 if !is_modifier(code) { inner.swallowed[code as usize] = true; }
-                (switch.then_some(Ptt::Switch(request)), !is_modifier(code))
+                (switch.then(|| event.map_or_else(crate::offline::shortcut_pressed, Ptt::Switch)), !is_modifier(code))
             } else if inner.gesture.is_awaiting_release() {
                 let wait_chord = inner.active_chord.unwrap_or(configured);
                 if !pressed && !wait_chord.any_member_except(Some(code)) {
@@ -1264,6 +1272,14 @@ unsafe extern "C-unwind" fn tap_callback(
         }
     };
 
+    if pressed && !swallow && !is_modifier(code) {
+        if is_mouse(code) {
+            let pt = CGEvent::location(Some(ev_ref));
+            crate::offline::picker::mouse_down(pt.x as i32, pt.y as i32);
+        } else {
+            crate::offline::replacement::interrupted();
+        }
+    }
     if let Some(ev) = ptt {
         let _ = shared.tx.send(ev);
     }

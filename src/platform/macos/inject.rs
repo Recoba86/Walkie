@@ -136,10 +136,12 @@ pub fn poll_secure_input(recording: bool) -> bool {
     })
 }
 
-pub struct SendCf(CFRetained<CFType>);
+#[derive(Clone)]
+pub struct SendCf(pub(crate) CFRetained<CFType>);
 unsafe impl Send for SendCf {}
 unsafe impl Sync for SendCf {}
 
+#[derive(Clone)]
 pub struct Target {
     pub translation: Option<crate::translation::Session>,
     pub pid: i32,

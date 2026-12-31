@@ -10,7 +10,8 @@ use crate::platform::macos::{inject, tray};
 #[cfg(windows)]
 use crate::platform::{inject, tray};
 use crate::ptt::{End, Utterance};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -48,7 +49,8 @@ impl TranslationConfig {
         let active = self.active_index();
         let mut entries = vec![("Dictation".into(), Switch { mode: Mode::Normal, revision }, active.is_none())];
         for (index, profile) in self.profiles.iter().enumerate().filter(|(_, profile)| profile.enabled) {
-            entries.push((format!("{} → {}", profile.name, profile.target), Switch { mode: Mode::Direct(index), revision }, active == Some(index)));
+            let engine = if profile.offline { " · Offline" } else { "" };
+            entries.push((format!("{} → {}{engine}", profile.name, profile.target), Switch { mode: Mode::Direct(index), revision }, active == Some(index)));
         }
         entries
     }
@@ -113,7 +115,11 @@ fn save_with(
     write: impl FnOnce(&Config) -> Result<(), String>,
 ) -> Result<(), String> {
     let bindings = settings.validated_bindings(&cfg.chord)?;
-    if settings.enabled {
+    if cfg.offline.enabled {
+        let candidate = Config { translation: settings.clone(), ..cfg.clone() };
+        crate::offline::validate(&candidate)?;
+    }
+    if settings.requires_ai_provider() {
         if cfg.ai_polish.model.trim().is_empty() {
             return Err("Save an AI model first".into());
         }
@@ -143,7 +149,7 @@ fn retry_allowed(
     elapsed: Duration,
 ) -> bool {
     elapsed < RETRY_WINDOW
-        && provider == &cfg.ai_polish
+        && (profile.offline || provider == &cfg.ai_polish)
         && cfg.translation.enabled
         && profile.enabled
         && cfg.translation.profiles.contains(profile)
@@ -178,6 +184,7 @@ struct Job {
     utterance: Utterance,
     profile: Profile,
     provider: AiPolishConfig,
+    stop: Arc<AtomicBool>,
     started: Instant,
     /// The source text is already in History from an earlier failed attempt.
     kept: bool,
@@ -191,8 +198,13 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    pub fn uses_ai(&self) -> bool {
+        self.pending.as_ref().or(self.retry.as_ref()).is_some_and(|job| !job.profile.offline)
+    }
+
     pub fn reset(&mut self) {
-        if self.pending.take().is_some() {
+        if let Some(job) = self.pending.take() {
+            job.stop.store(true, Ordering::Release);
             Session(self.generation).retire();
             tray::set_active(false);
         }
@@ -243,6 +255,7 @@ impl Pipeline {
             utterance,
             profile,
             provider: cfg.ai_polish.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             kept: false,
         };
@@ -315,17 +328,18 @@ impl Pipeline {
         let profile = job.profile.clone();
         let text = job.utterance.text.clone();
         let provider = job.provider.clone();
+        let source = job.utterance.lang.clone();
+        let stop = job.stop.clone();
         let seconds = cfg.translation.timeout_secs;
-        std::thread::Builder::new()
-            .name("walkie-translate".into())
+        let worker = std::thread::Builder::new().name("walkie-translate".into());
+        let worker = if profile.offline { worker.stack_size(8 * 1024 * 1024) } else { worker };
+        worker
             .spawn(move || {
-                let result = ai_polish::translate_session(
-                    Some(session),
-                    &text,
-                    &profile,
-                    &provider,
-                    seconds,
-                );
+                let result = if profile.offline {
+                    session.check().and_then(|_| profile.translate_offline(&source, &text, &stop))
+                } else {
+                    ai_polish::translate_session(Some(session), &text, &profile, &provider, seconds)
+                };
                 let _ = sender.send(Event::Translated(generation, result));
             })
             .map_err(|error| error.to_string())?;
@@ -350,7 +364,7 @@ impl Pipeline {
         if let Err(error) = session.check() {
             return Some(Err(error));
         }
-        if job.provider != cfg.ai_polish
+        if (!job.profile.offline && job.provider != cfg.ai_polish)
             || !cfg.translation.enabled
             || !cfg.translation.profiles.contains(&job.profile)
         {
@@ -517,6 +531,47 @@ mod tests {
         assert_eq!(result, Err("disk full".to_owned()));
         assert_eq!(config.translation, TranslationConfig::default());
         assert_eq!(persisted.translation, config.translation);
+    }
+
+    #[test]
+    fn profile_save_rejects_a_collision_with_the_selection_shortcut() {
+        let mut cfg = Config { chord: "F9".into(), ..Config::default() };
+        cfg.offline.enabled = true;
+        cfg.offline.shortcut = "F8".into();
+        let mut persisted = cfg.clone();
+        let mut draft = TranslationConfig { enabled: true, ..Default::default() };
+        draft.profiles[0].offline = true;
+        draft.profiles[0].shortcut = "F8".into();
+        let result = save_with(draft, &mut cfg, &mut persisted, |_| panic!("unexpected write"));
+        assert!(result.unwrap_err().contains("conflict"));
+        assert!(!cfg.translation.enabled && !persisted.translation.enabled);
+    }
+
+    #[test]
+    fn offline_profile_can_be_saved_and_retried_without_an_ai_provider() {
+        let mut cfg = Config::default();
+        cfg.ai_polish.enabled = true;
+        cfg.ai_polish.model.clear();
+        cfg.ai_polish.endpoint.clear();
+        let mut persisted = cfg.clone();
+        let mut draft = TranslationConfig { enabled: true, ..Default::default() };
+        draft.profiles[0].offline = true;
+        draft.profiles[0].instruction.clear();
+        for count in [2, 1] {
+            draft.profiles.truncate(count);
+            let result = save_with(draft.clone(), &mut cfg, &mut persisted, |candidate| {
+                assert!(candidate.translation.profiles[0].offline);
+                Err("stop before applying".into())
+            });
+            assert_eq!(result, Err("stop before applying".into()));
+        }
+        cfg.translation = draft;
+        let provider = cfg.ai_polish.clone();
+        cfg.ai_polish.model.push_str("changed");
+        let profile = cfg.translation.profiles[0].clone();
+        assert!(retry_allowed(&cfg, &profile, &provider, Duration::ZERO));
+        cfg.translation.profiles[0].offline = false;
+        assert!(!retry_allowed(&cfg, &profile, &provider, Duration::ZERO));
     }
 
     #[test]

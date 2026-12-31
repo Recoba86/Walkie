@@ -49,8 +49,8 @@ jobs:
         shell: bash
         run: tools/ci-light-deps.sh "$RUNNER_TEMP/tinyasr"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run library tests
-        run: cargo test --lib
+      - name: Run library and offline integration tests
+        run: cargo test --lib --test offline
       - name: Build the app
         run: cargo build --bin Walkie
 
@@ -71,8 +71,8 @@ jobs:
         shell: bash
         run: tools/ci-light-deps.sh "$RUNNER_TEMP/tinyasr"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run library tests
-        run: cargo test --lib
+      - name: Run library and offline integration tests
+        run: cargo test --lib --test offline
       - name: Build the app
         run: cargo build --bin Walkie
       - name: Verify minimum macOS deployment target (13.0)

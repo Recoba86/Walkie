@@ -28,6 +28,9 @@ name = "Walkie"
 path = "src/bin/walkie.rs"
 
 [dependencies]
+whatlang = "0.18"
+# Vendored from the pinned revision in src/tiny/catalog.rs without the 1.5 GB model tree.
+tinytranslate = { path = "vendor/tinytranslate" }
 tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "169abbc3984a909935e89b4b538fa70844863233" }
 # Spoken language identification. The recogniser only knows the languages of the
 # one model it has loaded, and a person does not say which language they are
@@ -54,6 +57,7 @@ serde_json = "1"
 # Unicode injection. `windows-sys` is already in the tree as cpal's Windows
 # backend, so this adds no new build: only the modules Phase 2 calls.
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.54", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -70,7 +74,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

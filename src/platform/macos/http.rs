@@ -13,6 +13,14 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use crate::langs::MAX_DOWNLOAD_BYTES;
 
 pub fn http_get(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+    http_get_cancellable(url, progress, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub(crate) fn http_get_cancellable(
+    url: &str,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err(format!("only https is fetched, not {url}"));
     }
@@ -63,6 +71,9 @@ pub fn http_get(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>
         .unwrap_or_else(Instant::now);
 
     loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Download cancelled".into());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("could not read the download: {e}"))?;

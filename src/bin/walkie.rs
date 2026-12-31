@@ -468,6 +468,8 @@ fn run() -> Result<(), String> {
             }
         };
     }
+    use walkie::offline;
+    let mut offline_work = offline::Controller::default();
     let mut translations = translation::Pipeline::default();
     let mut dictations = dictation::Queue::default();
     let mut held_translation: Option<Event> = None;
@@ -484,7 +486,9 @@ fn run() -> Result<(), String> {
     let mut queued = std::collections::VecDeque::new();
     let mut shown_day = walkie::history::calendar_wait().0;
     loop {
+        offline_work.configure(&app.cfg);
         let (day, wait) = walkie::history::calendar_wait();
+        let wait = offline_work.limit_wait(wait);
         if day != shown_day {
             shown_day = day;
             let stats = app.history.weekly_stats();
@@ -500,6 +504,8 @@ fn run() -> Result<(), String> {
         };
 
         match event {
+            Event::Offline(action) => offline_work.handle(action, &mut app.cfg, &mut app.persisted_cfg, &app.tx),
+            Event::Ptt(Ptt::Offline(id)) => offline_work.show(id, &app.cfg, &app.tx),
             // Typed after the older dictation it would otherwise overtake.
             Event::Translated(generation, result) if dictations.busy() => {
                 held_translation = Some(Event::Translated(generation, result));
@@ -567,6 +573,7 @@ fn run() -> Result<(), String> {
             }
             Event::Ptt(Ptt::BlockedSelector | Ptt::Prefix) => continue,
             Event::Ptt(Ptt::Down) => {
+                offline_work.cancel_selection();
                 if translations.busy() { if let Some(strip) = overlay.as_ref() { strip.hide(); } }
                 translations.reset();
                 let selected = app.cfg.translation.recording();
@@ -622,6 +629,7 @@ fn run() -> Result<(), String> {
                                 return ptt::Signal::Cancel;
                             }
                             Ok(Event::Ptt(Ptt::Down)) => {}
+                            Ok(Event::Ptt(Ptt::Offline(id))) => { offline::discard_shortcut(id); }
                             Ok(Event::Cmd(Cmd::Quit)) => {
                                 quit_requested = true;
                                 return ptt::Signal::Cancel;
@@ -908,6 +916,7 @@ fn run() -> Result<(), String> {
                 publish_app(&pools, &app, status, &detail, detector.is_some());
             }
             Event::Cmd(cmd) => match cmd {
+                Cmd::OpenOffline => offline_work.settings(&app.cfg, &app.tx),
                 Cmd::RetryTranslation => {
                     match translations.retry(&app.cfg, &app.tx) {
                         Ok(()) => {
@@ -1012,7 +1021,7 @@ fn run() -> Result<(), String> {
                         }
                     };
                     let saved = parsed.describe().to_lowercase();
-                    if parsed != app.chord && let Err(error) = app.cfg.translation.bindings(&saved) {
+                    if parsed != app.chord && let Err(error) = app.cfg.translation.bindings(&saved).and_then(|_| offline::check_primary(&app.cfg, &saved)) {
                         tell(&error, true);
                         continue;
                     }
@@ -1203,6 +1212,7 @@ fn run() -> Result<(), String> {
                     let parsed = match Chord::parse(&next_chord).and_then(|parsed| {
                         if parsed != app.chord {
                             app.cfg.translation.bindings(&next_chord)?;
+                            offline::check_primary(&app.cfg, &next_chord)?;
                         }
                         Ok(parsed)
                     }) {
@@ -1260,8 +1270,10 @@ fn run() -> Result<(), String> {
                         continue;
                     }
                     app.cfg.ai_polish = app.persisted_cfg.ai_polish.clone();
-                    if translations.busy() && let Some(strip) = overlay.as_ref() { strip.hide(); }
-                    translations.reset();
+                    if translations.uses_ai() {
+                        if translations.busy() && let Some(strip) = overlay.as_ref() { strip.hide(); }
+                        translations.reset();
+                    }
                     app.ai_test_status = Some(String::from("Saved"));
                     publish_app(&pools, &app, "Ready", "AI Polish settings saved", detector.is_some());
                 }

@@ -826,15 +826,19 @@ fn apply_transition(
             }
         }
     }
-    if pressed && !was_down && let Some((chord, request)) = crate::translation::matching(|chord| {
+    let exact = |chord: &Chord| {
         chord.vk == vk && chord.matches_profile(&local.down)
             && !(chord.ctrl && chord.alt && local.down[VK_RMENU as usize] && local.down[VK_LCONTROL as usize])
-    }) && reconcile_modifiers(chord, vk, &mut local.down, &phys_down) {
+    };
+    if pressed && !was_down && let Some((chord, event)) = crate::offline::shortcut()
+        .filter(exact).map(|chord| (chord, None))
+        .or_else(|| crate::translation::matching(exact).map(|(chord, request)| (chord, Some(request))))
+        && reconcile_modifiers(chord, vk, &mut local.down, &phys_down) {
         local.menu_mask |= needs_menu_mask(chord);
         if !local.gesture.select_mode(configured.blocks(chord)) { return Some(Ptt::BlockedSelector); }
         local.active_chord = Some(chord);
         armed.store(false, Ordering::Release);
-        return Some(Ptt::Switch(request));
+        return Some(event.map_or_else(crate::offline::shortcut_pressed, Ptt::Switch));
     }
     if local.gesture.is_awaiting_release() {
         let active = local.active_chord.unwrap_or(configured);
@@ -903,7 +907,7 @@ fn keyboard_transition(
         return (None, true);
     }
     let event = apply_transition(local, configured, armed, vk, pressed, phys_down);
-    if pressed && event.is_some() && (vk == configured.vk || matches!(event, Some(Ptt::Switch(_) | Ptt::BlockedSelector))) && !is_modifier(vk) {
+    if pressed && event.is_some() && (vk == configured.vk || matches!(event, Some(Ptt::Switch(_) | Ptt::Offline(_) | Ptt::BlockedSelector))) && !is_modifier(vk) {
         local.swallowed[vk as usize] = true;
         return (event, true);
     }
@@ -924,7 +928,7 @@ fn mouse_should_swallow(
     transition_event: Option<Ptt>,
 ) -> bool {
     if pressed {
-        if transition_event.is_some() && (configured.vk == vk || matches!(transition_event, Some(Ptt::Switch(_) | Ptt::BlockedSelector))) {
+        if transition_event.is_some() && (configured.vk == vk || matches!(transition_event, Some(Ptt::Switch(_) | Ptt::Offline(_) | Ptt::BlockedSelector))) {
             local.swallowed[vk as usize] = true;
             return true;
         }
@@ -973,6 +977,10 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let (ptt, swallow) = LOCAL.with(|cell| {
             let mut local = cell.borrow_mut();
             sync_local(&mut local, state, is_physically_down);
+            if pressed && !local.gesture.is_active() && crate::offline::picker::key(vk) {
+                local.swallowed[vk as usize] = true;
+                return (None, true);
+            }
             if vk == VK_ESCAPE
                 && (local.gesture.is_swallowing_escape()
                     || (local.gesture.is_active() && configured.vk != VK_ESCAPE))
@@ -1001,6 +1009,9 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 outcome
             }
         });
+        if pressed && !swallow && !is_modifier(vk) {
+            crate::offline::replacement::interrupted();
+        }
         if let Some(ptt) = ptt {
             let _ = state.tx.send(ptt);
         }
@@ -1080,6 +1091,9 @@ unsafe extern "system" fn mouse_callback(code: i32, wparam: WPARAM, lparam: LPAR
         wake_for_menu_mask(&local);
         (ptt, swallow)
     });
+    if pressed && !swallow {
+        crate::offline::picker::mouse_down(mouse.pt.x, mouse.pt.y);
+    }
     if let Some(ptt) = ptt {
         let _ = state.tx.send(ptt);
     }

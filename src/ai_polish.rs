@@ -759,6 +759,9 @@ pub fn translate_session(
     cfg: &AiPolishConfig,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    if profile.offline {
+        return Err("Offline translation cannot use an AI provider".into());
+    }
     if input.trim().is_empty() || cfg.model.trim().is_empty() || profile.target.trim().is_empty() {
         return Err("Translation requires a transcript, model and target language".into());
     }

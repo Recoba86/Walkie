@@ -17,6 +17,8 @@ use crate::polish::{AppCategory, SnippetRule, StyleMap, VocabRule, WritingStyle}
 pub enum Ptt {
     /// Shortcut pressed: start a new recording session.
     Down,
+    /// Hook generation shared by both taps until Escape or dispatch.
+    Offline(u64),
     Prefix,
     Switch(crate::translation::Switch),
     BlockedSelector,
@@ -83,6 +85,7 @@ pub fn shortcut_changed(loaded: &mut Option<String>, saved: &str) -> bool {
 /// Something the user asked for in the window, the tray menu or the settings dialog.
 #[derive(Clone, Debug)]
 pub enum Cmd {
+    OpenOffline,
     OpenTranslations,
     SaveTranslations(u64, crate::translation::TranslationConfig),
     RetryTranslation,
@@ -210,6 +213,8 @@ pub struct View {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    #[cfg(any(windows, target_os = "macos"))]
+    Offline(crate::offline::Action),
     SelectProfile(crate::translation::Switch),
     Ptt(Ptt),
     Cmd(Cmd),

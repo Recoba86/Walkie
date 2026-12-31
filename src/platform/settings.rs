@@ -162,7 +162,7 @@ struct DrawItemStruct {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Palette {
+pub(crate) struct Palette {
     dark: bool,
     canvas: u32,
     surface: u32,
@@ -206,7 +206,7 @@ fn resolve_dark(theme: ThemeMode) -> bool {
     }
 }
 
-fn palette(dark: bool) -> Palette {
+pub(crate) fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             dark: true,
@@ -267,7 +267,7 @@ fn ensure_gdiplus() -> bool {
 }
 
 /// Apply Windows 11 immersive dark mode & matching titlebar caption color via `dwmapi.dll`.
-unsafe fn apply_dwm_frame(hwnd: HWND, p: Palette) {
+pub(crate) unsafe fn apply_dwm_frame(hwnd: HWND, p: Palette) {
     type DwmSetAttr = unsafe extern "system" fn(
         HWND,
         u32,
@@ -1576,9 +1576,67 @@ unsafe fn draw_owner_button(m: &Model, dis: &DrawItemStruct) {
         return;
     }
 
-    let is_primary = id == ID_OK;
-    let (fill, border, text_col) = if is_primary {
-        (if pressed { p.accent_press } else { p.accent_fill }, None, p.on_accent)
+    unsafe { draw_action(dis, p, dpi, id == ID_OK, m.bold_font as *mut core::ffi::c_void) };
+}
+
+pub(crate) unsafe fn offline_control(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, p: Palette) -> LRESULT {
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DC_BRUSH, SetDCBrushColor};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_GETFONT};
+    unsafe {
+        let hdc = w as HDC;
+        let inset = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+        let id = if matches!(msg, WM_ERASEBKGND|WM_DRAWITEM) { -1 } else { windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(l as HWND) };
+        let background = match id {
+            _ if inset => p.surface_inset,
+            -1|18|21|25 => p.canvas,
+            _=>p.surface,
+        };
+        let brush = GetStockObject(DC_BRUSH);
+        if msg == WM_DRAWITEM && l != 0 {
+            let item = &*(l as *const DrawItemStruct);
+            let fill = if matches!(item.ctl_id,2|17){p.canvas}else{p.surface};
+            SetDCBrushColor(item.hdc, fill);
+            FillRect(item.hdc, &item.rc_item, brush);
+            let font = SendMessageW(item.hwnd_item, WM_GETFONT, 0, 0);
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+            draw_action(item, p, dpi as i32, item.ctl_id == ID_OK as u32, font as *mut _);
+            return 1;
+        }
+        SetDCBrushColor(hdc, background);
+        if msg == WM_ERASEBKGND {
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            FillRect(hdc, &r, brush);
+            let scale=windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32/96.;
+            for (top,height) in [(94.,136.), (245.,224.)] {
+                gdip_round_rect(hdc,24.*scale,top*scale,560.*scale,height*scale,14.*scale,Some(p.surface),Some((p.hairline,scale)));
+            }
+            gdip_round_rect(hdc,42.*scale,147.*scale,226.*scale,32.*scale,8.*scale,Some(p.surface_inset),Some((p.hairline,scale)));
+            return 1;
+        }
+        let text=match id {
+            18|20|26|30|31=>p.text_secondary,
+            24=>p.accent_text,
+            _=>p.text_primary,
+        };
+        SetTextColor(hdc,text);
+        SetBkColor(hdc, background);
+        brush as LRESULT
+    }
+}
+
+unsafe fn draw_action(dis: &DrawItemStruct, p: Palette, dpi: i32, is_primary: bool, font: *mut core::ffi::c_void) {
+    let rc = dis.rc_item;
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    let pressed = (dis.item_state & ODS_SELECTED) != 0;
+    let focused = (dis.item_state & ODS_FOCUS) != 0;
+    let disabled = dis.item_state & 4 != 0;
+    let (fill, border, text_col) = if disabled {
+        (p.surface_inset, None, p.text_tertiary)
+    } else if is_primary {
+        let ring = focused.then_some((p.text_primary, px(2, dpi) as f32));
+        (if pressed { p.accent_press } else { p.accent_fill }, ring, p.on_accent)
     } else {
         (
             if pressed { p.surface_press } else { p.surface_inset },
@@ -1601,13 +1659,14 @@ unsafe fn draw_owner_button(m: &Model, dis: &DrawItemStruct) {
 
     let label = unsafe { read_edit_text(dis.hwnd_item) };
     let mut tr = rc;
-    let old = unsafe { SelectObject(dis.hdc, m.bold_font as *mut core::ffi::c_void) };
+    let old = unsafe { SelectObject(dis.hdc, font) };
     unsafe {
         SetBkMode(dis.hdc, TRANSPARENT as i32);
         SetTextColor(dis.hdc, text_col);
         let mut wl = wide(&label);
         // 0x01 = DT_CENTER
-        DrawTextW(dis.hdc, wl.as_mut_ptr(), -1, &mut tr, 0x01 | DT_VCENTER | DT_SINGLELINE);
+        let hide = if dis.item_state & 0x100 != 0 { 0x0010_0000 } else { 0 }; // ODS_NOACCEL / DT_HIDEPREFIX
+        DrawTextW(dis.hdc, wl.as_mut_ptr(), -1, &mut tr, 0x01 | DT_VCENTER | DT_SINGLELINE | hide);
         SelectObject(dis.hdc, old);
     }
 }
@@ -1976,7 +2035,7 @@ unsafe fn submit(hwnd: HWND, raw: *mut Model) {
                 let (ai_cfg, ai_key, clear_key) = unsafe { read_ai_from_dialog(m) };
                 let saved = m.base.ai_polish.clone().unwrap_or_default();
                 let new_key = !ai_key.trim().is_empty();
-                if endpoint_must_be_valid(&saved, m.base.translation.enabled, &ai_cfg, new_key, clear_key) {
+                if endpoint_must_be_valid(&saved, m.base.translation.requires_ai_provider(), &ai_cfg, new_key, clear_key) {
                     unsafe { check_ai_then_save(hwnd, m, ai_cfg) };
                     return;
                 }
@@ -2111,6 +2170,18 @@ pub unsafe fn finish_chord_capture(owner: HWND) -> Option<Captured> {
 /// Cancel the capture `owner` started, if it is still active, without a result.
 pub unsafe fn cancel_chord_capture(owner: HWND) {
     let _ = unsafe { finish_chord_capture(owner) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_record_shortcut(hwnd: HWND) -> bool {
+    let mut cap = lock_capture();
+    if cap.hwnd != hwnd as isize { return false; }
+    cap.on_key(VK_CONTROL,true);
+    cap.on_key(VK_SHIFT,true);
+    let (notify,_) = cap.on_key(0x78,true); // F9
+    assert!(notify);
+    unsafe { PostMessageW(hwnd,cap.notify_msg,0,0); }
+    true
 }
 
 unsafe fn begin_capture(raw: *mut Model) {

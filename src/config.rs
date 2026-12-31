@@ -147,6 +147,7 @@ pub struct Config {
     pub styles: StyleMap,
     /// Strictly opt-in AI polish configuration (default OFF; env var key only).
     pub ai_polish: AiPolishConfig,
+    pub offline: crate::offline::Preferences,
     pub translation: crate::translation::TranslationConfig,
     /// Opt-in local disk history (`history.json` in non-roaming local app data).
     /// Defaults to `false` so upgrading users never silently persist transcripts.
@@ -194,6 +195,7 @@ impl Default for Config {
             snippets: Vec::new(),
             styles: StyleMap::default(),
             ai_polish: AiPolishConfig::default(),
+            offline: Default::default(),
             translation: Default::default(),
             history_enabled: false,
             store_raw_text: false,
@@ -456,7 +458,7 @@ fn save_ai_with(
 ) -> Result<(), String> {
     next.timeout_secs = next.effective_timeout_secs();
     let key = key.map(str::trim).filter(|key| !key.is_empty());
-    if current.translation.enabled && next.model.trim().is_empty() {
+    if current.translation.requires_ai_provider() && next.model.trim().is_empty() {
         return Err("Translation needs a model".into());
     }
     // Validating resolves the host, so it is only done for something new: turning
@@ -572,6 +574,19 @@ mod tests {
         set_unread_aside(&path).unwrap();
         assert_eq!(fs::read(dir.join("config.unread.json")).unwrap(), b"good");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn offline_profiles_allow_removing_an_unused_ai_model() {
+        let mut cfg = Config::default();
+        cfg.translation.enabled = true;
+        let mut next = cfg.ai_polish.clone();
+        next.enabled = false;
+        next.model.clear();
+        assert!(save_ai_with(&mut cfg, next.clone(), None, false, |_| Ok(()), |_, _, _| Ok(())).is_err());
+        cfg.translation.profiles[0].offline = true;
+        save_ai_with(&mut cfg, next, None, false, |_| Ok(()), |_, _, _| Ok(())).unwrap();
+        assert!(cfg.ai_polish.model.is_empty());
     }
 
     #[test]

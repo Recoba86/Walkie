@@ -32,6 +32,18 @@
   <img src="assets/readme/features.svg" alt="Walkie key features" width="100%" />
 </p>
 
+## Offline Translation
+
+**Translate as you dictate.** Open **AI & Translate → Translation**, enable profile switching, choose a profile and set its engine to **Offline**. Enter a target such as Persian or `fa`, include it in the cycle and save. Press **Ctrl+Alt+B** on Windows or **Fn+B** on Mac to select it, then dictate normally. Walkie inserts only the translated result. Offline profiles can share the cycle with AI profiles and work without an AI model or key.
+
+**Translate a selection.** In **Settings → Offline Translation**, enable the optional shortcut, record a different one if desired, and save. Select text in an app and press **Ctrl+Alt+T** on Windows or **Ctrl+Option+T** on Mac. Tap the last key twice within 350 ms to search for another target. Use **Enter** to choose or **Esc** to cancel. Search for **Change source** to correct language detection.
+
+Walkie replaces a verified editable selection. For read-only or changed selections, the result appears with **Copy translation** for 30 seconds. Only choosing Copy changes the clipboard. Apps must expose selected text through their native accessibility or text controls.
+
+[**tinytranslate**](https://github.com/dkaraush/tinytranslate) runs on your device with no API key. The engine supports 82 languages and 6,642 directions. Dictation sources depend on installed speech packs. Regional targets share their base pack. The first translation downloads missing model components from GitHub. No text or audio is sent for translation. For travel, choose **From** and **To** in settings and click **Download** for each direction you need. **Set default** moves a target to the top of your favorites. Without favorites, Walkie uses the last target or English. **Remove** deletes both directions for that language. The shared core stays until the last pack is removed.
+
+See [offline setup and safety limits](docs/offline-translation.md) and [verification steps](docs/offline-qa.md).
+
 ## History and activity
 
 Open **History** and enable **Save history locally** to keep future dictations on this device. There is no entry count or file size cap. History shows the number of entries, the date and time of each dictation, and your retention policy. Use **Delete** to remove one entry or **Clear History** to remove all entries and saved activity totals. Turning saving back on leaves earlier session-only text off disk.
@@ -75,7 +87,7 @@ Strictly **off by default**. Walkie's offline `Clean` engine already fixes Persi
 
 - **Provider &amp; Polish (`AI & Translate → Provider & Polish`):** Configure any OpenAI-compatible HTTPS Base URL or local Ollama, set a custom Polish `Timeout (1–60 s)`, and verify with **Test Connection**. API keys are scoped per provider/destination outside `config.json` (a `0600` file on macOS, Credential Manager on Windows). When AI Polish is active, the model handles English tech terms directly (built-in packs stay offline / fallback).
 - **AI Activity &amp; Latency (`AI & Translate → Activity`):** Track average latency, success rate, timeouts/errors, smart Polish timeout suggestions, and the last 100 AI requests (metadata only — no spoken text or API keys stored).
-- **Live Translation (`AI & Translate → Translation`):** Independent from ordinary polish. Enable profile switching and click **Save Profiles**, then press `Fn+B` (macOS) or `Ctrl+Alt+B` (Windows) to cycle `DICT`, `EN`, `PRO`, `DEV`, `AI`, `S`, or custom profiles (`C1`). Release, then hold your normal dictation key (`Fn`) — only text is sent (never audio), and only the translated output is typed.
+- **Live Translation (`AI & Translate → Translation`):** Independent from ordinary polish. Enable profile switching and click **Save Profiles**, then press `Fn+B` (macOS) or `Ctrl+Alt+B` (Windows) to cycle `DICT`, `EN`, `PRO`, `DEV`, `AI`, `S`, or custom profiles (`C1`). Release, then hold your normal dictation key (`Fn`) — AI profiles send text to your provider. Offline profiles translate locally. Both type only the result.
 - **Safety &amp; Recovery:** `Esc` cancels insertion, even while the AI answer is still on its way; protected/password fields never send or save history (on Windows only standard Win32 password fields are recognised, not those inside browsers and Electron apps); and provider errors can be retried within 60 s via **Retry Translation** or copied from **History**.
 
 </details>

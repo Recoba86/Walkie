@@ -919,7 +919,7 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn gunzip_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn gunzip_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Vec<u8>, String> {
     let cap = bytes.len().saturating_mul(4).min(16 * 1024 * 1024);
     let mut out = Vec::with_capacity(cap);
     flate2::read::GzDecoder::new(bytes)
@@ -1143,8 +1143,16 @@ pub fn git_blob_sha1_hex(data: &[u8]) -> String {
 // HTTPS transport (Windows WinHTTP / macOS ureq native-tls)
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
 fn http_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+    http_get_cancellable(url, &mut progress, &std::sync::atomic::AtomicBool::new(false))
+}
+
+#[cfg(windows)]
+pub(crate) fn http_get_cancellable(
+    url: &str,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
@@ -1254,6 +1262,9 @@ fn http_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, St
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
     loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Download cancelled".into());
+        }
         let mut available: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
             return Err(String::from("the connection dropped while downloading"));
@@ -1302,14 +1313,18 @@ fn http_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, St
 }
 
 #[cfg(not(windows))]
-fn http_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+pub(crate) fn http_get_cancellable(
+    url: &str,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, String> {
     #[cfg(target_os = "macos")]
     {
-        return crate::platform::http_get(url, &mut progress);
+        crate::platform::macos::http::http_get_cancellable(url, progress, cancel)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (url, &mut progress);
+        let _ = (url, progress, cancel);
         Err(String::from("downloads are supported on Windows and macOS"))
     }
 }

@@ -188,7 +188,7 @@ pub fn restore_retry_target(target: &Target) {
     }
 }
 
-fn any_modifier_down() -> bool {
+pub(crate) fn any_modifier_down() -> bool {
     MODIFIER_VKS
         .iter()
         .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0)
@@ -350,7 +350,7 @@ fn batch_utf16(units: &[u16], max_batch: usize) -> Vec<&[u16]> {
     out
 }
 
-fn unit(value: u16, keyup: bool) -> INPUT {
+pub(crate) fn unit(value: u16, keyup: bool) -> INPUT {
     let mut flags = KEYEVENTF_UNICODE;
     if keyup {
         flags |= KEYEVENTF_KEYUP;

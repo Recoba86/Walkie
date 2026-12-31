@@ -918,6 +918,7 @@ enum ButtonKind {
 
 #[derive(Clone, Copy)]
 enum PillAction {
+    OpenOffline,
     OpenSettings,
     RecheckPermissions,
     CopyLast,
@@ -1141,6 +1142,7 @@ enum SegAction {
     QuickStyle,
     SmartSubtab,
     AiSubtab,
+    ProfileEngine,
     CategoryStyle(usize),
     HistoryFilter,
 }
@@ -1150,6 +1152,7 @@ fn seg_action_label(action: SegAction) -> &'static str {
         SegAction::QuickStyle => "Writing style",
         SegAction::SmartSubtab => "Smart Text section",
         SegAction::AiSubtab => "AI & Translate section",
+        SegAction::ProfileEngine => "Translation engine",
         SegAction::CategoryStyle(idx) => AppCategory::ALL.get(idx).map_or("Writing style", |c| c.short_label()),
         SegAction::HistoryFilter => "History filter",
     }
@@ -2247,7 +2250,7 @@ define_class!(
                 if let Some(state) = cell.borrow().as_ref() {
                     read_profile_form(state);
                     show_profile_index(state, idx);
-                    set_prof_status(state, "Test Sample uses the saved provider. Nothing is pasted or saved to history.", None);
+                    set_prof_status(state, "Test Sample uses the selected engine. Nothing is pasted or saved to history.", None);
                 }
             });
         }
@@ -2339,6 +2342,7 @@ fn dispatch_pill_action(action: PillAction) {
         let Some(s) = guard.as_ref() else { return };
         let tx = &s.target.ivars().tx;
         match action {
+            PillAction::OpenOffline => { let _ = tx.send(Event::Cmd(Cmd::OpenOffline)); }
             PillAction::OpenSettings => {
                 s.target.ivars().tab.set(TAB_SETTINGS);
                 apply_tab(s, TAB_SETTINGS);
@@ -2618,6 +2622,13 @@ fn dispatch_seg_action(action: SegAction, idx: usize) {
             SegAction::AiSubtab => {
                 s.target.ivars().ai_subtab.set(idx);
                 apply_ai_subtab(s, idx);
+            }
+            SegAction::ProfileEngine => {
+                s.target.invalidate_sample();
+                s.target.ivars().prof_dirty.set(true);
+                read_profile_form(s);
+                set_profile_engine(s, idx == 1);
+                set_prof_status(s, "Unsaved changes — click Save Profiles to apply.", None);
             }
             SegAction::CategoryStyle(cat_idx) => {
                 if let Some(&category) = AppCategory::ALL.get(cat_idx) {
@@ -2934,6 +2945,10 @@ struct HomeState {
     prof_target_field: Retained<NSTextField>,
     prof_shortcut_field: Retained<NSTextField>,
     prof_record_direct_btn: Retained<PillButtonView>,
+    prof_engine: Retained<SegmentedPillView>,
+    prof_timeout_lbl: Retained<NSTextField>,
+    prof_instr_lbl: Retained<NSTextField>,
+    prof_offline_hint: Retained<NSTextField>,
     prof_instr_field: Retained<NSTextField>,
     prof_status_lbl: Retained<NSTextField>,
 
@@ -3969,7 +3984,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         sp_ai_polish.addSubview(&make_label(
             mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw, 18.0)),
-            "Connect one AI provider for both Polish and Translation. Polish fixes punctuation, tone & English tech terms in your spoken language (DICT).",
+            "AI Polish and AI profiles share a provider. Offline profiles use tinytranslate and need no API key.",
             12.0,
             0.0,
             &muted,
@@ -4215,7 +4230,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         let priv_lbl = make_label(
             mtm,
             NSRect::new(NSPoint::new(16.0, 134.0), NSSize::new(pw - 32.0, 44.0)),
-            "Polish and Translation share this saved provider, with separate switches and timeouts. Only text is sent; your API key stays in an owner-only file outside config.json. Secure Event Input blocks sending.",
+            "Polish and AI profiles share this provider, with separate switches and timeouts. Only text is sent; your API key stays in an owner-only file outside config.json. Secure Event Input blocks sending.",
             11.5,
             0.0,
             &muted,
@@ -4229,7 +4244,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         let prof_intro_lbl = make_label(
             mtm,
             NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(pw - 278.0, 30.0)),
-            "Translate & rewrite speech into a target language or style (uses your saved AI provider). Press Fn+B to switch profiles, then hold Fn to speak.",
+            "Choose AI or Offline for each profile. Translation happens before typing.",
             11.5,
             0.0,
             &muted,
@@ -4310,14 +4325,15 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         prof_top.addSubview(&prof_cycle_field);
         prof_top.addSubview(&prof_record_cycle_btn);
 
-        prof_top.addSubview(&make_label(
+        let prof_timeout_lbl = make_label(
             mtm,
             NSRect::new(NSPoint::new(342.0, 75.0), NSSize::new(76.0, 18.0)),
             "Timeout (s)",
             12.5,
             0.25,
             &primary,
-        ));
+        );
+        prof_top.addSubview(&prof_timeout_lbl);
         let prof_timeout_field = NSTextField::initWithFrame(
             mtm.alloc(),
             NSRect::new(NSPoint::new(420.0, 71.0), NSSize::new(54.0, 26.0)),
@@ -4578,14 +4594,42 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         prof_edit.addSubview(&make_label(
             mtm,
             NSRect::new(NSPoint::new(16.0, 182.0), NSSize::new(116.0, 18.0)),
-            "Instruction",
+            "Engine",
             12.5,
             0.25,
             &primary,
         ));
+        let prof_engine = SegmentedPillView::new(
+            mtm,
+            NSRect::new(NSPoint::new(136.0, 178.0), NSSize::new(pr_w - 152.0, 26.0)),
+            vec!["AI", "Offline · tinytranslate"],
+            0,
+            SegAction::ProfileEngine,
+        );
+        prof_edit.addSubview(&prof_engine);
+        let prof_offline_hint = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(136.0, 212.0), NSSize::new(pr_w - 152.0, 72.0)),
+            "Enter a language name or code, such as Persian or fa. Missing packs download on first use. Manage packs in Settings → Offline Translation.",
+            12.0,
+            0.0,
+            &muted,
+        );
+        prof_offline_hint.setMaximumNumberOfLines(4);
+        prof_offline_hint.setHidden(true);
+        prof_edit.addSubview(&prof_offline_hint);
+        let prof_instr_lbl = make_label(
+            mtm,
+            NSRect::new(NSPoint::new(16.0, 216.0), NSSize::new(116.0, 18.0)),
+            "Instruction",
+            12.5,
+            0.25,
+            &primary,
+        );
+        prof_edit.addSubview(&prof_instr_lbl);
         let prof_instr_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(136.0, 178.0), NSSize::new(pr_w - 152.0, 102.0)),
+            NSRect::new(NSPoint::new(136.0, 212.0), NSSize::new(pr_w - 152.0, 72.0)),
         );
         prof_instr_field.setMaximumNumberOfLines(5);
         for field in [&prof_cycle_field, &prof_timeout_field, &prof_name_field,
@@ -4597,7 +4641,7 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
         let prof_status_lbl = make_label(
             mtm,
             NSRect::new(NSPoint::new(16.0, 304.0), NSSize::new(pr_w - 32.0, 68.0)),
-            "Test Sample sends one sample sentence to your saved provider. Nothing is pasted or saved to history.",
+            "Test Sample uses the selected engine. Nothing is pasted or saved to history.",
             11.5,
             0.0,
             &muted,
@@ -4838,6 +4882,13 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             &primary,
         ));
 
+        p_set.addSubview(&PillButtonView::new(
+            mtm,
+            NSRect::new(NSPoint::new(pw - 192.0, 0.0), NSSize::new(192.0, 30.0)),
+            "Offline Translation…",
+            ButtonKind::Quiet,
+            PillAction::OpenOffline,
+        ));
         let set_scroll = make_scroll(
             mtm,
             NSRect::new(NSPoint::new(0.0, 36.0), NSSize::new(pw, ph - 36.0)),
@@ -5323,6 +5374,10 @@ fn ensure_window(mtm: MainThreadMarker, tx: Sender<Event>) {
             prof_target_field,
             prof_shortcut_field,
             prof_record_direct_btn,
+            prof_engine,
+            prof_timeout_lbl,
+            prof_instr_lbl,
+            prof_offline_hint,
             prof_instr_field,
             prof_status_lbl,
             lang_mode_pop,
@@ -5606,6 +5661,7 @@ fn read_profile_form(state: &HomeState) {
     cfg.timeout_secs = state.prof_timeout_field.stringValue().to_string().trim().parse().unwrap_or(0);
     let idx = state.target.ivars().prof_index.get().min(cfg.profiles.len().saturating_sub(1));
     if let Some(profile) = cfg.profiles.get_mut(idx) {
+        profile.offline = state.prof_engine.ivars().selected.get() == 1;
         profile.enabled = state.prof_active_sw.is_on();
         profile.in_cycle = state.prof_in_cycle_sw.is_on();
         profile.name = state.prof_name_field.stringValue().to_string().trim().to_owned();
@@ -5643,6 +5699,16 @@ fn update_prof_badge_and_list(state: &HomeState) {
     state.prof_reset_btn.set_title(cfg.reset_label(idx));
 }
 
+fn set_profile_engine(state: &HomeState, offline: bool) {
+    state.prof_engine.set_selected(usize::from(offline));
+    state.prof_instr_lbl.setHidden(offline);
+    state.prof_instr_field.setHidden(offline);
+    state.prof_offline_hint.setHidden(!offline);
+    state.prof_timeout_lbl.setHidden(offline);
+    state.prof_timeout_field.setHidden(offline);
+    state.prof_provider_lbl.setHidden(offline);
+}
+
 fn show_profile_index(state: &HomeState, index: usize) {
     state.target.invalidate_sample();
     cancel_active_capture(state);
@@ -5657,6 +5723,7 @@ fn show_profile_index(state: &HomeState, index: usize) {
     };
     state.target.ivars().prof_index.set(clamped);
     update_prof_badge_and_list(state);
+    set_profile_engine(state, profile.offline);
     state.prof_active_sw.set_on(profile.enabled);
     state.prof_in_cycle_sw.set_on(profile.in_cycle);
     state.prof_name_field.setStringValue(&NSString::from_str(&profile.name));
@@ -5672,7 +5739,7 @@ fn sync_profiles_from_view(state: &HomeState, v: &View) {
     )));
     let hint = v.translation.switch_hint(&v.chord);
     state.prof_intro_lbl.setStringValue(&NSString::from_str(&format!(
-        "Translate speech into another language or style using your saved provider. {hint}"
+        "Choose AI or Offline for each profile. Translation happens before typing. {hint}"
     )));
     state.prof_guide_tip.setStringValue(&NSString::from_str(&hint));
 
@@ -5998,7 +6065,10 @@ fn apply_view(mtm: MainThreadMarker, state: &HomeState, v: &View) {
     state.styles_ai_summary.setStringValue(&NSString::from_str(&styles_ai_txt));
 
     // AI Polish page
-    if v.ai_polish.enabled || v.translation_enabled {
+    let active = v.translation.active_index().and_then(|i| v.translation.profiles.get(i));
+    if v.translation_enabled && active.is_some_and(|profile| profile.offline) {
+        state.ai_status_badge.update("Offline · tinytranslate".into(), BadgeTone::Ready);
+    } else if v.ai_polish.enabled || (v.translation_enabled && active.is_some()) {
         let mode_lbl = match v.ai_polish.provider {
             AiProvider::OpenAiCompat => "Active · Custom API",
             AiProvider::Ollama => "Active · Local Server",

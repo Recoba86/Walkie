@@ -352,6 +352,12 @@ fn lock_view() -> MutexGuard<'static, View> {
     }
 }
 
+/// Sample once per recording, outside the meter and transcript redraw loops.
+pub(crate) fn recording_dark() -> bool {
+    let theme = view_slot().try_lock().map(|view| view.theme).unwrap_or_default();
+    resolve_dark(theme)
+}
+
 pub fn update(change: impl FnOnce(&mut View)) {
     let mut view = lock_view();
     change(&mut view);
@@ -534,6 +540,7 @@ enum Zone {
     OpenSettingsDlg,
     ActivityDay(usize),
     QuickStyle(usize),
+    OpenOffline,
     OpenAiTab,
     OpenHistoryTab,
     CopyRecent(usize),
@@ -572,6 +579,7 @@ enum Zone {
     ProfMoveDown,
     ProfAdd,
     ProfReset,
+    ProfEngine(usize),
     ProfActive,
     ProfInCycle,
     ProfRecordCycle,
@@ -998,7 +1006,11 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                 out.push((Zone::ProfRemember, rect(dpi, x0 + pw - 58, c1 + 34, x0 + pw - 16, c1 + 56)));
                 out.push((Zone::Edit(EditField::ProfCycle), rect(dpi, x0 + 124, c1 + 70, x0 + 252, c1 + 96)));
                 out.push((Zone::ProfRecordCycle, rect(dpi, x0 + 258, c1 + 70, x0 + 338, c1 + 96)));
-                out.push((Zone::ProfCycleTimeout, rect(dpi, x0 + 414, c1 + 70, x0 + 494, c1 + 96)));
+                let cfg = m.prof_draft.as_ref().unwrap_or(&view.translation);
+                let offline = cfg.profiles.get(m.prof_index).is_some_and(|profile| profile.offline);
+                if !offline {
+                    out.push((Zone::ProfCycleTimeout, rect(dpi, x0 + 414, c1 + 70, x0 + 494, c1 + 96)));
+                }
                 let lw = 348;
                 let rx = x0 + lw + 14;
                 let rw = pw - lw - 14;
@@ -1017,7 +1029,12 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
                 out.push((Zone::Edit(EditField::ProfShortcut), rect(dpi, rx + 130, mid + 140, rx + rw - 178, mid + 166)));
                 out.push((Zone::ProfRecordDirect, rect(dpi, rx + rw - 172, mid + 140, rx + rw - 92, mid + 166)));
                 out.push((Zone::ProfClearShortcut, rect(dpi, rx + rw - 86, mid + 140, rx + rw - 16, mid + 166)));
-                out.push((Zone::Edit(EditField::ProfInstruction), rect(dpi, rx + 130, mid + 174, rx + rw - 16, mid + 276)));
+                for i in 0..2 {
+                    out.push((Zone::ProfEngine(i), seg_item_rect(dpi, rx + 130, mid + 174, rw - 146, 26, 2, i)));
+                }
+                if !offline {
+                    out.push((Zone::Edit(EditField::ProfInstruction), rect(dpi, rx + 130, mid + 208, rx + rw - 16, mid + 276)));
+                }
             }
         }
         Page::Languages => {
@@ -1056,6 +1073,7 @@ fn zones(m: &Model, view: &View) -> Vec<(Zone, RECT)> {
             out.push((Zone::Quit, rect(dpi, x0 + pw - 108, y0, x0 + pw, y0 + 28)));
             // Card 1: Shortcut & Mic (2-row layout matching macOS)
             let c1 = y0 + 34;
+            out.push((Zone::OpenOffline, rect(dpi, x0 + pw - 302, y0, x0 + pw - 116, y0 + 28)));
             out.push((Zone::Edit(EditField::SetChord), rect(dpi, x0 + 124, c1 + 30, x0 + pw - 266, c1 + 58)));
             out.push((Zone::SetRecordShortcut, rect(dpi, x0 + pw - 258, c1 + 30, x0 + pw - 108, c1 + 58)));
             out.push((Zone::SetApplyShortcut, rect(dpi, x0 + pw - 100, c1 + 30, x0 + pw - 16, c1 + 58)));
@@ -2038,6 +2056,7 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             sync_model_from_view(m, &view);
         }
         Zone::OpenHistoryTab => m.page = Page::History,
+        Zone::OpenOffline => send(Cmd::OpenOffline),
         Zone::OpenAiTab => {
             m.page = Page::Ai;
             m.ai_subtab = 0;
@@ -2233,7 +2252,7 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             let offset = if zone == Zone::ProfSelectPrev { len - 1 } else { 1 };
             m.prof_index = (m.prof_index + offset) % len;
             m.prof_test_rev = m.prof_test_rev.wrapping_add(1);
-            m.prof_status = String::from("Test Sample uses the saved provider. Nothing is pasted or saved to history.");
+            m.prof_status = String::from("Test Sample uses the selected engine. Nothing is pasted or saved to history.");
             m.prof_status_ok = None;
         }
         Zone::ProfMoveUp => {
@@ -2260,6 +2279,13 @@ fn act(m: &mut Model, zone: Zone) -> bool {
             let next = ensure_prof_draft(m).reset_or_delete(idx);
             m.prof_index = next;
             profile_edited(m);
+        }
+        Zone::ProfEngine(engine) => {
+            let idx = m.prof_index;
+            if let Some(profile) = ensure_prof_draft(m).profiles.get_mut(idx) {
+                profile.offline = engine == 1;
+                profile_edited(m);
+            }
         }
         Zone::ProfActive => {
             let idx = m.prof_index;
@@ -3133,7 +3159,10 @@ fn draw_ai(m: &Model, c: &Canvas, p: &Palette, view: &View) {
         &["Provider & Polish", "Translation", "Activity"],
         m.ai_subtab.min(2),
     );
-    if ai.enabled || view.translation_enabled {
+    let active = view.translation.active_index().and_then(|i| view.translation.profiles.get(i));
+    if view.translation_enabled && active.is_some_and(|profile| profile.offline) {
+        draw_status_pill(c, p, f, dpi, x0 + pw - 216, y0 + 2, x0 + pw, y0 + 28, "Offline · tinytranslate", p.ready_dot, p.ready_text, false);
+    } else if ai.enabled || (view.translation_enabled && active.is_some()) {
         let lbl = match ai.provider {
             AiProvider::OpenAiCompat => "Active · Custom API",
             AiProvider::Ollama => "Active · Local Server",
@@ -3154,7 +3183,7 @@ fn draw_ai(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     }
 
     c.text(
-        "Connect one AI provider for both Polish and Translation. Polish fixes punctuation, tone & English tech terms in your spoken language (DICT).",
+        "AI Polish and AI profiles share a provider. Offline profiles use tinytranslate and need no API key.",
         &rect(dpi, x0, sy, x0 + pw, sy + 18),
         f.small.as_ref(),
         p.text_secondary,
@@ -3226,7 +3255,7 @@ fn draw_ai(m: &Model, c: &Canvas, p: &Palette, view: &View) {
     c.text("Write English technical terms & proper nouns in Latin script (synced with Smart Text)", &rect(dpi, x0 + 16, sy + 420, x0 + pw - 74, sy + 442), f.body.as_ref(), p.text_primary, Align::Left);
     draw_switch(c, p, dpi, x0 + pw - 58, sy + 420, view.latinize_english_terms, m.hover == Some(Zone::Latinize), true);
     c.text_wrap(
-        "Polish and Translation share this saved provider, with separate switches and timeouts. Only text is sent; API keys stay in Windows Credential Manager, never in config.json.",
+        "Polish and AI profiles share this provider, with separate switches and timeouts. Only text is sent; API keys stay in Windows Credential Manager, never in config.json.",
         &rect(dpi, x0 + 16, sy + 462, x0 + pw - 16, sy + 514),
         f.small.as_ref(),
         p.text_secondary,
@@ -3573,7 +3602,7 @@ fn draw_profiles_subpane(m: &Model, c: &Canvas, p: &Palette, view: &View, sy: i3
     let tip_txt = view.translation.switch_hint(&view.chord);
 
     let intro = format!(
-        "Translate speech into another language or style using your saved provider. {tip_txt}"
+        "Choose AI or Offline for each profile. Translation happens before typing. {tip_txt}"
     );
     c.text_wrap(&intro, &rect(dpi, x0, sy, x0 + pw - 278, sy + 30), f.tiny.as_ref(), p.text_secondary, Align::Left);
     draw_button(c, p, dpi, x0 + pw - 264, sy, x0 + pw - 140, sy + 28, "Test Sample", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfTest));
@@ -3593,10 +3622,14 @@ fn draw_profiles_subpane(m: &Model, c: &Canvas, p: &Palette, view: &View, sy: i3
     draw_input_box(c, p, f, dpi, x0 + 124, c1 + 70, x0 + 252, c1 + 96, &cfg.cycle_shortcut, "Optional", m.focus == Some(EditField::ProfCycle), false);
     let rec_cyc_lbl = if m.capture_target == Some(CaptureTarget::ProfCycle) { "Press…" } else { "Record…" };
     draw_button(c, p, dpi, x0 + 258, c1 + 70, x0 + 338, c1 + 96, rec_cyc_lbl, f.small_bold.as_ref(), if m.capture_target == Some(CaptureTarget::ProfCycle) { Kind::Primary } else { Kind::Quiet }, m.hover == Some(Zone::ProfRecordCycle));
-    c.text("Timeout", &rect(dpi, x0 + 352, c1 + 72, x0 + 410, c1 + 94), f.small_bold.as_ref(), p.text_primary, Align::Left);
-    draw_button(c, p, dpi, x0 + 414, c1 + 70, x0 + 494, c1 + 96, &format!("{} s ▾", cfg.timeout_secs), f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfCycleTimeout));
-    let prov_summary = format!("Shared provider · {}", view.ai_polish.model);
-    c.text(&prov_summary, &rect(dpi, x0 + 510, c1 + 72, x0 + pw - 16, c1 + 94), f.small.as_ref(), p.text_secondary, Align::Left);
+    if cfg.profiles.get(idx).is_some_and(|prof| prof.offline) {
+        c.text("Offline · tinytranslate runs on this PC", &rect(dpi, x0 + 352, c1 + 72, x0 + pw - 16, c1 + 94), f.small.as_ref(), p.text_secondary, Align::Left);
+    } else {
+        c.text("Timeout", &rect(dpi, x0 + 352, c1 + 72, x0 + 410, c1 + 94), f.small_bold.as_ref(), p.text_primary, Align::Left);
+        draw_button(c, p, dpi, x0 + 414, c1 + 70, x0 + 494, c1 + 96, &format!("{} s ▾", cfg.timeout_secs), f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::ProfCycleTimeout));
+        let prov_summary = format!("Shared provider · {}", view.ai_polish.model);
+        c.text(&prov_summary, &rect(dpi, x0 + 510, c1 + 72, x0 + pw - 16, c1 + 94), f.small.as_ref(), p.text_secondary, Align::Left);
+    }
 
     // Bottom split
     let lw = 348;
@@ -3672,8 +3705,20 @@ fn draw_profiles_subpane(m: &Model, c: &Canvas, p: &Palette, view: &View, sy: i3
         draw_button(c, p, dpi, rx + rw - 172, mid + 140, rx + rw - 92, mid + 166, rec_dir_lbl, f.small_bold.as_ref(), if m.capture_target == Some(CaptureTarget::ProfDirect) { Kind::Primary } else { Kind::Quiet }, m.hover == Some(Zone::ProfRecordDirect));
         draw_button(c, p, dpi, rx + rw - 86, mid + 140, rx + rw - 16, mid + 166, "Clear", f.small_bold.as_ref(), Kind::DangerGhost, m.hover == Some(Zone::ProfClearShortcut));
 
-        c.text("Instruction", &rect(dpi, rx + 16, mid + 176, rx + 124, mid + 198), f.small_bold.as_ref(), p.text_primary, Align::Left);
-        draw_input_box(c, p, f, dpi, rx + 130, mid + 174, rx + rw - 16, mid + 276, &prof.instruction, "Describe translation tone & rules…", m.focus == Some(EditField::ProfInstruction), true);
+        c.text("Engine", &rect(dpi, rx + 16, mid + 176, rx + 124, mid + 198), f.small_bold.as_ref(), p.text_primary, Align::Left);
+        draw_segmented(c, p, f, dpi, rx + 130, mid + 174, rw - 146, 26,
+            &["AI", "Offline · tinytranslate"], usize::from(prof.offline));
+        if prof.offline {
+            let (hint, color) = if crate::offline::language_code(&prof.target).is_some() {
+                ("Only the target language is needed. Missing packs download on first use. Manage packs in Settings → Offline Translation.", p.text_secondary)
+            } else {
+                ("Enter a supported language name or code above, such as Persian or fa.", p.danger)
+            };
+            c.text_wrap(hint, &rect(dpi, rx + 130, mid + 208, rx + rw - 16, mid + 280), f.small.as_ref(), color, Align::Left);
+        } else {
+            c.text("Instruction", &rect(dpi, rx + 16, mid + 210, rx + 124, mid + 232), f.small_bold.as_ref(), p.text_primary, Align::Left);
+            draw_input_box(c, p, f, dpi, rx + 130, mid + 208, rx + rw - 16, mid + 276, &prof.instruction, "Describe translation tone & rules…", m.focus == Some(EditField::ProfInstruction), true);
+        }
     }
 
     let st_col = match m.prof_status_ok {
@@ -3693,6 +3738,7 @@ fn draw_settings(m: &Model, c: &Canvas, p: &Palette, view: &View) {
 
     c.text("Settings", &rect(dpi, x0, y0, x0 + 260, y0 + 28), f.title.as_ref(), p.text_primary, Align::Left);
     draw_button(c, p, dpi, x0 + pw - 108, y0, x0 + pw, y0 + 28, "Quit Walkie", f.small_bold.as_ref(), Kind::DangerGhost, m.hover == Some(Zone::Quit));
+    draw_button(c, p, dpi, x0 + pw - 302, y0, x0 + pw - 116, y0 + 28, "Offline Translation…", f.small_bold.as_ref(), Kind::Quiet, m.hover == Some(Zone::OpenOffline));
 
     // Card 1: Shortcut & Microphone (2-row layout matching macOS)
     let c1 = y0 + 34;
