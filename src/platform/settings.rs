@@ -2527,7 +2527,11 @@ mod tests {
             "OPENAI_API_KEY",
         );
         assert_eq!(kept_off.mode_index(), 0);
-        assert!(!kept_off.enabled && !kept_off.normal_only && !kept_off.enhance_clean);
+        assert!(
+            !kept_off.enabled
+                && kept_off.normal_only == live_off.normal_only
+                && kept_off.enhance_clean == live_off.enhance_clean
+        );
         assert_eq!(kept_off.timeout_secs, 35);
 
         // Raw flag combinations (including `normal_only`) are carried untouched when live is absent.

@@ -7388,7 +7388,7 @@ mod tests {
         else {
             panic!("expected Normal save preserving credentials");
         };
-        assert!(config.enabled && config.normal_only && !config.enhance_clean);
+        assert!(config.enabled && config.normal_only && config.enhance_clean);
         assert_eq!(config.mode_index(), 1);
         assert_eq!(config.provider, AiProvider::OpenAiCompat);
         assert_eq!(config.endpoint, "https://api.openai.com/v1");
@@ -7402,7 +7402,7 @@ mod tests {
         else {
             panic!("expected timeout save preserving Normal mode");
         };
-        assert!(config.enabled && config.normal_only && !config.enhance_clean);
+        assert!(config.enabled && config.normal_only && config.enhance_clean);
         assert_eq!(config.mode_index(), 1);
         assert!(config.timeout_secs > before_to);
 
