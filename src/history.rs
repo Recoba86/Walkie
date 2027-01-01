@@ -59,6 +59,15 @@ pub struct HistoryEntry {
     persisted: bool,
 }
 
+impl HistoryEntry {
+    /// Whether this entry belongs to persistent history (loaded from disk or
+    /// recorded while saving was enabled) rather than session-only memory.
+    /// Reflects the entry's storage mode, not a confirmed disk flush.
+    pub fn is_persisted(&self) -> bool {
+        self.persisted
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct DayTotals {
     words: usize,
@@ -753,6 +762,10 @@ pub fn history_time(ts: i64) -> String {
     format!("{month} {number}, {year} {0:02}:{1:02}", time / 3600, time % 3600 / 60)
 }
 
+pub fn word_count_label(words: usize) -> String {
+    if words == 1 { String::from("1 word") } else { format!("{} words", grouped(words)) }
+}
+
 pub fn history_summary(count: usize, total: usize, enabled: bool, retention_days: u32) -> String {
     let entries = match count {
         n if n != total => format!("{} of {} entries", grouped(n), grouped(total)),
@@ -1396,5 +1409,45 @@ mod tests {
             let offset = utc_offset_at(ts);
             assert!((-14 * 3600..=14 * 3600).contains(&offset) && offset % 900 == 0, "{offset}");
         }
+    }
+
+    #[test]
+    fn entry_persisted_flag_tracks_each_entrys_own_storage_state() {
+        let path = tmp_path("persisted-accessor");
+        let mut store = HistoryStore::load_from(path.clone(), false, false, 0);
+        let session_only = store.record(
+            "Notes".into(), AppCategory::Notes, "en".into(), WritingStyle::Clean,
+            "one", "one".into(), 1, 1.0, 10.0, true, String::new(),
+        );
+        assert!(!session_only.is_persisted());
+
+        store.set_policy(true, false, 0);
+        assert!(!store.entries()[0].is_persisted());
+        let saved_entry = store.record(
+            "Notes".into(), AppCategory::Notes, "en".into(), WritingStyle::Clean,
+            "two", "two".into(), 1, 1.0, 10.0, true, String::new(),
+        );
+        assert!(saved_entry.is_persisted());
+
+        store.set_policy(false, false, 0);
+        assert!(store.entries().iter().find(|e| e.id == saved_entry.id).unwrap().is_persisted());
+        let paused_entry = store.record(
+            "Notes".into(), AppCategory::Notes, "en".into(), WritingStyle::Clean,
+            "three", "three".into(), 1, 1.0, 10.0, true, String::new(),
+        );
+        assert!(!paused_entry.is_persisted());
+
+        let reloaded = HistoryStore::load_from(path.clone(), true, false, 0);
+        assert_eq!(reloaded.entries().len(), 1);
+        assert!(reloaded.entries()[0].is_persisted());
+
+        fs::write(&path, "not valid json").unwrap();
+        let mut corrupt = HistoryStore::load_from(path.clone(), true, false, 0);
+        let fallback = corrupt.record(
+            "Notes".into(), AppCategory::Notes, "en".into(), WritingStyle::Clean,
+            "four", "four".into(), 1, 1.0, 10.0, true, String::new(),
+        );
+        assert!(!fallback.is_persisted());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

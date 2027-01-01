@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="walkie_ui_onboarding_heading">با صدایتان فارسی بنویسید</string>
+    <string name="walkie_ui_onboarding_sub">در این نسخه متن را خودتان می‌چسبانید. واکی دسترسی Accessibility نمی‌گیرد و به کادرهای نوشتن دسترسی ندارد.</string>
+    <string name="walkie_ui_mode_clipboard_title">کپی خودکار متن</string>
+    <string name="walkie_ui_mode_clipboard_badge">بدون درج مستقیم</string>
+    <string name="walkie_ui_cta_continue_clipboard">ادامه و تنظیم مجوزها</string>
+    <string name="walkie_ui_revisit_onboarding">راهنمای کپی و چسباندن</string>
+</resources>

@@ -1,0 +1,22 @@
+# Generated native libraries and ASR models (created by scripts/prepare-native.sh)
+app/src/main/jniLibs/
+app/src/main/assets/models/
+
+# Gradle and Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+captures/
+.cxx/
+
+# IDE and OS metadata
+.idea/
+*.iml
+.DS_Store
+
+# Never commit local signing material or a restored copy.
+*.p12
+*.jks
+*.keystore
+keystore.properties

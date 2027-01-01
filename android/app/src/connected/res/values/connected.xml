@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="walkie_ui_brand_tagline">تشخیص گفتار روی گوشی، ویرایش و ترجمهٔ آنلاین اختیاری</string>
+    <string name="walkie_ui_offline_pill">نسخهٔ API</string>
+    <string name="walkie_ui_disclosure_p3_title">بدون خواندن در پس‌زمینه و راستی‌آزمایی پیش از جایگزینی</string>
+    <string name="walkie_ui_disclosure_p3_body">واکی در پس‌زمینه متن کادرها را نمی‌خواند و تا وقتی رضایت جداگانهٔ ویرایش متن انتخاب‌شده خاموش است، متن قبلی کادر را نمی‌خواند. متن فقط با تنظیم API و درخواست صریح شما ارسال می‌شود (صدا روی گوشی می‌ماند) و پیش از جایگزینی، انتخاب هدف راستی‌آزمایی می‌شود.</string>
+</resources>

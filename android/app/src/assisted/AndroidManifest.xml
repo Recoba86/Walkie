@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application>
+        <activity
+            android:name=".TextEditorActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="Walkie"
+            android:theme="@style/Theme.Walkie.EditorLaunch"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+        <service
+            android:name=".DirectInputService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/direct_input_service" />
+        </service>
+    </application>
+</manifest>

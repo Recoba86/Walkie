@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Studio Teal squircle backdrop -->
+    <path
+        android:fillColor="#0E9488"
+        android:pathData="M24,6 L84,6 C93.94,6 102,14.06 102,24 L102,84 C102,93.94 93.94,102 84,102 L24,102 C14.06,102 6,93.94 6,84 L6,24 C6,14.06 14.06,6 24,6 Z" />
+
+    <!-- Soft top ambient highlight -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.11"
+        android:pathData="M24,6 L84,6 C93.94,6 102,14.06 102,24 L102,42 C82,53 56,56 6,46 L6,24 C6,14.06 14.06,6 24,6 Z" />
+
+    <!-- Walkie acoustic waveform bar 1 (short left) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.88"
+        android:pathData="M29,44 L29,44 C31.76,44 34,46.24 34,49 L34,59 C34,61.76 31.76,64 29,64 L29,64 C26.24,64 24,61.76 24,59 L24,49 C24,46.24 26.24,44 29,44 Z" />
+
+    <!-- Walkie acoustic waveform bar 2 (tall peak) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M43,31 L43,31 C45.76,31 48,33.24 48,36 L48,72 C48,74.76 45.76,77 43,77 L43,77 C40.24,77 38,74.76 38,72 L38,36 C38,33.24 40.24,31 43,31 Z" />
+
+    <!-- Walkie acoustic waveform bar 3 (mid voice bar) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.92"
+        android:pathData="M57,40 L57,40 C59.76,40 62,42.24 62,45 L62,63 C62,65.76 59.76,68 57,68 L57,68 C54.24,68 52,65.76 52,63 L52,45 C52,42.24 54.24,40 57,40 Z" />
+
+    <!-- Walkie text I-beam cursor (voice to Persian text) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M69.5,31 L81.5,31 C83.43,31 85,32.57 85,34.5 C85,36.43 83.43,38 81.5,38 L79,38 L79,70 L81.5,70 C83.43,70 85,71.57 85,73.5 C85,75.43 83.43,77 81.5,77 L69.5,77 C67.57,77 66,75.43 66,73.5 C66,71.57 67.57,70 69.5,70 L72,70 L72,38 L69.5,38 C67.57,38 66,36.43 66,34.5 C66,32.57 67.57,31 69.5,31 Z" />
+</vector>

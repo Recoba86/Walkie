@@ -21,7 +21,7 @@ use crate::langs;
 use crate::platform::macos::inject;
 #[cfg(windows)]
 use crate::platform::inject;
-use crate::polish::{self, PolishOptions, WritingStyle};
+use crate::polish::{self, AppCategory, PolishOptions, WritingStyle};
 use crate::ptt::Utterance;
 
 /// True while a polished dictation is on its way. The keyboard hook clears it on
@@ -97,16 +97,85 @@ impl<T> Fifo<T> {
     }
 }
 
-struct Job {
+struct Job<T = inject::Target> {
     utterance: Utterance,
-    target: inject::Target,
+    target: T,
     style: WritingStyle,
     /// The offline result; replaced by the polished text when that arrives.
     text: String,
     /// What the AI endpoint is given, when it is asked at all.
     ai_input: String,
     note: Option<String>,
-    asked: bool,
+    // A queued transcript must never follow a later change of provider or mode.
+    provider: Option<ai_polish::AiPolishConfig>,
+}
+
+struct Prepared {
+    style: WritingStyle,
+    text: String,
+    ai_input: String,
+    ask: bool,
+}
+
+fn prepare(raw: &str, lang: &str, category: AppCategory, dry_run: bool, cfg: &Config) -> Prepared {
+    let style = cfg.styles.get(category);
+    let opts = PolishOptions {
+        style,
+        category,
+        lang,
+        latinize_english_terms: cfg.latinize_english_terms,
+        enabled_vocab_packs: &cfg.enabled_vocab_packs,
+        custom_vocab: &cfg.custom_vocab,
+        snippets: &cfg.snippets,
+    };
+    let offline = polish::apply_offline_detailed(raw, &opts);
+    // Keep `--dry-run` and any utterance that expanded a snippet strictly offline so
+    // snippet expansions are never disclosed to or rewritten by AI Polish.
+    let ask = !dry_run
+        && !offline.snippet_matched
+        && !offline.text.trim().is_empty()
+        && ai_polish::should_run(&cfg.ai_polish, style);
+    let ai_input = if ask {
+        if cfg.latinize_english_terms {
+            polish::apply_offline(
+                raw,
+                &PolishOptions { latinize_english_terms: false, snippets: &[], ..opts },
+            )
+        } else {
+            offline.text.clone()
+        }
+    } else {
+        String::new()
+    };
+    Prepared { style, text: offline.text, ai_input, ask }
+}
+
+fn enqueue<T>(
+    jobs: &mut Fifo<Job<T>>,
+    utterance: Utterance,
+    target: T,
+    category: AppCategory,
+    dry_run: bool,
+    cfg: &Config,
+) -> bool {
+    let prepared = prepare(&utterance.text, &utterance.lang, category, dry_run, cfg);
+    let ask = prepared.ask;
+    // With an older request pending the flag is already set, unless `Esc` has just
+    // cleared it: setting it again would undo a cancel that is still on its way.
+    let pending = jobs.entries.iter().any(|entry| entry.item.provider.is_some());
+    jobs.push(
+        Job {
+            utterance,
+            target,
+            style: prepared.style,
+            text: prepared.text,
+            ai_input: prepared.ai_input,
+            note: None,
+            provider: ask.then(|| cfg.ai_polish.clone()),
+        },
+        !ask,
+    );
+    ask && !pending
 }
 
 /// A dictation that has been typed, or could not be.
@@ -157,29 +226,8 @@ impl Queue {
     }
 
     pub fn push(&mut self, utterance: Utterance, target: inject::Target, dry_run: bool, cfg: &Config) {
-        let style = cfg.styles.get(target.category);
-        let opts = PolishOptions {
-            style,
-            category: target.category,
-            lang: &utterance.lang,
-            latinize_english_terms: cfg.latinize_english_terms,
-            enabled_vocab_packs: &cfg.enabled_vocab_packs,
-            custom_vocab: &cfg.custom_vocab,
-            snippets: &cfg.snippets,
-        };
-        let text = polish::apply_offline(&utterance.text, &opts);
-        // Keep `--dry-run` strictly local.
-        let ask = !dry_run && !text.trim().is_empty() && ai_polish::should_run(&cfg.ai_polish, style);
-        let ai_input = if ask {
-            polish::apply_offline(&utterance.text, &PolishOptions { latinize_english_terms: false, ..opts })
-        } else {
-            String::new()
-        };
-        // With an older request pending the flag is already set, unless `Esc` has just
-        // cleared it: setting it again would undo a cancel that is still on its way.
-        let pending = self.jobs.entries.iter().any(|entry| entry.item.asked);
-        self.jobs.push(Job { utterance, target, style, text, ai_input, note: None, asked: ask }, !ask);
-        if ask && !pending {
+        let category = target.category;
+        if enqueue(&mut self.jobs, utterance, target, category, dry_run, cfg) {
             POLISHING.store(true, Ordering::Release);
         }
     }
@@ -188,7 +236,14 @@ impl Queue {
     pub fn polished(&mut self, id: u64, result: Result<String, String>) {
         if let Some(job) = self.jobs.complete(id) {
             match result {
-                Ok(text) => job.text = text,
+                Ok(mut text) => {
+                    if job.target.category == AppCategory::Terminal {
+                        polish::strip_terminal_trailing_period(&mut text);
+                    }
+                    if !text.trim().is_empty() {
+                        job.text = text;
+                    }
+                }
                 Err(reason) => job.note = Some(reason),
             }
         }
@@ -198,7 +253,7 @@ impl Queue {
     /// Call until it returns `None`. After an `Esc` it does nothing: the queue is
     /// left for the `Cancel` event that is on its way to `clear` it.
     pub fn advance(&mut self, cfg: &Config, tx: &Sender<Event>, dry_run: bool) -> Option<Outcome> {
-        let asked = self.jobs.entries.iter().filter(|entry| entry.item.asked).count();
+        let asked = self.jobs.entries.iter().filter(|entry| entry.item.provider.is_some()).count();
         if asked > 0 && !POLISHING.load(Ordering::Acquire) {
             return None;
         }
@@ -214,7 +269,7 @@ impl Queue {
         }
         let front = self.jobs.entries.front()?;
         // Typing the last polished sentence ends the time `Esc` can cancel it.
-        if matches!(front.state, State::Ready) && front.item.asked && asked == 1 && !cancel() {
+        if matches!(front.state, State::Ready) && front.item.provider.is_some() && asked == 1 && !cancel() {
             return None;
         }
         let job = self.jobs.pop_ready()?;
@@ -222,7 +277,14 @@ impl Queue {
     }
 }
 
+fn still_requested<T>(job: &Job<T>, category: AppCategory, cfg: &Config) -> bool {
+    job.provider.as_ref() == Some(&cfg.ai_polish) && cfg.styles.get(category) == job.style
+}
+
 fn request(id: u64, job: &Job, cfg: &Config, tx: &Sender<Event>) -> Result<(), String> {
+    if !still_requested(job, job.target.category, cfg) {
+        return Err("AI settings changed while waiting. Used offline text.".into());
+    }
     let input = job.ai_input.clone();
     let style = job.style;
     let category = job.target.category;
@@ -240,7 +302,7 @@ fn request(id: u64, job: &Job, cfg: &Config, tx: &Sender<Event>) -> Result<(), S
 }
 
 fn deliver(job: Job, cfg: &Config, dry_run: bool) -> Outcome {
-    let Job { utterance, target, style, text, note, ai_input: _, asked: _ } = job;
+    let Job { utterance, target, style, text, note, .. } = job;
     let lang = langs::label(&utterance.lang);
     let mut typing = text.clone();
     if cfg.trailing_space {
@@ -260,12 +322,73 @@ fn deliver(job: Job, cfg: &Config, dry_run: bool) -> Outcome {
             Err(e) => (format!("{lang} — could not type: {e}"), false),
         }
     };
+    let detail = if typed && note.is_some() {
+        format!("AI Polish unavailable · Used offline Clean · {detail}")
+    } else {
+        detail
+    };
     Outcome { utterance, target, style, text, detail, typed, note }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::polish::{SnippetRule, VocabRule};
+    use crate::ptt::End;
+
+    fn utterance(text: &str, lang: &str) -> Utterance {
+        Utterance {
+            text: text.to_owned(),
+            words: text.split_whitespace().count(),
+            commits: 1,
+            lang: lang.to_owned(),
+            pack: String::from("test"),
+            device: String::from("test"),
+            open_ms: 0.0,
+            blocks_ms: 0,
+            capture_s: 0.0,
+            callbacks: 0,
+            frames: 0,
+            dropped: 0,
+            pushes: 0,
+            push_ms: Vec::new(),
+            finish_ms: 0.0,
+            held_ms: 0.0,
+            release_to_text_ms: 0.0,
+            end: End::Released,
+        }
+    }
+
+    fn ai_enabled_cfg(style: WritingStyle, snippets: Vec<SnippetRule>) -> Config {
+        let mut cfg = Config::default();
+        cfg.styles.set(AppCategory::Messaging, style);
+        cfg.styles.set(AppCategory::Terminal, style);
+        cfg.ai_polish.enabled = true;
+        cfg.ai_polish.enhance_clean = true;
+        cfg.ai_polish.model = String::from("test-model");
+        cfg.snippets = snippets;
+        cfg
+    }
+
+    #[test]
+    fn queued_normal_text_cannot_move_to_a_different_provider_or_style() {
+        let mut cfg = ai_enabled_cfg(WritingStyle::Clean, vec![]);
+        cfg.ai_polish.set_mode_index(1);
+        let mut jobs = Fifo::default();
+        let cat = AppCategory::Messaging;
+        enqueue(&mut jobs, utterance("سلام", "fa"), (), cat, false, &cfg);
+        let (_, job) = jobs.start_next().unwrap();
+        assert!(still_requested(job, cat, &cfg));
+        let original = cfg.clone();
+        cfg.ai_polish.endpoint = "https://example.org/v1".into();
+        assert!(!still_requested(job, cat, &cfg));
+        cfg = original.clone();
+        cfg.ai_polish.set_mode_index(3);
+        assert!(!still_requested(job, cat, &cfg));
+        cfg = original;
+        cfg.styles.set(cat, WritingStyle::AsSpoken);
+        assert!(!still_requested(job, cat, &cfg));
+    }
 
     #[test]
     fn sentences_leave_in_spoken_order_with_one_request_at_a_time() {
@@ -298,5 +421,176 @@ mod tests {
         assert_ne!(id, stale);
         assert!(queue.complete(id).is_some());
         assert!(queue.complete(id).is_none(), "an answer counts once");
+    }
+
+    #[test]
+    fn matched_snippet_finishes_offline_and_never_queues_ai() {
+        let expansion = "  با احترام،\n  Amin  Test.\n\nمی کنم ؟  ";
+        for style in [WritingStyle::Clean, WritingStyle::Formal] {
+            let cfg = ai_enabled_cfg(
+                style,
+                vec![SnippetRule {
+                    trigger: String::from("امضا"),
+                    expansion: expansion.to_owned(),
+                    enabled: true,
+                }],
+            );
+            let mut jobs = Fifo::default();
+            let arm_polishing = enqueue(
+                &mut jobs,
+                utterance("امضا", "fa"),
+                (),
+                AppCategory::Messaging,
+                false,
+                &cfg,
+            );
+            assert!(!arm_polishing, "snippet match must not arm AI polishing");
+            assert!(jobs.start_next().is_none(), "snippet match must never dispatch AI");
+            let job = jobs.pop_ready().expect("snippet match must be immediately ready offline");
+            assert!(job.provider.is_none());
+            assert!(job.ai_input.is_empty());
+            assert_eq!(job.text, expansion);
+        }
+    }
+
+    #[test]
+    fn mixed_text_with_snippet_skips_ai_and_preserves_exact_expansion() {
+        let expansion = "  secret-key: 1234  \n  do not rewrite!  ";
+        let cfg = ai_enabled_cfg(
+            WritingStyle::Formal,
+            vec![SnippetRule {
+                trigger: String::from("کلید من"),
+                expansion: expansion.to_owned(),
+                enabled: true,
+            }],
+        );
+        let mut jobs = Fifo::default();
+        let arm_polishing = enqueue(
+            &mut jobs,
+            utterance("سلام می کنم کلید من رو توی گیت هاب نذار ؟", "fa"),
+            (),
+            AppCategory::Messaging,
+            false,
+            &cfg,
+        );
+        assert!(!arm_polishing);
+        assert!(jobs.start_next().is_none());
+        let job = jobs.pop_ready().unwrap();
+        assert!(job.provider.is_none());
+        assert!(job.ai_input.is_empty());
+        assert_eq!(job.text, format!("سلام می‌کنم {expansion} رو توی GitHub نذار؟"));
+    }
+
+    #[test]
+    fn disabled_unmatched_and_private_marker_utterances_still_queue_ai() {
+        let mut cfg = ai_enabled_cfg(
+            WritingStyle::Formal,
+            vec![
+                SnippetRule {
+                    trigger: String::from("خاموش"),
+                    expansion: String::from("NEVER_USED"),
+                    enabled: false,
+                },
+                SnippetRule {
+                    trigger: String::from("امضا"),
+                    expansion: String::from("Amin"),
+                    enabled: true,
+                },
+            ],
+        );
+        cfg.custom_vocab.push(VocabRule {
+            from: String::from("icon"),
+            to: String::from("\u{e000}"),
+            enabled: true,
+        });
+
+        for raw in [
+            "خاموش و گیت هاب",
+            "سلام امروز هوا خوبه",
+            "\u{e000} icon https://example.org/\u{e000}",
+        ] {
+            let mut jobs = Fifo::default();
+            let arm_polishing = enqueue(
+                &mut jobs,
+                utterance(raw, "fa"),
+                (),
+                AppCategory::Messaging,
+                false,
+                &cfg,
+            );
+            assert!(arm_polishing, "expected AI dispatch for `{raw}`");
+            let (_, job) = jobs.start_next().expect("expected queued AI request");
+            assert!(job.provider.is_some());
+            assert!(!job.ai_input.is_empty());
+            assert!(!job.ai_input.contains("NEVER_USED"));
+            assert!(!job.ai_input.contains("Amin"));
+        }
+    }
+
+    #[test]
+    fn snippet_behind_in_flight_ai_waits_in_order_without_dispatching_ai() {
+        let cfg = ai_enabled_cfg(
+            WritingStyle::Formal,
+            vec![SnippetRule {
+                trigger: String::from("امضا"),
+                expansion: String::from("Best,\n  Amin."),
+                enabled: true,
+            }],
+        );
+        let mut jobs = Fifo::default();
+        assert!(enqueue(&mut jobs, utterance("سلام دنیا", "fa"), (), AppCategory::Messaging, false, &cfg));
+        assert!(!enqueue(&mut jobs, utterance("امضا", "fa"), (), AppCategory::Messaging, false, &cfg));
+
+        let (first_id, first) = jobs.start_next().unwrap();
+        assert!(first.provider.is_some());
+        assert!(jobs.pop_ready().is_none(), "snippet must wait behind earlier in-flight dictation");
+
+        jobs.complete(first_id).unwrap().text = String::from("سلام دنیا.");
+        assert_eq!(jobs.pop_ready().unwrap().text, "سلام دنیا.");
+
+        assert!(jobs.start_next().is_none(), "snippet entry must never queue AI");
+        let second = jobs.pop_ready().unwrap();
+        assert!(second.provider.is_none());
+        assert!(second.ai_input.is_empty());
+        assert_eq!(second.text, "Best,\n  Amin.");
+    }
+
+    #[test]
+    fn as_spoken_dry_run_and_pack_shadowed_snippet_behave_safely() {
+        // AsSpoken does not expand snippets or queue AI.
+        let as_spoken_cfg = ai_enabled_cfg(
+            WritingStyle::AsSpoken,
+            vec![SnippetRule {
+                trigger: String::from("امضا"),
+                expansion: String::from("Amin"),
+                enabled: true,
+            }],
+        );
+        let mut jobs = Fifo::default();
+        assert!(!enqueue(&mut jobs, utterance("امضا", "fa"), (), AppCategory::Messaging, false, &as_spoken_cfg));
+        assert!(jobs.start_next().is_none());
+        assert_eq!(jobs.pop_ready().unwrap().text, "امضا");
+
+        // Dry run keeps ordinary AI-eligible dictation local.
+        let formal_cfg = ai_enabled_cfg(WritingStyle::Formal, Vec::new());
+        let mut jobs = Fifo::default();
+        assert!(!enqueue(&mut jobs, utterance("سلام دنیا", "fa"), (), AppCategory::Messaging, true, &formal_cfg));
+        assert!(jobs.start_next().is_none());
+        assert_eq!(jobs.pop_ready().unwrap().text, "سلام دنیا");
+
+        // A snippet shadowed by a longer multi-word built-in pack must never leak into ai_input.
+        let shadowed_cfg = ai_enabled_cfg(
+            WritingStyle::Formal,
+            vec![SnippetRule {
+                trigger: String::from("جی پی تی"),
+                expansion: String::from("PRIVATE_SNIPPET"),
+                enabled: true,
+            }],
+        );
+        let mut jobs = Fifo::default();
+        assert!(enqueue(&mut jobs, utterance("چت جی پی تی", "fa"), (), AppCategory::Messaging, false, &shadowed_cfg));
+        let (_, job) = jobs.start_next().unwrap();
+        assert_eq!(job.text, "ChatGPT");
+        assert!(!job.ai_input.contains("PRIVATE_SNIPPET"));
     }
 }

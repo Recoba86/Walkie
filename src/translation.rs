@@ -53,7 +53,7 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode { Cycle, Normal, Direct(usize) }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -215,22 +215,42 @@ impl TranslationConfig {
         }
     }
 
-    pub fn badge(&self) -> String {
-        let Some(index) = self.active_index() else { return "DICT".into() };
-        let profile = &self.profiles[index];
+    pub fn profile_badge(&self, index: usize) -> String {
+        let Some(profile) = self.profiles.get(index) else { return "DICT".into() };
         #[cfg(any(windows, target_os = "macos"))]
         if profile.offline {
-            return profile.offline_target().ok().and_then(crate::tiny::normalize).unwrap_or("OFF").to_ascii_uppercase();
+            return profile
+                .offline_target()
+                .ok()
+                .and_then(crate::tiny::normalize)
+                .unwrap_or("OFF")
+                .to_ascii_uppercase();
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        if profile.offline {
+            return "OFF".into();
         }
         match profile.id.as_str() {
-            "natural" if profile.target.eq_ignore_ascii_case("English") => "EN".into(),
+            "natural" if profile.target.trim().eq_ignore_ascii_case("English") => "EN".into(),
             "natural" => "NAT".into(),
             "professional" => "PRO".into(),
             "technical" => "DEV".into(),
             "prompt" => "AI".into(),
             "short" => "S".into(),
-            _ => format!("C{}", 1 + self.profiles[..index].iter().filter(|item| item.id.starts_with("custom-")).count()),
+            _ => format!(
+                "C{}",
+                1 + self.profiles[..index]
+                    .iter()
+                    .filter(|item| item.id.starts_with("custom-"))
+                    .count()
+            ),
         }
+    }
+
+    pub fn badge(&self) -> String {
+        self.active_index()
+            .map(|index| self.profile_badge(index))
+            .unwrap_or_else(|| "DICT".into())
     }
 
     pub fn submit(&self, tx: &std::sync::mpsc::Sender<crate::app::Event>) -> Result<u64, String> {
@@ -440,8 +460,210 @@ pub(crate) fn matching(matches: impl Fn(&Chord) -> bool) -> Option<(Chord, Switc
     Some((*chord, Switch { mode: *mode, revision: current.0 }))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Switch { mode: Mode, revision: u64 }
+
+/// One saved output entry rendered by native translation pages (Dictation first,
+/// followed by every saved profile in its original saved order).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OutputRow {
+    pub index: Option<usize>,
+    pub badge: String,
+    pub name: String,
+    pub detail: String,
+    pub active: bool,
+    pub request: Option<Switch>,
+}
+
+/// Extract a validated lowercase remote HTTPS hostname with no DNS, I/O, path,
+/// query, fragment, or userinfo credentials.
+fn safe_external_host(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    if !trimmed.get(..8)?.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &trimmed[8..];
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, tail) = after_open.split_once(']')?;
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+            {
+                return None;
+            }
+        }
+        let ipv6: std::net::Ipv6Addr = addr.parse().ok()?;
+        if crate::ai_polish::is_forbidden_remote_ip(std::net::IpAddr::V6(ipv6)) {
+            return None;
+        }
+        return Some(ipv6.to_string());
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+        {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if crate::ai_polish::is_forbidden_remote_ip(ip) {
+            return None;
+        }
+        return Some(ip.to_string());
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return None;
+    }
+    Some(lower)
+}
+
+fn ai_route(ai: &crate::ai_polish::AiPolishConfig) -> String {
+    match ai.provider {
+        crate::ai_polish::AiProvider::Ollama => "Local server".into(),
+        crate::ai_polish::AiProvider::OpenAiCompat => match safe_external_host(&ai.endpoint) {
+            Some(host) => format!("External API ({host})"),
+            None => "External API".into(),
+        },
+    }
+}
+
+fn dictation_detail(
+    ai: &crate::ai_polish::AiPolishConfig,
+    styles: &crate::polish::StyleMap,
+) -> String {
+    if !ai.enabled {
+        return "Same language · On device".into();
+    }
+    if ai.model.trim().is_empty() {
+        return "Same language · On device · AI Polish needs model".into();
+    }
+    let route = ai_route(ai);
+    let mut runs_clean = false;
+    let mut runs_formal = false;
+    let mut any_offline = false;
+    for &cat in crate::polish::AppCategory::ALL {
+        let style = styles.get(cat);
+        if crate::ai_polish::should_run(ai, style) {
+            match style {
+                crate::polish::WritingStyle::Clean => runs_clean = true,
+                crate::polish::WritingStyle::Formal => runs_formal = true,
+                crate::polish::WritingStyle::AsSpoken => {}
+            }
+        } else {
+            any_offline = true;
+        }
+    }
+    if !runs_clean && !runs_formal {
+        return "Same language · On device · AI Polish inactive".into();
+    }
+    if ai.normal_only {
+        return if any_offline {
+            format!("{route} · AI Polish (Clean) · On device otherwise")
+        } else {
+            format!("{route} · AI Polish (Normal)")
+        };
+    }
+    if !any_offline {
+        return format!("Same language · {route} · AI Polish");
+    }
+    let scope = match (runs_clean, runs_formal) {
+        (true, true) => "Clean & Formal",
+        (true, false) => "Clean",
+        (false, true) => "Formal",
+        (false, false) => return "Same language · On device · AI Polish inactive".into(),
+    };
+    format!("Same language · On device · AI Polish ({scope}) · {route}")
+}
+
+fn profile_detail(
+    translation_enabled: bool,
+    ai: &crate::ai_polish::AiPolishConfig,
+    profile: &Profile,
+    bindings_ok: bool,
+) -> String {
+    let target = profile.target.trim();
+    let route = if profile.offline {
+        "On device".to_owned()
+    } else {
+        ai_route(ai)
+    };
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !target.is_empty() {
+        parts.push(target);
+    }
+    parts.push(&route);
+    if !profile.enabled {
+        parts.push("Disabled");
+    } else if !translation_enabled {
+        parts.push("Translation off");
+    } else if !bindings_ok {
+        parts.push("Unavailable");
+    }
+    parts.join(" · ")
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn build_output_rows(cfg: &crate::config::Config, revision: u64, bindings_ok: bool) -> Vec<OutputRow> {
+    let translation = &cfg.translation;
+    let ai = &cfg.ai_polish;
+    let active = translation.active_index();
+    let can_switch = translation.enabled && bindings_ok;
+    let mut rows = Vec::with_capacity(translation.profiles.len() + 1);
+    rows.push(OutputRow {
+        index: None,
+        badge: "DICT".into(),
+        name: "Dictation".into(),
+        detail: dictation_detail(ai, &cfg.styles),
+        active: active.is_none(),
+        request: (can_switch && active.is_some())
+            .then_some(Switch { mode: Mode::Normal, revision }),
+    });
+    for (index, profile) in translation.profiles.iter().enumerate() {
+        let trimmed = profile.name.trim();
+        let name = if trimmed.is_empty() {
+            format!("Profile {}", index + 1)
+        } else {
+            trimmed.to_owned()
+        };
+        let is_active = active == Some(index);
+        let request = (can_switch && profile.enabled && !is_active)
+            .then_some(Switch { mode: Mode::Direct(index), revision });
+        rows.push(OutputRow {
+            index: Some(index),
+            badge: translation.profile_badge(index),
+            name,
+            detail: profile_detail(translation.enabled, ai, profile, bindings_ok),
+            active: is_active,
+            request,
+        });
+    }
+    rows
+}
 
 pub fn test_profile(
     config: &crate::ai_polish::AiPolishConfig,
@@ -796,5 +1018,183 @@ mod tests {
             settings.profiles[0].shortcut = invalid.into();
             assert!(settings.bindings("RightCtrl").is_err());
         }
+    }
+
+    #[test]
+    fn output_rows_map_dictation_first_preserve_original_indices_and_dynamic_badges() {
+        let mut cfg = crate::config::Config::default();
+        cfg.translation.enabled = true;
+        cfg.translation.profiles.truncate(3);
+        cfg.translation.profiles[0].target = "French".into();
+        cfg.translation.profiles[1].enabled = false;
+        cfg.translation.profiles[2].offline = true;
+        cfg.translation.profiles[2].target = "Persian".into();
+        let custom1 = cfg.translation.add();
+        let custom2 = cfg.translation.add();
+        cfg.translation.profiles[custom2].enabled = false;
+        cfg.translation.profiles[custom2].offline = true;
+        cfg.translation.profiles[custom2].target = "unknown-lang".into();
+
+        let rows = build_output_rows(&cfg, 7, true);
+        assert_eq!(rows.len(), cfg.translation.profiles.len() + 1);
+        assert_eq!(rows[0].index, None);
+        assert_eq!(rows[0].badge, "DICT");
+        assert_eq!(rows[0].name, "Dictation");
+        assert_eq!(rows[0].detail, "Same language · On device");
+        assert!(rows[0].active);
+        assert_eq!(rows[0].request, None);
+
+        assert_eq!(rows[1].index, Some(0));
+        assert_eq!(rows[1].badge, "NAT");
+        assert_eq!(rows[1].request, Some(Switch { mode: Mode::Direct(0), revision: 7 }));
+
+        assert_eq!(rows[2].index, Some(1));
+        assert_eq!(rows[2].badge, "PRO");
+        assert!(!rows[2].active);
+        assert_eq!(rows[2].request, None);
+        assert!(rows[2].detail.contains("Disabled"));
+
+        assert_eq!(rows[3].index, Some(2));
+        let expected_offline = if cfg!(any(windows, target_os = "macos")) { "FA" } else { "OFF" };
+        assert_eq!(rows[3].badge, expected_offline);
+        assert_eq!(rows[3].detail, "Persian · On device");
+        assert_eq!(rows[3].request, Some(Switch { mode: Mode::Direct(2), revision: 7 }));
+
+        assert_eq!(rows[4].index, Some(custom1));
+        assert_eq!(rows[4].badge, "C1");
+        assert_eq!(rows[5].index, Some(custom2));
+        assert_eq!(rows[5].badge, "OFF");
+        assert_eq!(rows[5].request, None);
+        assert!(rows[5].detail.contains("On device") && rows[5].detail.contains("Disabled"));
+
+        assert!(cfg.translation.select(Mode::Direct(2)));
+        let active_rows = build_output_rows(&cfg, 7, true);
+        assert!(!active_rows[0].active);
+        assert_eq!(active_rows[0].request, Some(Switch { mode: Mode::Normal, revision: 7 }));
+        assert!(active_rows[3].active);
+        assert_eq!(active_rows[3].request, None);
+        assert_eq!(active_rows[1].request, Some(Switch { mode: Mode::Direct(0), revision: 7 }));
+    }
+
+    #[test]
+    fn output_rows_format_routes_safely_and_track_conditional_ai_polish() {
+        let mut cfg = crate::config::Config::default();
+        cfg.translation.enabled = true;
+        cfg.translation.profiles.truncate(2);
+        cfg.translation.profiles[1].offline = true;
+        cfg.translation.profiles[1].target = "Persian".into();
+
+        // Default Ollama local server, AI Polish off
+        let rows = build_output_rows(&cfg, 1, true);
+        assert_eq!(rows[0].detail, "Same language · On device");
+        assert_eq!(rows[1].detail, "English · Local server");
+        assert_eq!(rows[2].detail, "Persian · On device");
+
+        // External API strips path, port, query secrets and lowercases host
+        cfg.ai_polish.provider = crate::ai_polish::AiProvider::OpenAiCompat;
+        cfg.ai_polish.endpoint = "https://API.OpenAI.com:443/v1/chat/completions?api_key=sk-secret".into();
+        let rows = build_output_rows(&cfg, 1, true);
+        assert_eq!(rows[1].detail, "English · External API (api.openai.com)");
+        assert!(!rows[1].detail.contains("sk-secret"));
+
+        // Userinfo credentials or disallowed remote targets never leak
+        for unsafe_url in [
+            "https://user:supersecret@api.openai.com/v1",
+            "http://api.openai.com/v1",
+            "https://127.0.0.1/v1",
+            "https://localhost/v1",
+            "not-a-url",
+        ] {
+            cfg.ai_polish.endpoint = unsafe_url.into();
+            let rows = build_output_rows(&cfg, 1, true);
+            assert_eq!(rows[1].detail, "English · External API", "url={unsafe_url}");
+            assert!(!rows[1].detail.contains("supersecret"));
+        }
+
+        // Conditional AI Polish statuses on Dictation row
+        cfg.ai_polish.endpoint = "https://openrouter.ai/api/v1".into();
+        cfg.ai_polish.enabled = true;
+        cfg.ai_polish.model = "   ".into();
+        assert_eq!(
+            build_output_rows(&cfg, 1, true)[0].detail,
+            "Same language · On device · AI Polish needs model"
+        );
+
+        cfg.ai_polish.model = "gpt-4o-mini".into();
+        cfg.ai_polish.enhance_clean = false;
+        assert_eq!(
+            build_output_rows(&cfg, 1, true)[0].detail,
+            "Same language · On device · AI Polish inactive"
+        );
+        cfg.styles.email = crate::polish::WritingStyle::Formal;
+        assert_eq!(
+            build_output_rows(&cfg, 1, true)[0].detail,
+            "Same language · On device · AI Polish (Formal) · External API (openrouter.ai)"
+        );
+
+        cfg.ai_polish.enhance_clean = true;
+        cfg.styles.terminal = crate::polish::WritingStyle::AsSpoken;
+        assert_eq!(
+            build_output_rows(&cfg, 1, true)[0].detail,
+            "Same language · On device · AI Polish (Clean & Formal) · External API (openrouter.ai)"
+        );
+
+        cfg.styles.email = crate::polish::WritingStyle::Clean;
+        cfg.ai_polish.provider = crate::ai_polish::AiProvider::Ollama;
+        assert_eq!(
+            build_output_rows(&cfg, 1, true)[0].detail,
+            "Same language · On device · AI Polish (Clean) · Local server"
+        );
+
+        cfg.styles.terminal = crate::polish::WritingStyle::Clean;
+        assert_eq!(
+            build_output_rows(&cfg, 1, true)[0].detail,
+            "Same language · Local server · AI Polish"
+        );
+    }
+
+    #[test]
+    fn output_rows_handle_names_availability_and_cycle_order() {
+        let mut cfg = crate::config::Config::default();
+        cfg.translation.profiles.truncate(3);
+        cfg.translation.profiles[0].name = "  Work Mail  ".into();
+        cfg.translation.profiles[1].name = "   ".into();
+        cfg.translation.profiles[1].target = "   ".into();
+        cfg.translation.profiles[1].enabled = false;
+        cfg.translation.profiles[2].in_cycle = false;
+
+        // Master translation switch off: Dictation active, no profile can be requested
+        let off_rows = build_output_rows(&cfg, 4, true);
+        assert!(off_rows[0].active && off_rows[0].request.is_none());
+        assert_eq!(off_rows[1].name, "Work Mail");
+        assert!(off_rows[1].request.is_none() && off_rows[1].detail.contains("Translation off"));
+        assert_eq!(off_rows[2].name, "Profile 2");
+        assert_eq!(off_rows[2].detail, "Local server · Disabled");
+        assert!(off_rows[2].request.is_none());
+        assert!(off_rows[3].request.is_none() && off_rows[3].detail.contains("Translation off"));
+
+        // Invalid bindings make all switches unavailable
+        cfg.translation.enabled = true;
+        let bad_rows = build_output_rows(&cfg, 4, false);
+        assert!(bad_rows.iter().all(|row| row.request.is_none()));
+        assert!(bad_rows[1].detail.contains("Unavailable"));
+        assert!(bad_rows[2].detail.contains("Disabled"));
+
+        // Valid bindings: non-cycle enabled profile is still directly requestable, while Cycle skips it
+        let rows = build_output_rows(&cfg, 4, true);
+        assert_eq!(rows[1].request, Some(Switch { mode: Mode::Direct(0), revision: 4 }));
+        assert_eq!(rows[2].request, None);
+        assert_eq!(rows[3].request, Some(Switch { mode: Mode::Direct(2), revision: 4 }));
+
+        assert!(cfg.translation.select(Mode::Cycle));
+        assert_eq!(cfg.translation.active_index(), Some(0));
+        let step1 = build_output_rows(&cfg, 4, true);
+        assert!(step1[1].active && step1[1].request.is_none());
+        assert_eq!(step1[0].request, Some(Switch { mode: Mode::Normal, revision: 4 }));
+
+        assert!(cfg.translation.select(Mode::Cycle));
+        assert_eq!(cfg.translation.active_index(), None);
+        let step2 = build_output_rows(&cfg, 4, true);
+        assert!(step2[0].active && step2[0].request.is_none());
     }
 }

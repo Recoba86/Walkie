@@ -1,0 +1,147 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'app.walkie.android'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = 'app.walkie.android'
+        buildConfigField "boolean", "HAS_API", "false"
+        minSdk = 33
+        targetSdk = 36
+        versionCode = 12
+        versionName = '0.4.1-preview'
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    flavorDimensions += "delivery"
+    productFlavors {
+        full {
+            dimension = "delivery"
+            buildConfigField "boolean", "HAS_DIRECT_INPUT", "true"
+        }
+        connected {
+            dimension = "delivery"
+            versionNameSuffix = "-connected"
+            buildConfigField "boolean", "HAS_DIRECT_INPUT", "false"
+            buildConfigField "boolean", "HAS_API", "true"
+        }
+        assisted {
+            dimension = "delivery"
+            versionNameSuffix = "-assisted"
+            buildConfigField "boolean", "HAS_DIRECT_INPUT", "true"
+            buildConfigField "boolean", "HAS_API", "true"
+        }
+        clipboard {
+            dimension = "delivery"
+            versionNameSuffix = "-clipboard"
+            buildConfigField "boolean", "HAS_DIRECT_INPUT", "false"
+        }
+    }
+
+    sourceSets {
+        // Only Assisted combines the network editor with a live selection adapter.
+        assisted.java.srcDirs += ['src/full/java', 'src/connected/java']
+        assisted.res.srcDir 'src/connected/res'
+        testAssisted.java.srcDir 'src/testConnected/java'
+        full.java.srcDir 'src/noSelection/java'
+        clipboard.java.srcDir 'src/noSelection/java'
+        connected.java.srcDir 'src/noSelection/java'
+        connected.java.srcDir 'src/clipboard/java'
+        testConnected.java.srcDir 'src/testClipboard/java'
+        full.java.srcDir 'src/offline/java'
+        clipboard.java.srcDir 'src/offline/java'
+    }
+
+    buildTypes {
+        debug {
+            // A developer build must never compete with the signed preview for updates.
+            applicationIdSuffix = '.debug'
+            minifyEnabled = false
+        }
+        release {
+            minifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+        }
+    }
+}
+
+abstract class VerifyNativeArtifactsTask extends DefaultTask {
+    @Internal
+    abstract RegularFileProperty getNativeLibFile()
+
+    @Internal
+    abstract RegularFileProperty getFaModelFile()
+
+    @Internal
+    abstract RegularFileProperty getVadModelFile()
+
+    @TaskAction
+    void verify() {
+        List<File> required = [
+            nativeLibFile.get().asFile,
+            faModelFile.get().asFile,
+            vadModelFile.get().asFile,
+        ]
+        List<String> missing = []
+        required.each { File f ->
+            if (!f.isFile() || f.length() <= 0L) {
+                missing.add(f.path)
+            }
+        }
+
+        if (!missing.isEmpty()) {
+            throw new GradleException(
+                "Refusing to package APK without required Walkie native artifacts (non-empty files):\n  - " +
+                missing.join("\n  - ") +
+                "\nRun ./scripts/prepare-native.sh (or ./scripts/build-apk.sh) first."
+            )
+        }
+    }
+}
+
+def verifyNativeArtifacts = tasks.register('verifyNativeArtifacts', VerifyNativeArtifactsTask) {
+    group = 'verification'
+    description = 'Fails APK packaging if core arm64 native library or required model assets are missing.'
+    nativeLibFile.set(layout.projectDirectory.file('src/main/jniLibs/arm64-v8a/libwalkie_asr.so'))
+    faModelFile.set(layout.projectDirectory.file('src/main/assets/models/fa.tzf.gz'))
+    vadModelFile.set(layout.projectDirectory.file('src/main/assets/models/silero_vad.onnx.gz'))
+    outputs.upToDateWhen { false }
+}
+
+tasks.matching { Task t ->
+    t.name ==~ /(package|bundle)(Full|Clipboard|Connected|Assisted)(Debug|Release)(Bundle)?/
+}.configureEach {
+    dependsOn(verifyNativeArtifacts)
+}
+
+dependencies {
+    // Plain Android framework Java UI only — no AndroidX or third-party dependencies.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.18.1'
+}

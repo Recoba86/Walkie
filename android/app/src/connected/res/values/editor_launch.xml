@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The system decides whether to keep the caller visible before onCreate
+         chooses the selection dialog or the full-screen manual editor. -->
+    <style name="Theme.Walkie.EditorLaunch" parent="Theme.Walkie">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+</resources>

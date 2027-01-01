@@ -8,9 +8,9 @@
 // channel the keyboard hook uses, so the tray can never touch application state
 // directly.
 //
-// The menu is short on purpose. The language is detected, not picked, so the only
-// language entry opens the window's language list; everything else is the window,
-// the two switches and quit.
+// The menu is short on purpose: open Home, switch voice profile when enabled,
+// jump to Translate, History, Settings -> Speech languages or Settings, plus
+// the quick toggles and quit.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -59,6 +59,7 @@ const ID_COPY_LAST: usize = 7;
 const ID_UPDATES: usize = 8;
 const ID_HISTORY: usize = 9;
 const ID_RETRY: usize = 10;
+const ID_TRANSLATE: usize = 11;
 const ID_PROFILE_BASE: usize = 100;
 
 struct Profiles {
@@ -341,9 +342,10 @@ unsafe fn menu(hwnd: HWND) {
     }
 
     let open = wide("Open Walkie");
+    let translate = wide("Translate…");
     let history = wide("History…");
     let copy_last = wide("Copy Last Dictation");
-    let langs = wide("Languages…");
+    let langs = wide("Speech Languages…");
     let settings = wide("Settings…");
     let live = wide("Live preview while speaking");
     let startup = wide("Start with Windows");
@@ -366,14 +368,16 @@ unsafe fn menu(hwnd: HWND) {
                 }
             }
         }
-        AppendMenuW(menu, MF_STRING, ID_HISTORY, history.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_COPY_LAST, copy_last.as_ptr());
         if RETRY_AVAILABLE.load(Ordering::Acquire) {
             AppendMenuW(menu, MF_STRING, ID_RETRY, wide("Retry Translation").as_ptr());
         }
-        AppendMenuW(menu, MF_STRING, ID_LANGS, langs.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_STRING, ID_TRANSLATE, translate.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_HISTORY, history.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_LANGS, langs.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_SETTINGS, settings.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let mode = if LIVE.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING };
         AppendMenuW(menu, mode, ID_LIVE, live.as_ptr());
         let flags = if autostart::is_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -411,6 +415,7 @@ unsafe fn menu(hwnd: HWND) {
                 None
             }
             ID_HOME => Some(Cmd::OpenHome),
+            ID_TRANSLATE => Some(Cmd::OpenTranslations),
             ID_HISTORY => Some(Cmd::OpenHistory),
             ID_COPY_LAST => Some(Cmd::CopyLast),
             ID_RETRY => {

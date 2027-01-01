@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Walkie Android native offline Persian ASR (JNI bridge over pinned tinyasr).
+
+[workspace]
+
+[package]
+name = "walkie_asr"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+description = "Native JNI bridge for offline Persian speech recognition using tinyasr"
+publish = false
+
+[lib]
+name = "walkie_asr"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni-sys = "0.3"
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "169abbc3984a909935e89b4b538fa70844863233" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

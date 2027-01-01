@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand & Header -->
+    <string name="walkie_ui_brand_title">واکی</string>
+    <string name="walkie_ui_brand_tagline">تایپ صوتی فارسی آفلاین</string>
+    <string name="walkie_ui_offline_pill">۱۰۰٪ آفلاین</string>
+
+    <!-- Prominent Disclosure (Direct Input) -->
+    <string name="walkie_ui_disclosure_kicker">بررسی دسترسی</string>
+    <string name="walkie_ui_disclosure_title">دسترسی Accessibility برای درج مستقیم</string>
+    <string name="walkie_ui_disclosure_intro">این روش اختیاری است. پیش از رفتن به تنظیمات اندروید، این نکات را مرور کنید.</string>
+    <string name="walkie_ui_disclosure_p1_title">دسترسی اختیاری و حساس</string>
+    <string name="walkie_ui_disclosure_p1_body">این مجوز اختیاری و گسترده است. اتصال ورودی اندروید می‌تواند امکان خواندن و نوشتن در کادر فعال را بدهد، اما واکی فقط برای درج متن از آن استفاده می‌کند.</string>
+    <string name="walkie_ui_disclosure_p2_title">فقط برای درج متن شما</string>
+    <string name="walkie_ui_disclosure_p2_body">واکی فقط متن نهایی گفتار شما را در محل مکان‌نما وارد می‌کند.</string>
+    <string name="walkie_ui_disclosure_p3_title">بدون خواندن متن قبلی، تاریخچه یا اینترنت</string>
+    <string name="walkie_ui_disclosure_p3_body">واکی متن قبلی کادر را نمی‌خواند، تاریخچهٔ صدا یا متن در خود نگه نمی‌دارد و مجوز اینترنت ندارد.</string>
+    <string name="walkie_ui_disclosure_p4_title">کادرهای رمز و نبود کپی خودکار</string>
+    <string name="walkie_ui_disclosure_p4_body">فقط کادرهایی مسدود می‌شوند که برنامهٔ مقصد آن‌ها را به‌عنوان رمز عبور یا خصوصی مشخص کرده باشد. در صورت انجام نشدن درج، متن در کلیپ‌بورد کپی نمی‌شود.</string>
+    <string name="walkie_ui_disclosure_p5_title">اختیاری و قابل لغو</string>
+    <string name="walkie_ui_disclosure_p5_body">اگر نپذیرید، به انتخاب کلیپ‌بورد برمی‌گردید. بعداً هم هر وقت خواستید می‌توانید این دسترسی را خاموش کنید.</string>
+    <string name="walkie_ui_disclosure_accept">موافقم، باز کردن تنظیمات</string>
+    <string name="walkie_ui_disclosure_decline">بازگشت به کلیپ‌بورد</string>
+
+    <!-- Permissions Screen -->
+    <string name="walkie_ui_perm_title">دسترسی‌های واکی</string>
+
+    <!-- Permission 1: Overlay -->
+    <string name="walkie_ui_perm_overlay_title">نمایش روی برنامه‌ها</string>
+
+    <!-- Permission 2: Microphone -->
+    <string name="walkie_ui_perm_mic_title">میکروفون</string>
+
+    <string name="walkie_ui_a11y_still_on_note">سرویس Accessibility هنوز در اندروید روشن است، اما واکی روی کلیپ‌بورد کار می‌کند.</string>
+
+    <!-- Status Banners & Errors -->
+    <string name="walkie_ui_banner_clipboard_kept">روش کلیپ‌بورد فعال ماند و نیازی به Accessibility نیست.</string>
+    <string name="walkie_ui_banner_direct_revoked">درج مستقیم لغو شد و روش به کلیپ‌بورد برگشت.</string>
+    <string name="walkie_ui_banner_bubble_started">حباب میکروفون روشن شد.</string>
+    <string name="walkie_ui_banner_bubble_stopped">حباب میکروفون متوقف شد.</string>
+    <string name="walkie_ui_banner_start_failed">شروع حباب ممکن نشد. مجوزها را بررسی کنید و دوباره بزنید.</string>
+    <string name="walkie_ui_banner_settings_failed">باز کردن صفحهٔ تنظیمات ممکن نشد. لطفاً آن را دستی از تنظیمات اندروید باز کنید.</string>
+    <string name="walkie_ui_banner_mic_granted">مجوز میکروفون فعال شد.</string>
+    <string name="walkie_ui_banner_mic_denied">مجوز میکروفون داده نشد.</string>
+    <string name="walkie_ui_banner_notif_granted">اعلان فعال شد.</string>
+    <string name="walkie_ui_banner_notif_skipped">اعلان اختیاری است و بدون آن هم واکی کار می‌کند.</string>
+
+    <!-- Accessibility Content Descriptions -->
+    <string name="walkie_ui_cd_logo">نشان واکی</string>
+    <string name="walkie_ui_cd_hero">موج صوتی و میکروفون آفلاین واکی</string>
+
+    <!-- API Editions (Connected & Assisted) Floating Mic & Editor Copy -->
+    <string name="walkie_ui_assisted_pill">API + درج مستقیم</string>
+
+    <!-- Text Editor Card (API Editions) -->
+    <string name="walkie_ui_editor_cd_open">باز کردن ویرایشگر متن واکی برای چسباندن و ویرایش دستی بدون نیاز به میکروفون یا حباب</string>
+    <string name="walkie_ui_editor_open_failed">باز کردن ویرایشگر متن ممکن نشد.</string>
+
+    <!-- Assisted Prominent Accessibility Disclosure (Direct Dictation + Separate Selection Opt-In) -->
+    <string name="walkie_ui_assisted_disclosure_title">دسترسی Accessibility برای درج مستقیم</string>
+    <string name="walkie_ui_assisted_disclosure_intro">این دسترسی اختیاری است. پیش از رفتن به تنظیمات اندروید، دقیقاً ببینید واکی در نسخهٔ Assisted چه کاری انجام می‌دهد.</string>
+    <string name="walkie_ui_assisted_disclosure_p1_title">دسترسی اختیاری و حساس</string>
+    <string name="walkie_ui_assisted_disclosure_p1_body">این مجوز اختیاری و گسترده است و از اتصال ورودی اندروید (IME) استفاده می‌کند. در حالت درج مستقیم، واکی به‌طور پیش‌فرض فقط برای درج متن گفتار از آن استفاده می‌کند.</string>
+    <string name="walkie_ui_assisted_disclosure_p2_title">درج گفتار و رضایت جداگانه برای ویرایش متن انتخاب‌شده</string>
+    <string name="walkie_ui_assisted_disclosure_p2_body">متن نهایی گفتار شما در محل مکان‌نما وارد می‌شود. اگر بعداً گزینهٔ جداگانهٔ «ویرایش مستقیم متن انتخاب‌شده» را هم با رضایت مستقل روشن کنید، واکی فقط هنگام لمس کارهای ویرایش در منوی حباب، همان بخش انتخابی کادر فعال را از طریق IME می‌خواند.</string>
+    <string name="walkie_ui_assisted_disclosure_p3_title">بدون خواندن در پس‌زمینه و راستی‌آزمایی پیش از جایگزینی</string>
+    <string name="walkie_ui_assisted_disclosure_p3_body">واکی در پس‌زمینه متن کادرها را نمی‌خواند و تا وقتی رضایت جداگانهٔ ویرایش متن انتخاب‌شده خاموش است، متن قبلی کادر را نمی‌خواند. این نسخه مجوز اینترنت دارد: متن فقط با تنظیم API و درخواست صریح شما ارسال می‌شود (صدا روی گوشی می‌ماند) و پیش از جایگزینی، انتخاب هدف راستی‌آزمایی می‌شود.</string>
+    <string name="walkie_ui_assisted_disclosure_p4_title">کادرهای رمز و نبود کپی خودکار</string>
+    <string name="walkie_ui_assisted_disclosure_p4_body">کادرهایی که برنامهٔ مقصد آن‌ها را به‌عنوان رمز عبور یا خصوصی مشخص کرده باشد مسدود می‌شوند. در صورت انجام نشدن درج یا جایگزینی، متن به‌طور خودکار در کلیپ‌بورد کپی نمی‌شود.</string>
+    <string name="walkie_ui_assisted_disclosure_p5_title">اختیاری و قابل لغو</string>
+    <string name="walkie_ui_assisted_disclosure_p5_body">اگر نپذیرید، به انتخاب کلیپ‌بورد برمی‌گردید. هر زمان هم که از حالت درج مستقیم خارج شوید یا Accessibility را خاموش کنید، رضایت ویرایش مستقیم متن انتخاب‌شده هم پاک می‌شود.</string>
+
+    <!-- Assisted Separate Consent for Direct Selection Editing -->
+    <string name="walkie_ui_selection_disclosure_kicker">رضایت جداگانه</string>
+    <string name="walkie_ui_selection_disclosure_title">ویرایش مستقیم متن انتخاب‌شده از منوی حباب</string>
+    <string name="walkie_ui_selection_disclosure_intro">این قابلیت جدا از درج مستقیم گفتار است و به‌طور پیش‌فرض خاموش است. پیش از فعال‌سازی، این نکات را مرور کنید.</string>
+    <string name="walkie_ui_selection_disclosure_p1_title">خواندن فقط بخش انتخاب‌شده، فقط در لحظهٔ درخواست</string>
+    <string name="walkie_ui_selection_disclosure_p1_body">واکی فقط وقتی خودتان در منوی حباب آماده روی «اصلاح گرامر»، «رسمی‌تر» یا «ترجمه» بزنید، همان بخش انتخاب‌شدهٔ کادر فعال را از طریق اتصال ورودی اندروید (IME) می‌خواند و هرگز در پس‌زمینه متن نمی‌خواند.</string>
+    <string name="walkie_ui_selection_disclosure_p2_title">ارسال به API تنظیم‌شدهٔ شما با پیش‌نمایش پیش‌فرض</string>
+    <string name="walkie_ui_selection_disclosure_p2_body">متن انتخاب‌شده به‌طور پیش‌فرض در پیش‌نمایش باز می‌شود و فقط با تأیید صریح شما به سرور HTTPS تنظیم‌شده فرستاده می‌شود. اگر گزینهٔ «جایگزینی فوری» را جداگانه روشن کنید، با همان لمس کار ویرایش به API ارسال می‌شود. صدا هرگز ارسال نمی‌شود.</string>
+    <string name="walkie_ui_selection_disclosure_p3_title">راستی‌آزمایی پیش از جایگزینی و کادرهای حساس</string>
+    <string name="walkie_ui_selection_disclosure_p3_body">پیش از جایگزینی، انتخاب کادر هدف دوباره راستی‌آزمایی می‌شود تا متن تغییرکرده یا اشتباه بازنویسی نشود. کادرهای رمز عبور و خصوصی مسدود می‌شوند و در کادرهای فقط‌خواندنی جایگزینی انجام نمی‌شود.</string>
+    <string name="walkie_ui_selection_disclosure_p4_title">اختیاری و قابل لغو در هر زمان</string>
+    <string name="walkie_ui_selection_disclosure_p4_body">هر زمان خواستید می‌توانید این گزینه را خاموش کنید. با خروج از حالت درج مستقیم نیز این رضایت به‌طور خودکار پاک می‌شود.</string>
+    <string name="walkie_ui_selection_disclosure_accept">موافقم، فعال کردن ویرایش مستقیم انتخاب</string>
+    <string name="walkie_ui_selection_disclosure_decline">انصراف و ماندن روی ویرایشگر دستی</string>
+
+    <string name="walkie_ui_banner_selection_enabled">ویرایش مستقیم متن انتخاب‌شده با رضایت جداگانه فعال شد.</string>
+    <string name="walkie_ui_banner_selection_declined">ویرایش مستقیم متن انتخاب‌شده خاموش ماند.</string>
+    <string name="walkie_ui_banner_selection_needs_direct">برای این گزینه ابتدا حالت درج مستقیم و دسترسی Accessibility را فعال کنید.</string>
+</resources>

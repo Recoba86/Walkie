@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Legacy manifest label fallback until manifest switches to walkie_editor_title -->
+    <string name="walkie_editor_process_text_label">ویرایش متن واکی</string>
+
+    <!-- Header & Context Badges -->
+    <string name="walkie_editor_title">ویرایش متن واکی</string>
+    <string name="walkie_editor_subtitle">اصلاح گرامر، رسمی‌تر کردن یا ترجمهٔ دستی متن</string>
+    <string name="walkie_editor_close">بستن</string>
+    <string name="walkie_editor_badge_manual">ویرایش دستی</string>
+    <string name="walkie_editor_popup_title">ویرایش با واکی</string>
+    <string name="walkie_editor_badge_popup">پنجرهٔ سریع</string>
+
+    <!-- Destination & Explicit Consent -->
+    <string name="walkie_editor_dest_ready">مقصد ارسال: %1$s</string>
+    <string name="walkie_editor_dest_fallback">سرور API تنظیم‌شده</string>
+    <string name="walkie_editor_dest_consent_note">متن به‌صورت خودکار خوانده یا ارسال نمی‌شود؛ ارسال فقط با لمس دکمهٔ ارسال انجام می‌شود.</string>
+    <string name="walkie_editor_popup_consent_note">متن را بچسبانید و دکمهٔ ارسال را بزنید. بدون لمس شما چیزی خوانده یا فرستاده نمی‌شود.</string>
+    <string name="walkie_editor_unconfigured_title">سرور ویرایش متن تنظیم نشده است</string>
+    <string name="walkie_editor_unconfigured_body">برای ویرایش یا ترجمهٔ دستی متن، ابتدا نشانی HTTPS و نام مدل را در تنظیمات API واکی وارد و ذخیره کنید.</string>
+    <string name="walkie_editor_popup_unconfigured_body">برای ویرایش یا ترجمهٔ متن، ابتدا نشانی HTTPS و نام مدل را در تنظیمات API واکی ذخیره کنید.</string>
+    <string name="walkie_editor_btn_open_settings">تنظیمات API در واکی</string>
+
+    <!-- Source Input & Explicit Paste -->
+    <string name="walkie_editor_source_label">متن برای ویرایش</string>
+    <string name="walkie_editor_popup_source_label">متن</string>
+    <string name="walkie_editor_source_hint_manual">متن را اینجا تایپ کنید یا دستی بچسبانید…</string>
+    <string name="walkie_editor_source_hint_popup">متن را اینجا بچسبانید یا تایپ کنید…</string>
+    <string name="walkie_editor_btn_paste">چسباندن</string>
+    <string name="walkie_editor_btn_paste_and_run_grammar">چسباندن و اصلاح</string>
+    <string name="walkie_editor_btn_paste_and_run_formal">چسباندن و رسمی‌تر</string>
+    <string name="walkie_editor_btn_paste_and_run_translate">چسباندن و ترجمه</string>
+    <string name="walkie_editor_counter">%1$d / %2$d</string>
+
+    <!-- Edit & Translation Modes -->
+    <string name="walkie_editor_mode_label">نوع عملیات</string>
+    <string name="walkie_editor_mode_grammar_title">اصلاح گرامر</string>
+    <string name="walkie_editor_mode_grammar_desc">گرامر، املا و نشانه‌گذاری با حفظ لحن</string>
+    <string name="walkie_editor_mode_formal_title">رسمی‌تر</string>
+    <string name="walkie_editor_mode_formal_desc">لحن محترمانه و اداری</string>
+    <string name="walkie_editor_mode_translate_title">ترجمه به %1$s</string>
+    <string name="walkie_editor_mode_translate_desc">ترجمهٔ روان و دقیق متن به %1$s</string>
+    <string name="walkie_editor_translate_target_fallback">زبان انتخابی</string>
+
+    <!-- Submit & Cancellation -->
+    <string name="walkie_editor_btn_submit">ارسال برای ویرایش</string>
+    <string name="walkie_editor_btn_submit_grammar">ارسال برای اصلاح گرامر</string>
+    <string name="walkie_editor_btn_submit_formal">ارسال برای رسمی‌تر کردن</string>
+    <string name="walkie_editor_btn_submit_translate">ارسال برای ترجمه به %1$s</string>
+    <string name="walkie_editor_btn_submitting">در حال پردازش…</string>
+    <string name="walkie_editor_loading_grammar">در حال اصلاح گرامر…</string>
+    <string name="walkie_editor_loading_formal">در حال رسمی‌تر کردن…</string>
+    <string name="walkie_editor_loading_translate">در حال ترجمه به %1$s…</string>
+    <string name="walkie_editor_btn_cancel">لغو</string>
+
+    <!-- Preview & Output Actions -->
+    <string name="walkie_editor_preview_title">پیش‌نمایش نتیجه</string>
+    <string name="walkie_editor_btn_copy">کپی نتیجه</string>
+    <string name="walkie_editor_btn_copy_and_close">کپی و بازگشت</string>
+
+    <!-- Status & Error Messages -->
+    <string name="walkie_editor_info_copied">نتیجه در کلیپ‌بورد کپی شد.</string>
+    <string name="walkie_editor_info_cancelled">درخواست لغو شد.</string>
+    <string name="walkie_editor_info_paste_hint">برای چسباندن، داخل کادر متن نگه دارید و Paste را بزنید.</string>
+    <string name="walkie_editor_err_empty">ابتدا متنی وارد کنید یا بچسبانید.</string>
+    <string name="walkie_editor_err_too_long">متن از سقف مجاز (%1$d نویسه) بیشتر است. برای جلوگیری از ارسال ناقص، کمی آن را کوتاه کنید.</string>
+    <string name="walkie_editor_err_invalid_chars">متن شامل نویسه‌های نامعتبر است.</string>
+    <string name="walkie_editor_err_not_configured">سرور ویرایش متن تنظیم نشده است. ابتدا تنظیمات API واکی را کامل کنید.</string>
+    <string name="walkie_editor_err_config_changed">تنظیمات سرور یا زبان ترجمه تغییر کرده است. مقصد جدید را بررسی کنید و دوباره بزنید.</string>
+    <string name="walkie_editor_err_auth">دسترسی به سرور رد شد. کلید API را در تنظیمات واکی بررسی کنید.</string>
+    <string name="walkie_editor_err_rate_limit">محدودیت درخواست سرور (۴۲۹). کمی صبر کنید و دوباره تلاش کنید.</string>
+    <string name="walkie_editor_err_not_found">مسیر سرور یا نام مدل پیدا نشد. تنظیمات API را بررسی کنید.</string>
+    <string name="walkie_editor_err_server">سرور موقتاً در دسترس نیست. کمی بعد دوباره تلاش کنید.</string>
+    <string name="walkie_editor_err_timeout">زمان پاسخ سرور به پایان رسید. اتصال اینترنت را بررسی کنید.</string>
+    <string name="walkie_editor_err_oversized">پاسخ سرور بیش از حد طولانی بود.</string>
+    <string name="walkie_editor_err_empty_response">پاسخ معتبری از سرور دریافت نشد. دوباره تلاش کنید.</string>
+    <string name="walkie_editor_err_generic">پردازش متن انجام نشد. اتصال اینترنت و تنظیمات سرور را بررسی کنید.</string>
+    <string name="walkie_editor_err_copy_failed">کپی در کلیپ‌بورد انجام نشد.</string>
+    <string name="walkie_editor_err_open_settings_failed">باز کردن تنظیمات واکی ممکن نشد.</string>
+</resources>

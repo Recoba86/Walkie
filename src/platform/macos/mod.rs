@@ -669,6 +669,7 @@ fn run_core_loop(
         devices: Vec::new(),
     };
     spawn_device_refresh(&app.tx);
+    let translation_err = translation::configure(&mut app.cfg).err();
 
     let initial_status = if hook.is_some() { "Ready" } else { "Permissions needed" };
     let initial_detail = if hook.is_some() {
@@ -680,10 +681,9 @@ fn run_core_loop(
 
     if !args.background {
         let at_login = autostart::launched_at_login();
-        if !app.persisted_cfg.onboarding_done
-            || hook.is_none()
-            || at_login && permissions::missing_summary().is_some()
-        {
+        if !app.persisted_cfg.onboarding_done {
+            home::open_tab(app.tx.clone(), home::TAB_HOME);
+        } else if hook.is_none() || (at_login && permissions::missing_summary().is_some()) {
             home::open_tab(app.tx.clone(), home::TAB_SETTINGS);
         } else if !at_login {
             home::show(app.tx.clone());
@@ -711,7 +711,7 @@ fn run_core_loop(
             }
         };
     }
-    if let Err(error) = translation::configure(&mut app.cfg) {
+    if let Some(error) = translation_err {
         show_alert("Translation profiles", &error, true);
     }
     let mut queued = std::collections::VecDeque::new();
@@ -824,11 +824,25 @@ fn run_core_loop(
                     Ok(true) => {
                         let label = app.cfg.translation.label();
                         panels::show_profile(label.clone());
-                        if !translations.busy() { publish(&pools, &app, "Ready", &label, detector.is_some()); }
+                        let (status, detail) = if translations.busy() {
+                            ("Translating…", "Esc to cancel")
+                        } else if dictations.busy() {
+                            ("Polishing…", "Esc to cancel")
+                        } else {
+                            (if hook.is_some() { "Ready" } else { "Permissions needed" }, label.as_str())
+                        };
+                        publish(&pools, &app, status, detail, detector.is_some());
                     }
                     result => {
                         panels::hide_pill();
-                        if !translations.busy() { publish(&pools, &app, "Ready", "Profile not changed", detector.is_some()); }
+                        let (status, detail) = if translations.busy() {
+                            ("Translating…", "Esc to cancel")
+                        } else if dictations.busy() {
+                            ("Polishing…", "Esc to cancel")
+                        } else {
+                            (if hook.is_some() { "Ready" } else { "Permissions needed" }, "Profile not changed")
+                        };
+                        publish(&pools, &app, status, detail, detector.is_some());
                         if let Err(error) = result { show_alert("Profile not changed", &error, true); }
                     }
                 }
@@ -1238,18 +1252,22 @@ fn run_core_loop(
                     publish(&pools, &app, "Ready", detail, detector.is_some());
                 }
                 Cmd::DeleteHistory(id) => {
-                    let detail = match app.history.delete(id) {
-                        Ok(_) => String::from("History entry removed"),
-                        Err(e) => format!("Could not update history file: {e}"),
-                    };
-                    publish(&pools, &app, "Ready", &detail, detector.is_some());
+                    match app.history.delete(id) {
+                        Ok(_) => publish(&pools, &app, "Ready", "History entry removed", detector.is_some()),
+                        Err(error) => {
+                            publish(&pools, &app, "History storage error", &error, detector.is_some());
+                            show_alert("Could not remove history entry", &error, true);
+                        }
+                    }
                 }
                 Cmd::ClearHistory => {
-                    let detail = match app.history.clear() {
-                        Ok(()) => String::from("History cleared"),
-                        Err(e) => format!("Could not clear history file: {e}"),
-                    };
-                    publish(&pools, &app, "Ready", &detail, detector.is_some());
+                    match app.history.clear() {
+                        Ok(()) => publish(&pools, &app, "Ready", "History cleared", detector.is_some()),
+                        Err(error) => {
+                            publish(&pools, &app, "History storage error", &error, detector.is_some());
+                            show_alert("Could not clear history", &error, true);
+                        }
+                    }
                 }
                 Cmd::SetHistoryPolicy { enabled, store_raw, retention_days } => {
                     if let Err(error) = app.history.save_policy(
@@ -1400,6 +1418,7 @@ fn run_core_loop(
                             hotkey::set_chord(parsed);
                             app.chord = parsed;
                             app.cfg.chord = saved;
+                            app.cfg.onboarding_done = app.persisted_cfg.onboarding_done;
                             if changed && let Err(error) = translation::configure(&mut app.cfg) {
                                 show_alert("Translation profiles", &error, true);
                             }
@@ -1447,7 +1466,11 @@ fn run_core_loop(
                         continue;
                     }
                     app.cfg.ai_polish = app.persisted_cfg.ai_polish.clone();
-                    if translations.uses_ai() {
+                    if translations.invalidated_by_ai_save(
+                        &app.cfg.ai_polish,
+                        api_key_update.as_deref(),
+                        clear_api_key,
+                    ) {
                         if translations.busy() { panels::hide_preview(); }
                         translations.reset();
                     }
@@ -1596,6 +1619,7 @@ fn run_core_loop(
                                 show_alert("Translation profiles", &error, true);
                             }
                             app.persisted_cfg.onboarding_done = true;
+                            app.cfg.onboarding_done = true;
                             tray::set_tooltip(format!("Walkie — hold {}", parsed.describe()));
                         }
                         Err(e) => show_alert("Shortcut not changed", &e, true),
@@ -1625,6 +1649,7 @@ fn run_core_loop(
                                 tray::set_autostart(now);
                             }
                             Err(e) => {
+                                publish(&pools, &app, "Not saved", &e, detector.is_some());
                                 show_alert("Could not change login item", &e, true);
                                 continue;
                             }
@@ -1744,6 +1769,8 @@ fn publish(pools: &Pools, app: &CoreApp, status: &str, detail: &str, detecting: 
         styles: app.cfg.styles.clone(),
         translation: app.cfg.translation.clone(),
         translation_enabled: app.cfg.translation.enabled,
+        voice_outputs: translation::output_rows(&app.cfg),
+        onboarding_done: app.persisted_cfg.onboarding_done,
         ai_polish: app.cfg.ai_polish.clone(),
         ai_has_saved_key: crate::secret::has_ai_api_key(&app.cfg.ai_polish),
         ai_test_status: app.ai_test_status.clone(),

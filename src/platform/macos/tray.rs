@@ -135,6 +135,11 @@ define_class!(
             let _ = self.ivars().tx.send(Event::Cmd(Cmd::OpenHome));
         }
 
+        #[unsafe(method(onOpenTranslate:))]
+        fn on_open_translate(&self, _sender: Option<&AnyObject>) {
+            let _ = self.ivars().tx.send(Event::Cmd(Cmd::OpenTranslations));
+        }
+
         #[unsafe(method(onOpenHistory:))]
         fn on_open_history(&self, _sender: Option<&AnyObject>) {
             let _ = self.ivars().tx.send(Event::Cmd(Cmd::OpenHistory));
@@ -241,10 +246,15 @@ pub fn init(mtm: MainThreadMarker, tx: Sender<Event>, tip: &str, live: bool, aut
 
     let menu = NSMenu::new(mtm);
     let open_home = make_item(mtm, "Open Walkie", sel!(onOpenHome:), &target);
-    let open_history = make_item(mtm, "History…", sel!(onOpenHistory:), &target);
     let copy_last = make_item(mtm, "Copy Last Dictation", sel!(onCopyLast:), &target);
-    let languages = make_item(mtm, "Languages…", sel!(onOpenLanguages:), &target);
-    let settings = make_item(mtm, "Settings & Shortcut…", sel!(onOpenSettings:), &target);
+    let retry_item = make_item(mtm, "Retry Translation", sel!(onRetryTranslation:), &target);
+    retry_item.setHidden(true);
+    let profile_item = NSMenuItem::new(mtm);
+    profile_item.setHidden(true);
+    let open_translate = make_item(mtm, "Translate…", sel!(onOpenTranslate:), &target);
+    let open_history = make_item(mtm, "History…", sel!(onOpenHistory:), &target);
+    let languages = make_item(mtm, "Speech Languages…", sel!(onOpenLanguages:), &target);
+    let settings = make_item(mtm, "Settings…", sel!(onOpenSettings:), &target);
     let live_item = make_item(mtm, "Live preview while speaking", sel!(onToggleLive:), &target);
     live_item.setState(if live { NSControlStateValueOn } else { NSControlStateValueOff });
     let autostart_item = make_item(mtm, "Start at login", sel!(onToggleAutostart:), &target);
@@ -253,15 +263,12 @@ pub fn init(mtm: MainThreadMarker, tx: Sender<Event>, tip: &str, live: bool, aut
     let quit = make_item(mtm, "Quit Walkie", sel!(onQuit:), &target);
 
     menu.addItem(&open_home);
-    menu.addItem(&open_history);
-    menu.addItem(&copy_last);
-    let retry_item = make_item(mtm, "Retry Translation", sel!(onRetryTranslation:), &target);
-    retry_item.setHidden(true);
-    menu.addItem(&retry_item);
-    let profile_item = NSMenuItem::new(mtm);
-    profile_item.setHidden(true);
     menu.addItem(&profile_item);
+    menu.addItem(&copy_last);
+    menu.addItem(&retry_item);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&open_translate);
+    menu.addItem(&open_history);
     menu.addItem(&languages);
     menu.addItem(&settings);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -321,6 +328,7 @@ pub fn set_profiles(config: &TranslationConfig) {
 
 pub fn set_retry(available: bool) {
     DispatchQueue::main().exec_async(move || TRAY.with(|cell| {
+        super::home::set_retry_available(available);
         if let Some(state) = cell.borrow().as_ref() { state.retry_item.setHidden(!available); }
     }));
 }

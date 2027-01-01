@@ -1,4 +1,4 @@
-use super::{Mode, Profile, Selection, Session, Switch, TranslationConfig};
+use super::{Mode, OutputRow, Profile, Selection, Session, Switch, TranslationConfig};
 use crate::app::Ptt;
 use crate::ai_polish::{self, AiPolishConfig};
 use crate::app::Event;
@@ -56,18 +56,34 @@ impl TranslationConfig {
     }
 }
 
+pub fn output_rows(cfg: &Config) -> Vec<OutputRow> {
+    let revision = revision();
+    let bindings_ok = cfg.translation.bindings(&cfg.chord).is_ok();
+    super::build_output_rows(cfg, revision, bindings_ok)
+}
+
 pub fn switch(request: Switch, cfg: &mut Config, persisted: &mut Config) -> Result<bool, String> {
+    switch_with(request, cfg, persisted, config::save, tray::set_profiles)
+}
+
+fn switch_with(
+    request: Switch,
+    cfg: &mut Config,
+    persisted: &mut Config,
+    write: impl FnOnce(&Config) -> Result<(), String>,
+    update_tray: impl FnOnce(&TranslationConfig),
+) -> Result<bool, String> {
     if request.revision != revision() || !cfg.translation.enabled { return Ok(false); }
     cfg.translation.bindings(&cfg.chord)?;
     let mut next = cfg.translation.clone();
     if !next.select(request.mode) { return Ok(false); }
     if next.remember && next.active_id != persisted.translation.active_id {
         let candidate = Config { translation: next.clone(), ..persisted.clone() };
-        config::save(&candidate)?;
+        write(&candidate)?;
         *persisted = candidate;
     }
     cfg.translation = next;
-    tray::set_profiles(&cfg.translation);
+    update_tray(&cfg.translation);
     Ok(true)
 }
 
@@ -123,7 +139,11 @@ fn save_with(
         if cfg.ai_polish.model.trim().is_empty() {
             return Err("Save an AI model first".into());
         }
-        ai_polish::validate_endpoint(&cfg.ai_polish)?;
+        // Editing existing profiles must keep working without DNS. Changes to the
+        // connection and every outgoing request validate the endpoint separately.
+        if !cfg.translation.requires_ai_provider() {
+            ai_polish::validate_endpoint(&cfg.ai_polish)?;
+        }
     }
     settings.active_id = cfg.translation.active_id.clone();
     settings.reconcile();
@@ -142,6 +162,44 @@ fn save_with(
 
 const RETRY_WINDOW: Duration = Duration::from_secs(60);
 
+fn same_ai_connection(a: &AiPolishConfig, b: &AiPolishConfig) -> bool {
+    a.provider == b.provider
+        && a.endpoint == b.endpoint
+        && a.model == b.model
+        && a.api_key_env == b.api_key_env
+}
+
+fn ai_save_invalidates(
+    previous: &AiPolishConfig,
+    next: &AiPolishConfig,
+    api_key_update: Option<&str>,
+    clear_api_key: bool,
+) -> bool {
+    clear_api_key
+        || api_key_update.is_some_and(|key| !key.trim().is_empty())
+        || !same_ai_connection(previous, next)
+}
+
+fn job_invalidated_by_ai_save(
+    profile: &Profile,
+    provider: &AiPolishConfig,
+    next: &AiPolishConfig,
+    api_key_update: Option<&str>,
+    clear_api_key: bool,
+) -> bool {
+    !profile.offline && ai_save_invalidates(provider, next, api_key_update, clear_api_key)
+}
+
+fn completion_allowed(
+    cfg: &Config,
+    profile: &Profile,
+    provider: &AiPolishConfig,
+) -> bool {
+    (profile.offline || same_ai_connection(provider, &cfg.ai_polish))
+        && cfg.translation.enabled
+        && cfg.translation.profiles.contains(profile)
+}
+
 fn retry_allowed(
     cfg: &Config,
     profile: &Profile,
@@ -149,10 +207,8 @@ fn retry_allowed(
     elapsed: Duration,
 ) -> bool {
     elapsed < RETRY_WINDOW
-        && (profile.offline || provider == &cfg.ai_polish)
-        && cfg.translation.enabled
         && profile.enabled
-        && cfg.translation.profiles.contains(profile)
+        && completion_allowed(cfg, profile, provider)
 }
 
 /// Words that were spoken but could not be typed stay available in History, unless
@@ -200,6 +256,26 @@ pub struct Pipeline {
 impl Pipeline {
     pub fn uses_ai(&self) -> bool {
         self.pending.as_ref().or(self.retry.as_ref()).is_some_and(|job| !job.profile.offline)
+    }
+
+    pub fn invalidated_by_ai_save(
+        &self,
+        next: &AiPolishConfig,
+        api_key_update: Option<&str>,
+        clear_api_key: bool,
+    ) -> bool {
+        [self.pending.as_ref(), self.retry.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|job| {
+                job_invalidated_by_ai_save(
+                    &job.profile,
+                    &job.provider,
+                    next,
+                    api_key_update,
+                    clear_api_key,
+                )
+            })
     }
 
     pub fn reset(&mut self) {
@@ -364,10 +440,7 @@ impl Pipeline {
         if let Err(error) = session.check() {
             return Some(Err(error));
         }
-        if (!job.profile.offline && job.provider != cfg.ai_polish)
-            || !cfg.translation.enabled
-            || !cfg.translation.profiles.contains(&job.profile)
-        {
+        if !completion_allowed(cfg, &job.profile, &job.provider) {
             return Some(Err("Settings changed — translation discarded".into()));
         }
         let text = match result {
@@ -516,6 +589,22 @@ mod tests {
     }
 
     #[test]
+    fn editing_existing_online_profiles_does_not_need_network_access() {
+        let mut cfg = Config::default();
+        cfg.translation.enabled = true;
+        cfg.ai_polish.provider = crate::ai_polish::AiProvider::OpenAiCompat;
+        cfg.ai_polish.endpoint = "https://example.invalid/v1".into();
+        let mut persisted = cfg.clone();
+        let mut edit = cfg.translation.clone();
+        edit.profiles[0].name = "Updated".into();
+        let result = save_with(edit, &mut cfg, &mut persisted, |candidate| {
+            assert_eq!(candidate.translation.profiles[0].name, "Updated");
+            Err("reached local save".into())
+        });
+        assert_eq!(result, Err("reached local save".into()));
+    }
+
+    #[test]
     fn failed_profile_save_keeps_runtime_and_persisted_settings() {
         let mut config = Config::default();
         let mut persisted = config.clone();
@@ -595,6 +684,126 @@ mod tests {
     }
 
     #[test]
+    fn writing_only_ai_polish_changes_do_not_invalidate_ai_translation() {
+        let mut cfg = Config::default();
+        cfg.translation.enabled = true;
+        cfg.ai_polish.provider = ai_polish::AiProvider::OpenAiCompat;
+        cfg.ai_polish.endpoint = "https://api.openai.com/v1/chat/completions".into();
+        cfg.ai_polish.model = "gpt-4o-mini".into();
+        cfg.ai_polish.api_key_env = "OPENAI_API_KEY".into();
+        let profile = cfg.translation.profiles[0].clone();
+        let started_provider = cfg.ai_polish.clone();
+
+        // Changing writing-only AI Polish fields (mode flags and timeout) keeps the shared
+        // AI connection intact for completion, retry, and SaveAiPolish invalidation.
+        cfg.ai_polish.enabled = !cfg.ai_polish.enabled;
+        cfg.ai_polish.enhance_clean = !cfg.ai_polish.enhance_clean;
+        cfg.ai_polish.normal_only = !cfg.ai_polish.normal_only;
+        cfg.ai_polish.timeout_secs = started_provider.timeout_secs + 12;
+
+        assert!(same_ai_connection(&started_provider, &cfg.ai_polish));
+        assert!(completion_allowed(&cfg, &profile, &started_provider));
+        assert!(retry_allowed(&cfg, &profile, &started_provider, Duration::from_secs(10)));
+        assert!(!job_invalidated_by_ai_save(
+            &profile,
+            &started_provider,
+            &cfg.ai_polish,
+            None,
+            false,
+        ));
+        assert!(!job_invalidated_by_ai_save(
+            &profile,
+            &started_provider,
+            &cfg.ai_polish,
+            Some("   "),
+            false,
+        ));
+    }
+
+    #[test]
+    fn ai_connection_or_credential_changes_still_invalidate_ai_translation() {
+        let mut base = Config::default();
+        base.translation.enabled = true;
+        base.ai_polish.provider = ai_polish::AiProvider::OpenAiCompat;
+        base.ai_polish.endpoint = "https://api.openai.com/v1/chat/completions".into();
+        base.ai_polish.model = "gpt-4o-mini".into();
+        base.ai_polish.api_key_env = "OPENAI_API_KEY".into();
+        let ai_profile = base.translation.profiles[0].clone();
+        let started_provider = base.ai_polish.clone();
+
+        // Any shared connection field change invalidates completion, retry, and SaveAiPolish.
+        let mutations: [fn(&mut AiPolishConfig); 4] = [
+            |ai| ai.provider = ai_polish::AiProvider::Ollama,
+            |ai| ai.endpoint = "https://openrouter.ai/api/v1/chat/completions".into(),
+            |ai| ai.model = "gpt-4.1-mini".into(),
+            |ai| ai.api_key_env = "ALT_API_KEY".into(),
+        ];
+        for mutate in mutations {
+            let mut next = base.clone();
+            mutate(&mut next.ai_polish);
+            assert!(!same_ai_connection(&started_provider, &next.ai_polish));
+            assert!(!completion_allowed(&next, &ai_profile, &started_provider));
+            assert!(!retry_allowed(&next, &ai_profile, &started_provider, Duration::ZERO));
+            assert!(job_invalidated_by_ai_save(
+                &ai_profile,
+                &started_provider,
+                &next.ai_polish,
+                None,
+                false,
+            ));
+        }
+
+        // Actual credential update or clear invalidates even when the connection is unchanged.
+        assert!(job_invalidated_by_ai_save(
+            &ai_profile,
+            &started_provider,
+            &base.ai_polish,
+            Some("sk-new-secret"),
+            false,
+        ));
+        assert!(job_invalidated_by_ai_save(
+            &ai_profile,
+            &started_provider,
+            &base.ai_polish,
+            None,
+            true,
+        ));
+
+        // Offline translations remain unaffected by AI connection or credential changes.
+        let mut offline_profile = ai_profile.clone();
+        offline_profile.offline = true;
+        let mut changed_ai = base.clone();
+        changed_ai.translation.profiles[0] = offline_profile.clone();
+        changed_ai.ai_polish.model = "other-model".into();
+        assert!(completion_allowed(&changed_ai, &offline_profile, &started_provider));
+        assert!(retry_allowed(&changed_ai, &offline_profile, &started_provider, Duration::ZERO));
+        assert!(!job_invalidated_by_ai_save(
+            &offline_profile,
+            &started_provider,
+            &changed_ai.ai_polish,
+            Some("sk-new-secret"),
+            true,
+        ));
+
+        // Changed translation profile or disabled translation still blocks completion and retry.
+        let mut changed_profile = base.clone();
+        changed_profile.translation.profiles[0].instruction.push_str(" Extra.");
+        assert!(!completion_allowed(&changed_profile, &ai_profile, &started_provider));
+        assert!(!retry_allowed(&changed_profile, &ai_profile, &started_provider, Duration::ZERO));
+
+        let mut disabled = base.clone();
+        disabled.translation.enabled = false;
+        assert!(!completion_allowed(&disabled, &ai_profile, &started_provider));
+        assert!(!retry_allowed(&disabled, &ai_profile, &started_provider, Duration::ZERO));
+
+        assert!(!Pipeline::default().invalidated_by_ai_save(
+            &base.ai_polish,
+            Some("sk-new-secret"),
+            true,
+        ));
+    }
+
+    #[test]
     fn old_completion_cannot_cancel_newer_translation() {
         let first = Session::next();
         let next = Session::next();
@@ -603,5 +812,133 @@ mod tests {
         assert_eq!(active.load(Ordering::Acquire), next.0);
         next.retire_from(&active);
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    static BINDING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn output_rows_match_tray_revision_and_switch_round_trips_direct_cycle_and_normal() {
+        let _guard = BINDING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = Config::default();
+        cfg.translation.enabled = true;
+        cfg.translation.remember = true;
+        cfg.translation.profiles.truncate(4);
+        cfg.translation.profiles[1].enabled = false;
+        cfg.translation.profiles[2].in_cycle = false;
+        let mut persisted = cfg.clone();
+
+        let rows = output_rows(&cfg);
+        let menu = cfg.translation.menu();
+        assert_eq!(rows.len(), 5);
+        // Tray menu skips disabled profiles but uses the exact same Switch revision and mode.
+        assert_eq!(rows[1].request, Some(menu[1].1));
+        assert_eq!(rows[2].request, None);
+        assert_eq!(rows[3].request, Some(menu[2].1));
+        assert_eq!(rows[4].request, Some(menu[3].1));
+
+        // Activate profile 0 directly from its OutputRow request.
+        let mut saved_ids = Vec::new();
+        let mut tray_ids = Vec::new();
+        assert!(switch_with(
+            rows[1].request.unwrap(),
+            &mut cfg,
+            &mut persisted,
+            |candidate| {
+                saved_ids.push(candidate.translation.active_id.clone());
+                Ok(())
+            },
+            |updated| tray_ids.push(updated.active_id.clone()),
+        )
+        .unwrap());
+        assert_eq!(cfg.translation.active_index(), Some(0));
+        assert_eq!(saved_ids, [Some("natural".to_owned())]);
+        assert_eq!(tray_ids, [Some("natural".to_owned())]);
+
+        // Cycle skips disabled [1] and non-cycle [2], landing on [3].
+        let cycle = Switch { mode: Mode::Cycle, revision: revision() };
+        assert!(switch_with(
+            cycle,
+            &mut cfg,
+            &mut persisted,
+            |candidate| {
+                saved_ids.push(candidate.translation.active_id.clone());
+                Ok(())
+            },
+            |updated| tray_ids.push(updated.active_id.clone()),
+        )
+        .unwrap());
+        assert_eq!(cfg.translation.active_index(), Some(3));
+
+        // Switch back to Dictation (Mode::Normal) using the freshly built OutputRow.
+        let after_cycle = output_rows(&cfg);
+        assert!(!after_cycle[0].active);
+        assert!(after_cycle[4].active && after_cycle[4].request.is_none());
+        let normal_req = after_cycle[0].request.unwrap();
+        assert_eq!(normal_req, cfg.translation.menu()[0].1);
+        assert!(switch_with(
+            normal_req,
+            &mut cfg,
+            &mut persisted,
+            |candidate| {
+                saved_ids.push(candidate.translation.active_id.clone());
+                Ok(())
+            },
+            |updated| tray_ids.push(updated.active_id.clone()),
+        )
+        .unwrap());
+        assert_eq!(cfg.translation.active_index(), None);
+        assert_eq!(persisted.translation.active_id, None);
+        assert_eq!(saved_ids.last(), Some(&None));
+        assert_eq!(tray_ids.last(), Some(&None));
+        let back_to_dict = output_rows(&cfg);
+        assert!(back_to_dict[0].active && back_to_dict[0].request.is_none());
+    }
+
+    #[test]
+    fn switch_rejects_stale_revision_out_of_bounds_and_disabled_indices() {
+        let _guard = BINDING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = Config::default();
+        cfg.translation.enabled = true;
+        cfg.translation.profiles.truncate(3);
+        cfg.translation.profiles[1].enabled = false;
+        let mut persisted = cfg.clone();
+
+        let rows = output_rows(&cfg);
+        let stale_after_save = rows[3].request.unwrap();
+
+        // Simulate save/configure installing updated bindings and advancing the revision.
+        let bindings = cfg.translation.bindings(&cfg.chord).unwrap();
+        crate::translation::install(bindings);
+
+        assert!(!switch_with(
+            stale_after_save,
+            &mut cfg,
+            &mut persisted,
+            |_| panic!("stale revision must not persist"),
+            |_| panic!("stale revision must not update tray"),
+        )
+        .unwrap());
+        assert_eq!(cfg.translation.active_index(), None);
+
+        // Even with the current revision, disabled or out-of-bounds indices are rejected.
+        let current = revision();
+        for bad_index in [1usize, 99usize] {
+            let req = Switch { mode: Mode::Direct(bad_index), revision: current };
+            assert!(!switch_with(
+                req,
+                &mut cfg,
+                &mut persisted,
+                |_| panic!("invalid index must not persist"),
+                |_| panic!("invalid index must not update tray"),
+            )
+            .unwrap());
+        }
+        assert_eq!(cfg.translation.active_index(), None);
+
+        // Invalid bindings disable all row requests.
+        cfg.translation.profiles[0].shortcut = cfg.chord.clone();
+        let blocked = output_rows(&cfg);
+        assert!(blocked.iter().all(|row| row.request.is_none()));
+        assert!(blocked[1].detail.contains("Unavailable"));
     }
 }

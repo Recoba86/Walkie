@@ -96,11 +96,11 @@ impl AppCategory {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            AppCategory::Email => "Mail, Outlook, Thunderbird, Spark, Mimestream",
-            AppCategory::Messaging => "Telegram, WhatsApp, Slack, Discord, Messages",
-            AppCategory::Notes => "Notes, Notion, Obsidian, Pages, Word, TextEdit",
-            AppCategory::Code => "T3 Code, Cursor, VS Code, Xcode, JetBrains IDEs",
-            AppCategory::Terminal => "Terminal, iTerm2, Warp, Ghostty, PowerShell",
+            AppCategory::Email => "Mail, Outlook, Thunderbird, Spark",
+            AppCategory::Messaging => "Messages, Telegram, WhatsApp, Slack",
+            AppCategory::Notes => "Notes, Notion, Pages, Word, TextEdit",
+            AppCategory::Code => "T3 Code, Cursor, VS Code, Xcode",
+            AppCategory::Terminal => "Terminal, iTerm2, Warp, PowerShell",
             AppCategory::Other => "Browsers and any other app",
         }
     }
@@ -714,22 +714,38 @@ pub struct PolishOptions<'a> {
     pub snippets: &'a [SnippetRule],
 }
 
-/// Apply offline polishing to already-whitespace-cleaned ASR text.
-pub fn apply_offline(raw: &str, opts: &PolishOptions<'_>) -> String {
+/// Result of offline polishing, including metadata from the replacement pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflinePolish {
+    pub text: String,
+    /// True when at least one enabled snippet actually matched during the
+    /// replacement pass.
+    pub snippet_matched: bool,
+}
+
+/// Apply offline polishing to already-whitespace-cleaned ASR text, returning
+/// both the polished text and actual replacement-pass metadata.
+pub fn apply_offline_detailed(raw: &str, opts: &PolishOptions<'_>) -> OfflinePolish {
     if raw.is_empty() || opts.style == WritingStyle::AsSpoken {
-        return raw.to_owned();
+        return OfflinePolish { text: raw.to_owned(), snippet_matched: false };
     }
 
     let arabic = opts.lang.split('-').next().is_some_and(|code| code.eq_ignore_ascii_case("ar"));
     // Snippets bypass typography and terminal cleanup so the user's spacing,
     // punctuation and line breaks arrive exactly as written.
     let mut held = Vec::new();
-    let replaced = apply_single_pass_replacements(raw, opts, !arabic, &mut held);
+    let mut snippet_matched = false;
+    let replaced = apply_single_pass_replacements(raw, opts, !arabic, &mut held, &mut snippet_matched);
     let mut cleaned = clean_persian_typography(&replaced, !arabic);
     if opts.category == AppCategory::Terminal {
         strip_terminal_trailing_period(&mut cleaned);
     }
-    release_held(cleaned, &held)
+    OfflinePolish { text: release_held(cleaned, &held), snippet_matched }
+}
+
+/// Apply offline polishing to already-whitespace-cleaned ASR text.
+pub fn apply_offline(raw: &str, opts: &PolishOptions<'_>) -> String {
+    apply_offline_detailed(raw, opts).text
 }
 
 // One marker per occurrence, in order. A literal marker in the input, a path or
@@ -926,6 +942,7 @@ fn apply_single_pass_replacements<'a>(
     opts: &PolishOptions<'a>,
     persian: bool,
     held: &mut Vec<&'a str>,
+    snippet_matched: &mut bool,
 ) -> String {
     let snippets = opts.snippets.iter().filter(|s| s.enabled)
         .map(|s| (Source::Snippet, s.trigger.as_str(), s.expansion.as_str()));
@@ -971,6 +988,7 @@ fn apply_single_pass_replacements<'a>(
                 }
                 if !norm[after..].starts_with(is_word_or_zwnj) {
                     if rule.source == Source::Snippet {
+                        *snippet_matched = true;
                         held.push(rule.replacement);
                         out.push(HELD_MARK);
                     } else {
@@ -1085,7 +1103,7 @@ fn clean_persian_typography(text: &str, persian: bool) -> String {
     out
 }
 
-fn strip_terminal_trailing_period(text: &mut String) {
+pub(crate) fn strip_terminal_trailing_period(text: &mut String) {
     if text.ends_with('.') && !text.ends_with("..") {
         let last = text.split_whitespace().next_back().unwrap_or_default();
         if last != "." && !last.contains(['/', '\\']) {
@@ -1312,10 +1330,60 @@ mod tests {
         let snippets = [SnippetRule { trigger: "sig".into(), expansion: "A\n  B".into(), enabled: true }];
         let custom = [VocabRule { from: "icon".into(), to: "\u{e000}".into(), enabled: true }];
         let opts = default_opts(&[], &custom, &snippets);
+        let detailed = apply_offline_detailed("\u{e000} SIG icon https://example.org/\u{e000} sig", &opts);
+        assert!(detailed.snippet_matched);
         assert_eq!(
-            apply_offline("\u{e000} SIG icon https://example.org/\u{e000} sig", &opts),
+            detailed.text,
             "\u{e000} A\n  B \u{e000} https://example.org/\u{e000} A\n  B"
         );
+    }
+
+    #[test]
+    fn detailed_metadata_tracks_actual_snippet_matches_not_heuristics() {
+        let packs = default_vocab_packs();
+        let exact = "  با احترام،\n  Amin  Test.\n\nمی کنم ؟  ";
+        let snippets = [
+            SnippetRule { trigger: "امضا".into(), expansion: exact.into(), enabled: true },
+            SnippetRule { trigger: "خاموش".into(), expansion: "disabled".into(), enabled: false },
+            SnippetRule { trigger: "تکرار".into(), expansion: "تکرار".into(), enabled: true },
+        ];
+        let custom = [VocabRule { from: "icon".into(), to: "\u{e000}".into(), enabled: true }];
+        let opts = default_opts(&packs, &custom, &snippets);
+
+        // Exact match preserves leading/trailing whitespace, newlines, and punctuation verbatim.
+        let res = apply_offline_detailed("امضا", &opts);
+        assert!(res.snippet_matched);
+        assert_eq!(res.text, exact);
+
+        // Mixed text applies normal rules around the snippet while keeping the expansion exact.
+        let mixed = apply_offline_detailed("سلام می کنم امضا و گیت هاب ؟", &opts);
+        assert!(mixed.snippet_matched);
+        assert_eq!(mixed.text, format!("سلام می‌کنم {exact} و GitHub؟"));
+
+        // Identity expansion (output == input) still reports an actual snippet match.
+        let identity = apply_offline_detailed("تکرار", &opts);
+        assert!(identity.snippet_matched);
+        assert_eq!(identity.text, "تکرار");
+
+        // Disabled snippet, unmatched trigger, and protected span do not report a snippet match.
+        let disabled = apply_offline_detailed("خاموش و گیت هاب", &opts);
+        assert!(!disabled.snippet_matched);
+        assert_eq!(disabled.text, "خاموش و GitHub");
+
+        let unmatched = apply_offline_detailed("امضام روی https://example.com/امضا", &opts);
+        assert!(!unmatched.snippet_matched);
+        assert_eq!(unmatched.text, "امضام روی https://example.com/امضا");
+
+        // Literal private-use markers in input, protected spans, or custom vocab must not
+        // falsely count as snippet matches.
+        let private_marker = apply_offline_detailed("\u{e000} icon https://example.org/\u{e000}", &opts);
+        assert!(!private_marker.snippet_matched);
+        assert_eq!(private_marker.text, "\u{e000} \u{e000} https://example.org/\u{e000}");
+
+        // AsSpoken skips snippet expansion and leaves snippet_matched false.
+        let as_spoken = apply_offline_detailed("امضا", &PolishOptions { style: WritingStyle::AsSpoken, ..opts });
+        assert!(!as_spoken.snippet_matched);
+        assert_eq!(as_spoken.text, "امضا");
     }
 
     #[test]

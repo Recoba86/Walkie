@@ -5,8 +5,9 @@
 // Focused Walkie Signal dialogs matching `home.rs`:
 //   - `SettingsMode::ShortcutMic`: Microphone selector, tactile Record Shortcut
 //     button, and Quick preset dropdown (zero duplicate checkboxes).
-//   - `SettingsMode::AiPolish`: Optional Custom AI Polish presets, OpenAI-compat
-//     or local Ollama/LM Studio endpoint, Credential Manager key, and live Test.
+//   - `SettingsMode::AiPolish`: Shared AI connection (Writing & Translate) —
+//     provider presets, OpenAI-compat or local Ollama/LM Studio endpoint,
+//     Credential Manager key, and live Test.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -91,7 +92,6 @@ const SHORTCUT_PRESETS: &[(&str, &str)] = &[
 ];
 
 const ID_AI_ENABLE: usize = 120;
-const ID_AI_CLEAN: usize = 121;
 const ID_AI_PROVIDER: usize = 122;
 const ID_AI_ENDPOINT: usize = 123;
 const ID_AI_MODEL: usize = 124;
@@ -119,7 +119,7 @@ const SHORTCUT_W: i32 = 480;
 const SHORTCUT_H: i32 = 344;
 
 const AI_W: i32 = 540;
-const AI_H: i32 = 496;
+const AI_H: i32 = 454;
 
 const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
@@ -612,7 +612,6 @@ struct Model {
     spoken: HWND,
     written: HWND,
     ai_enable: HWND,
-    ai_clean: HWND,
     ai_provider: HWND,
     ai_endpoint: HWND,
     ai_model: HWND,
@@ -715,7 +714,7 @@ fn run(
     let pal = palette(resolve_dark(theme));
     let (client_w, client_h, win_title) = match mode {
         SettingsMode::ShortcutMic => (SHORTCUT_W, SHORTCUT_H, "Walkie · Shortcut & Microphone"),
-        SettingsMode::AiPolish => (AI_W, AI_H, "Walkie · Custom AI Polish"),
+        SettingsMode::AiPolish => (AI_W, AI_H, "Walkie · AI Connection"),
         SettingsMode::Translations => (570, 620, "Walkie · Translation Profiles"),
         SettingsMode::Smart(SmartRule::Vocabulary) => (480, 278, "Walkie · Add vocabulary rule"),
         SettingsMode::Smart(SmartRule::Snippet) => (480, 344, "Walkie · Add voice snippet"),
@@ -826,7 +825,6 @@ fn run(
             spoken: std::ptr::null_mut(),
             written: std::ptr::null_mut(),
             ai_enable: std::ptr::null_mut(),
-            ai_clean: std::ptr::null_mut(),
             ai_provider: std::ptr::null_mut(),
             ai_endpoint: std::ptr::null_mut(),
             ai_model: std::ptr::null_mut(),
@@ -1134,40 +1132,8 @@ unsafe fn read_profile(model: &mut Model) {
 
 unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
     let ai = values.ai_polish.clone().unwrap_or_default();
-    let mark = |on: bool| if on { BST_CHECKED } else { 0 };
 
-    // Card 1 (x=16..524, y=50..186): Toggles + 6 Preset Chips
-    m.ai_enable = unsafe {
-        add_ctl(
-            m,
-            0,
-            "BUTTON",
-            "Enable AI Polish (1–60 s timeout, silent offline fallback)",
-            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-            32,
-            82,
-            476,
-            20,
-            ID_AI_ENABLE,
-            false,
-        )
-    };
-    m.ai_clean = unsafe {
-        add_ctl(
-            m,
-            0,
-            "BUTTON",
-            "Also enhance Clean style (otherwise only Formal calls AI)",
-            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-            32,
-            106,
-            476,
-            20,
-            ID_AI_CLEAN,
-            false,
-        )
-    };
-
+    // Card 1 (x=16..524, y=66..144): 6 Provider Preset Chips
     let n_presets = AI_PRESETS.len() as i32;
     let gap = 6;
     let chip_w = (476 - gap * (n_presets - 1)) / n_presets;
@@ -1181,7 +1147,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
                 preset.label,
                 BS_OWNERDRAW as u32 | WS_TABSTOP,
                 x,
-                138,
+                98,
                 chip_w,
                 30,
                 ID_AI_PRESET_BASE + idx,
@@ -1190,8 +1156,8 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         }
     }
 
-    // Card 2 (x=16..524, y=198..432): Endpoint & Credentials
-    unsafe { add_ctl(m, 0, "STATIC", "Connection:", 0, 32, 234, 86, 18, 0, false) };
+    // Card 2 (x=16..524, y=156..390): Endpoint & Credentials
+    unsafe { add_ctl(m, 0, "STATIC", "Connection:", 0, 32, 192, 86, 18, 0, false) };
     m.ai_provider = unsafe {
         add_ctl(
             m,
@@ -1200,7 +1166,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "",
             CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
             122,
-            230,
+            188,
             386,
             140,
             ID_AI_PROVIDER,
@@ -1208,7 +1174,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         )
     };
 
-    unsafe { add_ctl(m, 0, "STATIC", "Base URL:", 0, 32, 268, 86, 18, 0, false) };
+    unsafe { add_ctl(m, 0, "STATIC", "Base URL:", 0, 32, 226, 86, 18, 0, false) };
     m.ai_endpoint = unsafe {
         add_ctl(
             m,
@@ -1217,7 +1183,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "",
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
             122,
-            264,
+            222,
             386,
             24,
             ID_AI_ENDPOINT,
@@ -1225,7 +1191,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         )
     };
 
-    unsafe { add_ctl(m, 0, "STATIC", "Model:", 0, 32, 300, 86, 18, 0, false) };
+    unsafe { add_ctl(m, 0, "STATIC", "Model:", 0, 32, 258, 86, 18, 0, false) };
     m.ai_model = unsafe {
         add_ctl(
             m,
@@ -1234,7 +1200,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "",
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
             122,
-            296,
+            254,
             386,
             24,
             ID_AI_MODEL,
@@ -1242,7 +1208,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         )
     };
 
-    unsafe { add_ctl(m, 0, "STATIC", "API Key:", 0, 32, 332, 86, 18, 0, false) };
+    unsafe { add_ctl(m, 0, "STATIC", "API Key:", 0, 32, 290, 86, 18, 0, false) };
     m.ai_key = unsafe {
         add_ctl(
             m,
@@ -1251,7 +1217,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "",
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD,
             122,
-            328,
+            286,
             280,
             24,
             ID_AI_KEY,
@@ -1266,7 +1232,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "Clear saved",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             410,
-            330,
+            288,
             98,
             20,
             ID_AI_CLEAR_KEY,
@@ -1274,7 +1240,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         )
     };
 
-    unsafe { add_ctl(m, 0, "STATIC", "Env fallback:", 0, 32, 364, 86, 18, 0, false) };
+    unsafe { add_ctl(m, 0, "STATIC", "Env fallback:", 0, 32, 322, 86, 18, 0, false) };
     m.ai_env = unsafe {
         add_ctl(
             m,
@@ -1283,7 +1249,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "",
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
             122,
-            360,
+            318,
             386,
             24,
             ID_AI_ENV,
@@ -1299,7 +1265,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "Test Connection",
             BS_OWNERDRAW as u32 | WS_TABSTOP,
             32,
-            394,
+            352,
             126,
             28,
             ID_AI_TEST,
@@ -1318,7 +1284,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             },
             0,
             168,
-            392,
+            350,
             340,
             32,
             0,
@@ -1326,7 +1292,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         )
     };
 
-    // Footer (y=446..480)
+    // Footer (y=404..438)
     m.hint = unsafe {
         add_ctl(
             m,
@@ -1335,7 +1301,7 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
             "Keys are saved separately for each provider and Base URL.",
             0,
             18,
-            446,
+            404,
             314,
             32,
             0,
@@ -1343,10 +1309,10 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
         )
     };
     m.cancel = unsafe {
-        add_ctl(m, 0, "BUTTON", "Cancel", BS_OWNERDRAW as u32 | WS_TABSTOP, 342, 448, 86, 32, ID_CANCEL, true)
+        add_ctl(m, 0, "BUTTON", "Cancel", BS_OWNERDRAW as u32 | WS_TABSTOP, 342, 406, 86, 32, ID_CANCEL, true)
     };
     m.ok = unsafe {
-        add_ctl(m, 0, "BUTTON", "Save", BS_OWNERDRAW as u32 | WS_TABSTOP, 438, 448, 86, 32, ID_OK, true)
+        add_ctl(m, 0, "BUTTON", "Save", BS_OWNERDRAW as u32 | WS_TABSTOP, 438, 406, 86, 32, ID_OK, true)
     };
 
     // Populate AI fields
@@ -1355,8 +1321,6 @@ unsafe fn fill_ai_polish(m: &mut Model, values: &Settings) {
     unsafe {
         SendMessageW(m.ai_provider, CB_ADDSTRING, 0, p_remote.as_ptr() as isize);
         SendMessageW(m.ai_provider, CB_ADDSTRING, 0, p_local.as_ptr() as isize);
-        SendMessageW(m.ai_enable, BM_SETCHECK, mark(ai.enabled), 0);
-        SendMessageW(m.ai_clean, BM_SETCHECK, mark(ai.enhance_clean), 0);
         SendMessageW(
             m.ai_provider,
             CB_SETCURSEL,
@@ -1485,12 +1449,21 @@ unsafe fn paint_dialog(hwnd: HWND, m: &Model) {
             );
         }
         SettingsMode::AiPolish => {
-            draw_text("Custom AI Polish", 18, 14, 380, 26, m.title_font, p.text_primary);
-            draw_card(16, 50, 508, 136);
-            draw_text("AI POLISH & QUICK PRESETS", 32, 60, 280, 16, m.overline_font, p.accent_text);
+            draw_text("AI Connection", 18, 12, 504, 24, m.title_font, p.text_primary);
+            draw_text(
+                "Shared by Writing and Translate. Manage AI Polish under Writing.",
+                18,
+                38,
+                504,
+                18,
+                m.font,
+                p.text_secondary,
+            );
+            draw_card(16, 66, 508, 78);
+            draw_text("PROVIDER PRESETS", 32, 76, 280, 16, m.overline_font, p.accent_text);
 
-            draw_card(16, 198, 508, 234);
-            draw_text("ENDPOINT & CREDENTIALS", 32, 208, 280, 16, m.overline_font, p.accent_text);
+            draw_card(16, 156, 508, 234);
+            draw_text("ENDPOINT & CREDENTIALS", 32, 166, 280, 16, m.overline_font, p.accent_text);
         }
     }
 
@@ -1668,23 +1641,45 @@ unsafe fn draw_action(dis: &DrawItemStruct, p: Palette, dpi: i32, is_primary: bo
     }
 }
 
+fn ai_connection_config(
+    base: Option<&AiPolishConfig>,
+    live: Option<&AiPolishConfig>,
+    provider: AiProvider,
+    endpoint: &str,
+    model: &str,
+    api_key_env: &str,
+) -> AiPolishConfig {
+    let source = live.or(base);
+    let mut cfg = source.cloned().unwrap_or_default();
+    cfg.provider = provider;
+    cfg.endpoint = endpoint.trim().to_owned();
+    cfg.model = model.trim().to_owned();
+    cfg.api_key_env = api_key_env.trim().to_owned();
+    cfg.timeout_secs = cfg.effective_timeout_secs();
+    if let Some(previous) = source {
+        cfg.discard_inherited_env(previous);
+    }
+    if let Some(initial) = base {
+        cfg.discard_inherited_env(initial);
+    }
+    cfg
+}
+
 unsafe fn read_ai_from_dialog(m: &Model) -> (AiPolishConfig, String, bool) {
     let checked = |ctl: HWND| unsafe { SendMessageW(ctl, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
     let prov_sel = unsafe { SendMessageW(m.ai_provider, CB_GETCURSEL, 0, 0) };
     let provider = if prov_sel == 1 { AiProvider::Ollama } else { AiProvider::OpenAiCompat };
-    let mut cfg = AiPolishConfig {
-        enabled: checked(m.ai_enable),
+    // AI Polish mode (`enabled`/`enhance_clean`/`normal_only`) and timeout are
+    // edited in the main window, which stays usable while this dialog is open.
+    let live = home::ai_polish_snapshot();
+    let cfg = ai_connection_config(
+        m.base.ai_polish.as_ref(),
+        live.as_ref(),
         provider,
-        endpoint: unsafe { read_edit_text(m.ai_endpoint) }.trim().to_owned(),
-        model: unsafe { read_edit_text(m.ai_model) }.trim().to_owned(),
-        api_key_env: unsafe { read_edit_text(m.ai_env) }.trim().to_owned(),
-        enhance_clean: checked(m.ai_clean),
-        // The timeout is edited in the main window, which stays usable meanwhile.
-        timeout_secs: home::polish_timeout_secs(),
-    };
-    if let Some(previous) = &m.base.ai_polish {
-        cfg.discard_inherited_env(previous);
-    }
+        &unsafe { read_edit_text(m.ai_endpoint) },
+        &unsafe { read_edit_text(m.ai_model) },
+        &unsafe { read_edit_text(m.ai_env) },
+    );
     let key = unsafe { read_edit_text(m.ai_key) };
     let clear_key = checked(m.ai_clear_key);
     (cfg, key, clear_key)
@@ -1715,7 +1710,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let hdc = wparam as HDC;
                 let ctl = lparam as HWND;
                 let on_canvas = ctl == m.hint && m.mode != SettingsMode::Translations;
-                let is_checkbox = [m.ai_enable, m.ai_clean, m.ai_clear_key, m.profile.active, m.profile.in_cycle, m.profile.remember].contains(&ctl);
+                let is_checkbox = [m.ai_enable, m.ai_clear_key, m.profile.active, m.profile.in_cycle, m.profile.remember].contains(&ctl);
                 let text_col = if is_checkbox { m.palette.text_primary } else { m.palette.text_secondary };
                 let (bg_col, brush) = if on_canvas {
                     (m.palette.canvas, m.canvas_brush)
@@ -2036,9 +2031,13 @@ unsafe fn submit(hwnd: HWND, raw: *mut Model) {
             }
             SettingsMode::AiPolish => {
                 let (ai_cfg, ai_key, clear_key) = unsafe { read_ai_from_dialog(m) };
-                let saved = m.base.ai_polish.clone().unwrap_or_default();
+                let saved = home::ai_polish_snapshot()
+                    .or_else(|| m.base.ai_polish.clone())
+                    .unwrap_or_default();
+                let translating = home::translation_requires_ai()
+                    .unwrap_or_else(|| m.base.translation.requires_ai_provider());
                 let new_key = !ai_key.trim().is_empty();
-                if endpoint_must_be_valid(&saved, m.base.translation.requires_ai_provider(), &ai_cfg, new_key, clear_key) {
+                if endpoint_must_be_valid(&saved, translating, &ai_cfg, new_key, clear_key) {
                     unsafe { check_ai_then_save(hwnd, m, ai_cfg) };
                     return;
                 }
@@ -2434,8 +2433,179 @@ mod tests {
         assert!(!must(&AiPolishConfig { model: "other".into(), ..saved.clone() }, false, false));
         assert!(must(&AiPolishConfig { endpoint: "invalid".into(), ..saved.clone() }, false, true));
         assert!(must(&AiPolishConfig { enabled: true, ..saved.clone() }, false, false));
+        let mut normal = saved.clone();
+        normal.set_mode_index(1);
+        assert!(must(&normal, false, false));
         assert!(must(&saved, true, false));
         assert!(endpoint_must_be_valid(&saved, true, &saved, false, false));
+    }
+
+    #[test]
+    fn ai_connection_dialog_preserves_scope_flags_and_timeout() {
+        for mode_idx in 0..=3 {
+            let mut base = AiPolishConfig {
+                provider: AiProvider::OpenAiCompat,
+                endpoint: String::from("https://api.openai.com/v1"),
+                model: String::from("gpt-4o-mini"),
+                api_key_env: String::from("OPENAI_API_KEY"),
+                timeout_secs: 12,
+                ..AiPolishConfig::default()
+            };
+            base.set_mode_index(mode_idx);
+            let live = AiPolishConfig { timeout_secs: 25, ..base.clone() };
+            let updated = ai_connection_config(
+                Some(&base),
+                Some(&live),
+                AiProvider::OpenAiCompat,
+                " https://api.openai.com/v1 ",
+                " gpt-4.1-mini ",
+                " OPENAI_API_KEY ",
+            );
+            assert_eq!(updated.mode_index(), mode_idx);
+            assert_eq!(updated.enabled, base.enabled);
+            assert_eq!(updated.enhance_clean, base.enhance_clean);
+            assert_eq!(updated.normal_only, base.normal_only);
+            assert_eq!(updated.provider, AiProvider::OpenAiCompat);
+            assert_eq!(updated.endpoint, "https://api.openai.com/v1");
+            assert_eq!(updated.model, "gpt-4.1-mini");
+            assert_eq!(updated.api_key_env, "OPENAI_API_KEY");
+            assert_eq!(updated.timeout_secs, 25);
+
+            match save_ai_command(updated.clone(), String::from("sk-test"), false) {
+                Cmd::SaveAiPolish { config, api_key_update, clear_api_key } => {
+                    assert_eq!(*config, updated);
+                    assert_eq!(api_key_update.as_deref(), Some("sk-test"));
+                    assert!(!clear_api_key);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        // Live changes made in the main window while the dialog is open (mode,
+        // `normal_only`, `enhance_clean`, and timeout) override the stale `base`.
+        let base_off = AiPolishConfig {
+            provider: AiProvider::OpenAiCompat,
+            endpoint: String::from("https://api.openai.com/v1"),
+            model: String::from("gpt-4o-mini"),
+            api_key_env: String::from("OPENAI_API_KEY"),
+            timeout_secs: 8,
+            ..AiPolishConfig::default()
+        };
+        for target_mode in [1, 2, 3, 0] {
+            let mut live = base_off.clone();
+            live.set_mode_index(target_mode);
+            live.timeout_secs = 27;
+            let updated = ai_connection_config(
+                Some(&base_off),
+                Some(&live),
+                AiProvider::OpenAiCompat,
+                "https://api.openai.com/v1",
+                "gpt-4.1-mini",
+                "OPENAI_API_KEY",
+            );
+            assert_eq!(updated.mode_index(), target_mode);
+            assert_eq!(updated.enabled, live.enabled);
+            assert_eq!(updated.enhance_clean, live.enhance_clean);
+            assert_eq!(updated.normal_only, live.normal_only);
+            assert_eq!(updated.timeout_secs, 27);
+            assert_eq!(updated.model, "gpt-4.1-mini");
+        }
+
+        // Turning AI Polish off in the main window is preserved even if `base` was Normal (`normal_only`).
+        let mut base_normal = base_off.clone();
+        base_normal.set_mode_index(1);
+        base_normal.timeout_secs = 14;
+        let mut live_off = base_normal.clone();
+        live_off.set_mode_index(0);
+        live_off.timeout_secs = 35;
+        let kept_off = ai_connection_config(
+            Some(&base_normal),
+            Some(&live_off),
+            AiProvider::OpenAiCompat,
+            "https://api.openai.com/v1",
+            "gpt-4o-mini",
+            "OPENAI_API_KEY",
+        );
+        assert_eq!(kept_off.mode_index(), 0);
+        assert!(!kept_off.enabled && !kept_off.normal_only && !kept_off.enhance_clean);
+        assert_eq!(kept_off.timeout_secs, 35);
+
+        // Raw flag combinations (including `normal_only`) are carried untouched when live is absent.
+        for (enabled, enhance_clean, normal_only) in [
+            (false, false, false),
+            (true, false, true),
+            (true, false, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
+            let base = AiPolishConfig {
+                enabled,
+                provider: AiProvider::OpenAiCompat,
+                endpoint: String::from("https://api.openai.com/v1"),
+                model: String::from("gpt-4o-mini"),
+                api_key_env: String::from("OPENAI_API_KEY"),
+                enhance_clean,
+                normal_only,
+                timeout_secs: 12,
+            };
+            let updated = ai_connection_config(
+                Some(&base),
+                None,
+                AiProvider::OpenAiCompat,
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+                "OPENAI_API_KEY",
+            );
+            assert_eq!(updated.enabled, enabled);
+            assert_eq!(updated.enhance_clean, enhance_clean);
+            assert_eq!(updated.normal_only, normal_only);
+            assert_eq!(updated.timeout_secs, 12);
+        }
+
+        // Changing destination still clears an inherited env var while keeping live scope flags.
+        for mode_idx in [1, 2, 3] {
+            let base = AiPolishConfig {
+                provider: AiProvider::OpenAiCompat,
+                endpoint: String::from("https://api.openai.com/v1"),
+                model: String::from("gpt-4o-mini"),
+                api_key_env: String::from("OPENAI_API_KEY"),
+                timeout_secs: 8,
+                ..AiPolishConfig::default()
+            };
+            let mut live = base.clone();
+            live.set_mode_index(mode_idx);
+            live.timeout_secs = 15;
+            let switched = ai_connection_config(
+                Some(&base),
+                Some(&live),
+                AiProvider::Ollama,
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5:3b",
+                "OPENAI_API_KEY",
+            );
+            assert_eq!(switched.mode_index(), mode_idx);
+            assert_eq!(switched.enabled, live.enabled);
+            assert_eq!(switched.enhance_clean, live.enhance_clean);
+            assert_eq!(switched.normal_only, live.normal_only);
+            assert_eq!(switched.api_key_env, "");
+            assert_eq!(switched.timeout_secs, 15);
+        }
+
+        // Missing base and live config defaults all scope flags to false (mode 0: Off) and default timeout.
+        let fresh = ai_connection_config(
+            None,
+            None,
+            AiProvider::OpenAiCompat,
+            "https://api.openai.com/v1",
+            "gpt-4o-mini",
+            "OPENAI_API_KEY",
+        );
+        assert_eq!(fresh.mode_index(), 0);
+        assert!(!fresh.enabled);
+        assert!(!fresh.enhance_clean);
+        assert!(!fresh.normal_only);
+        assert_eq!(fresh.timeout_secs, ai_polish::DEFAULT_POLISH_TIMEOUT_SECS);
+        assert_eq!(fresh.api_key_env, "OPENAI_API_KEY");
     }
 
     #[test]

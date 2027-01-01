@@ -215,3 +215,56 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(r.prepare(TAG, SHA, "notes"))
         self.assertEqual(r.api.call_args.kwargs, dict(tag_name=TAG, target_commitish=SHA,
                          name=f"Walkie {TAG}", body="notes", draft=True, prerelease=False))
+
+
+class VerifyTagTests(unittest.TestCase):
+    def make_sources(self, *, cargo="1.10.0", lock="1.10.0", plist_short="1.10.0",
+                     plist_build="17", rc_fv="1,10,0,0", rc_pv="1,10,0,0",
+                     rc_fvs="1.10.0", rc_pvs="1.10.0", notes="## Walkie v1.10.0\n"):
+        return {
+            "Cargo.toml": f'[package]\nname = "walkie"\nversion = "{cargo}"\n'.encode(),
+            "Cargo.lock": f'[[package]]\nname = "walkie"\nversion = "{lock}"\n'.encode(),
+            "macos/Info.plist": (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                f'<key>CFBundleShortVersionString</key><string>{plist_short}</string>'
+                f'<key>CFBundleVersion</key><string>{plist_build}</string>'
+                '</dict></plist>'
+            ).encode(),
+            "res/walkie.rc": (
+                f"1 VERSIONINFO\nFILEVERSION {rc_fv}\nPRODUCTVERSION {rc_pv}\n"
+                f'VALUE "FileVersion", "{rc_fvs}\\0"\n'
+                f'VALUE "ProductVersion", "{rc_pvs}\\0"\n'
+            ).encode(),
+            f"release-notes/{TAG}.md": notes.encode(),
+        }
+
+    def run_verify(self, sources):
+        def fake_command(*args, data=None):
+            if args[:3] == ("git", "rev-parse", "--verify"):
+                return (SHA + "\n").encode()
+            if args[:2] == ("git", "show"):
+                _, path = args[2].split(":", 1)
+                return sources[path]
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with patch.object(r, "command", side_effect=fake_command), \
+                patch.object(r.subprocess, "run"):
+            return r.verify_tag(TAG, SHA)
+
+    def test_verify_tag_accepts_consistent_versions(self):
+        sha, notes = self.run_verify(self.make_sources())
+        self.assertEqual(sha, SHA)
+        self.assertIn("Walkie v1.10.0", notes)
+
+    def test_verify_tag_rejects_mismatched_lock_build_or_rc_quads(self):
+        cases = [
+            ({"lock": "1.9.0"}, "Cargo.lock"),
+            ({"plist_build": "0"}, "CFBundleVersion"),
+            ({"plist_build": "17a"}, "CFBundleVersion"),
+            ({"rc_fv": "1,9,0,0"}, "FILEVERSION"),
+            ({"rc_pv": "1,9,0,0"}, "PRODUCTVERSION"),
+        ]
+        for overrides, pattern in cases:
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, pattern):
+                self.run_verify(self.make_sources(**overrides))

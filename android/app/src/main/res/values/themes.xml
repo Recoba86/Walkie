@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="Theme.Walkie" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/walkie_bg</item>
+        <item name="android:colorPrimary">@color/walkie_teal_dark</item>
+        <item name="android:colorPrimaryDark">@color/walkie_teal_dark</item>
+        <item name="android:colorAccent">@color/walkie_teal</item>
+        <item name="android:colorControlActivated">@color/walkie_teal</item>
+        <item name="android:colorControlHighlight">@color/walkie_ripple_teal</item>
+        <item name="android:colorEdgeEffect">@color/walkie_teal</item>
+        <item name="android:textColorHighlight">@color/walkie_teal_soft</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+</resources>

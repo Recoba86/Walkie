@@ -2,13 +2,17 @@
 
 ## Dictate into a target language
 
-Under **AI & Translate → Translation**, enable profile switching, select or add a profile, choose **Offline**, and enter a target name or language code. Enable the profile, include it in the cycle and save. Cycle with **Ctrl+Alt+B** on Windows or **Fn+B** on macOS, or record a direct profile shortcut. Return to DICT for normal dictation.
+1. Open **Translate**. The first row is **Dictation** (`DICT`). Check the active indicator and the processing route for each profile.
+2. Enable switching. Choose **Edit…** or add a profile, select **Offline**, set a target language or code and save. Editing a different profile leaves the active output unchanged.
+3. Click **Use now** on the desired row or choose it in the system menu. Return to **Dictation** to stop translating.
+
+**Ctrl+Alt+B** on Windows or **Fn+B** on macOS skips disabled profiles and profiles excluded from the cycle. Enabled profiles outside the cycle remain available manually and by direct shortcut.
 
 Existing profiles default to AI. A cycle can mix engines. AI Polish still applies to normal dictation. An offline profile takes the recognizer’s source language, skips AI Polish and sends nothing to an AI provider. A matching source and target passes the transcript through unchanged. An offline failure never falls back to AI. The ordinary delivery, retry and history settings apply. **Test Sample** may download a pair.
 
 ## Translate a selection
 
-Enable the separate shortcut in **Settings → Offline Translation**. This is optional even when using offline profiles. Select text, then press **Ctrl+Alt+T** (Windows) or **Ctrl+Option+T** (Mac). Escape cancels even while the shortcut is queued. A single press uses the first favorite, last target or English in that order. **Set default** promotes a favorite. Hold the modifiers and tap the final key twice within 350 ms for the searchable picker. Use arrows, Enter or the mouse.
+The selected-text shortcut stays separate from dictation profiles under **Translate** (selected text & offline packs) and is optional even when using offline profiles. Select text, then press **Ctrl+Alt+T** (Windows) or **Ctrl+Option+T** (Mac). Escape cancels even while the shortcut is queued. A single press uses the first favorite, last target or English in that order. **Set default** promotes a favorite. Hold the modifiers and tap the final key twice within 350 ms for the searchable picker. Use arrows, Enter or the mouse.
 
 Walkie uses whatlang and script cues locally. Short or mixed text can be ambiguous. When detection fails, choose the source first. To correct a guess, double-tap and search for **Change source**, choose the source, then the target. Detection covers fewer languages than the manual list. Selected text is kept in memory only for this operation and is never added to dictation history.
 
@@ -19,7 +23,7 @@ Walkie vendors the [Apache-2.0 engine](../vendor/tinytranslate/LICENSE) at the r
 - Windows stores compressed weights under `%LOCALAPPDATA%\Walkie\tinytranslate`.
 - macOS uses `~/Library/Application Support/Walkie/tinytranslate`.
 
-The selectors mark installed languages as **source**, **target** or **both**. The readiness check uses file sizes. The worker verifies every component against the pinned Git blob ID before decoding. Damaged files require a new download. Download a pair again while online to repair it. To remove a language, select it under **To**, even for a source-only language, and choose **Remove**. This affects every pair using that language.
+Offline packs are managed separately from dictation profiles under **Translate** (selected text & offline packs). The selectors mark installed languages as **source**, **target** or **both**. The readiness check uses file sizes. The worker verifies every component against the pinned Git blob ID before decoding. Damaged files require a new download. Download a pair again while online to repair it. To remove a language, select it under **To**, even for a source-only language, and choose **Remove**. This affects every pair using that language.
 
 ## Selection safety
 

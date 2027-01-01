@@ -65,7 +65,7 @@ def find_release(tag):
 
 
 def verify_tag(tag, expected=None):
-    version(tag)
+    major, minor, patch = version(tag)
     sha = command("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").decode().strip()
     require(re.fullmatch("[0-9a-f]{40}", sha), "Invalid commit SHA")
     require(expected is None or expected == sha, "Commit does not match the release event")
@@ -77,9 +77,20 @@ def verify_tag(tag, expected=None):
     value = tag[1:]
     require(tomllib.loads(source("Cargo.toml").decode())["package"]["version"] == value,
             "Cargo.toml version mismatch")
+    lock_packages = tomllib.loads(source("Cargo.lock").decode()).get("package", [])
+    walkie_lock = [p for p in lock_packages if p.get("name") == "walkie"]
+    require(len(walkie_lock) == 1 and walkie_lock[0].get("version") == value,
+            "Cargo.lock version mismatch")
     info = plistlib.loads(source("macos/Info.plist"))
-    require(info["CFBundleShortVersionString"] == value, "Info.plist version mismatch")
+    require(info.get("CFBundleShortVersionString") == value, "Info.plist version mismatch")
+    bundle_version = info.get("CFBundleVersion")
+    require(isinstance(bundle_version, str) and re.fullmatch(r"[1-9][0-9]*", bundle_version),
+            "Info.plist CFBundleVersion must be a positive integer")
     rc = source("res/walkie.rc").decode()
+    quad = f"{major},{minor},{patch},0"
+    for key in ("FILEVERSION", "PRODUCTVERSION"):
+        require(re.search(rf"(?m)^\s*{key}\s+{re.escape(quad)}\s*$", rc),
+                f"walkie.rc {key} mismatch")
     for key in ("FileVersion", "ProductVersion"):
         require(f'"{key}", "{value}\\0"' in rc, f"walkie.rc {key} mismatch")
     notes = source(f"release-notes/{tag}.md").decode()

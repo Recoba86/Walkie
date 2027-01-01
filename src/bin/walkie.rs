@@ -59,7 +59,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATI
 use walkie::ai_polish;
 use walkie::dictation;
 use walkie::translation;
-use walkie::app::{Cmd, Event, Settings};
+use walkie::app::{Cmd, Event};
 use walkie::capture;
 use walkie::config::{self, Config};
 use walkie::history::HistoryStore;
@@ -70,7 +70,6 @@ use walkie::platform::hotkey::{self, Chord, Ptt};
 use walkie::platform::indicator::{self, Indicator};
 use walkie::platform::inject;
 use walkie::platform::overlay::{self, Overlay};
-use walkie::platform::settings::{self, SettingsWindow};
 use walkie::platform::sound::{self, Cue};
 use walkie::platform::tray::{self, Tray};
 use walkie::polish::{SnippetRule, VocabRule};
@@ -86,7 +85,8 @@ USAGE:
 
     Starts resident: the window opens, a tray icon appears, the chord is armed,
     and text is typed into whatever window has focus when you release the chord.
-    The languages and the settings are in the window; no option below is needed.
+    Settings, speech languages and translation controls are in the window; no
+    option below is needed.
 
 OPTIONS (override the config file for this run only):
     --models <DIR>      folder holding the model files
@@ -109,7 +109,7 @@ OPTIONS (override the config file for this run only):
 LANGUAGE
     The spoken language is detected from the audio and the matching model file is
     loaded. With no model for that language, the last one used is kept. Downloads
-    are one click each in the window's language list.
+    are one click each in Settings -> Speech languages.
 ";
 
 struct Args {
@@ -432,7 +432,6 @@ fn run() -> Result<(), String> {
         chord,
         live,
         tx: tx.clone(),
-        window: None,
         downloading: None,
         download_progress: None,
         history,
@@ -445,6 +444,7 @@ fn run() -> Result<(), String> {
         devices: Vec::new(),
     };
     spawn_device_refresh(&app.tx);
+    let translation_err = translation::configure(&mut app.cfg).err();
     publish_app(
         &pools,
         &app,
@@ -453,9 +453,10 @@ fn run() -> Result<(), String> {
         detector.is_some(),
     );
 
-    // First-run shortcut confirmation on interactive launch.
+    // First-run interactive launch opens Home with setup guidance rather than
+    // jumping directly to Settings; `onboarding_done` remains false until saved.
     if !args.background && !app.persisted_cfg.onboarding_done {
-        let _ = tx.send(Event::Cmd(Cmd::OpenSettings));
+        home.show();
     }
 
     // Events that arrived while the microphone was open, oldest first.
@@ -480,7 +481,7 @@ fn run() -> Result<(), String> {
             }
         };
     }
-    if let Err(error) = translation::configure(&mut app.cfg) {
+    if let Some(error) = translation_err {
         tell(&error, true);
     }
     let mut queued = std::collections::VecDeque::new();
@@ -562,11 +563,25 @@ fn run() -> Result<(), String> {
                     Ok(true) => {
                         let label = app.cfg.translation.label();
                         if let Some(pill) = indicator.as_ref() { pill.show_profile(label.clone()); }
-                        if !translations.busy() { publish_app(&pools, &app, "Ready", &label, detector.is_some()); }
+                        let (status, detail) = if translations.busy() {
+                            ("Translating…", "Esc to cancel")
+                        } else if dictations.busy() {
+                            ("Polishing…", "Esc to cancel")
+                        } else {
+                            ("Ready", label.as_str())
+                        };
+                        publish_app(&pools, &app, status, detail, detector.is_some());
                     }
                     result => {
                         if let Some(pill) = indicator.as_ref() { pill.hide(); }
-                        if !translations.busy() { publish_app(&pools, &app, "Ready", "Profile not changed", detector.is_some()); }
+                        let (status, detail) = if translations.busy() {
+                            ("Translating…", "Esc to cancel")
+                        } else if dictations.busy() {
+                            ("Polishing…", "Esc to cancel")
+                        } else {
+                            ("Ready", "Profile not changed")
+                        };
+                        publish_app(&pools, &app, status, detail, detector.is_some());
                         if let Err(error) = result { tell(&error, true); }
                     }
                 }
@@ -929,7 +944,6 @@ fn run() -> Result<(), String> {
                 Cmd::SaveTranslations(id, next) => {
                     let result = translation::save(next, &mut app.cfg, &mut app.persisted_cfg);
                     home::profiles_saved(id, result.clone());
-                    settings::profiles_saved(id, result.clone());
                     match result {
                         Ok(()) => {
                             if translations.busy() { if let Some(strip) = overlay.as_ref() { strip.hide(); } }
@@ -948,32 +962,8 @@ fn run() -> Result<(), String> {
                     home::open_settings();
                 }
                 Cmd::OpenTranslations => home::open_profiles(),
-                Cmd::OpenAiSettings | Cmd::OpenSmartRule(_) => {
-                    let mode = match cmd {
-                        Cmd::OpenAiSettings => settings::SettingsMode::AiPolish,
-                        Cmd::OpenSmartRule(kind) => settings::SettingsMode::Smart(kind),
-                        _ => settings::SettingsMode::ShortcutMic,
-                    };
-                    if let Some(window) = app.window.take() {
-                        window.close();
-                    }
-                    let values = Settings {
-                        device: app.cfg.device.clone(),
-                        chord: app.cfg.chord.clone(),
-                        live: app.live,
-                        autostart: autostart::is_enabled(),
-                        hands_free_double_tap: app.cfg.hands_free_double_tap,
-                        delivery_mode: app.cfg.delivery_mode,
-                        sound_cues: app.cfg.sound_cues,
-                        latinize_english_terms: app.cfg.latinize_english_terms,
-                        ai_polish: Some(app.cfg.ai_polish.clone()),
-                        translation: app.cfg.translation.clone(),
-                    };
-                    match settings::open(app.tx.clone(), values, Vec::new(), app.cfg.theme, mode) {
-                        Ok(window) => app.window = Some(window),
-                        Err(e) => tell(&format!("The settings window could not open: {e}"), true),
-                    }
-                }
+                Cmd::OpenAiSettings => home::open_settings_ai(),
+                Cmd::OpenSmartRule(kind) => home::open_writing_rule(kind),
                 Cmd::ToggleLive => {
                     app.live = !app.live;
                     app.cfg.set_realtime(app.live);
@@ -1090,6 +1080,7 @@ fn run() -> Result<(), String> {
                         tell(&error, true);
                         continue;
                     }
+                    publish_app(&pools, &app, "Ready", "Copied to clipboard", detector.is_some());
                 }
                 Cmd::CopyLast => {
                     let detail = match app.history.last_text() {
@@ -1272,7 +1263,11 @@ fn run() -> Result<(), String> {
                         continue;
                     }
                     app.cfg.ai_polish = app.persisted_cfg.ai_polish.clone();
-                    if translations.uses_ai() {
+                    if translations.invalidated_by_ai_save(
+                        &app.cfg.ai_polish,
+                        api_key_update.as_deref(),
+                        clear_api_key,
+                    ) {
                         if translations.busy() && let Some(strip) = overlay.as_ref() { strip.hide(); }
                         translations.reset();
                     }
@@ -1367,9 +1362,6 @@ fn run() -> Result<(), String> {
     for done in dictations.abandon() {
         finish_dictation(&mut app, &pools, detector.is_some(), args.dry_run, done);
     }
-    if let Some(w) = app.window.take() {
-        w.close();
-    }
     home.close();
     if let Some(pill) = indicator.take() {
         pill.quit();
@@ -1384,8 +1376,8 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// Everything the loop may change: the config file, the values the next utterance
-/// is built from, and the settings window when one is open.
+/// Everything the loop may change: the config file and the values the next
+/// utterance is built from.
 struct App {
     cfg: Config,
     persisted_cfg: Config,
@@ -1393,7 +1385,6 @@ struct App {
     chord: Chord,
     live: bool,
     tx: mpsc::Sender<Event>,
-    window: Option<SettingsWindow>,
     /// The pack whose download is running, so a second click cannot start another.
     downloading: Option<String>,
     download_progress: Option<(String, u64, u64)>,
@@ -1462,7 +1453,8 @@ fn publish_app(pools: &Pools, app: &App, status: &str, detail: &str, detecting: 
         ai_polish: cfg.ai_polish.clone(),
         translation: cfg.translation.clone(),
         translation_enabled: cfg.translation.enabled,
-        onboarding_done: cfg.onboarding_done,
+        voice_outputs: translation::output_rows(cfg),
+        onboarding_done: app.persisted_cfg.onboarding_done,
         ai_has_saved_key: walkie::secret::has_ai_api_key(&cfg.ai_polish),
         ai_test_status: app.ai_test_status.clone(),
         ai_activity,

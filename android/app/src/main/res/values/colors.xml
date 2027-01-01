@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="walkie_bg">#F4F6F7</color>
+    <color name="walkie_surface">#FFFFFF</color>
+    <color name="walkie_surface_warm">#EDF1F2</color>
+    <color name="walkie_surface_teal">#EFF8F7</color>
+
+    <color name="walkie_border">#DCE4E7</color>
+    <color name="walkie_border_strong">#C5D1D6</color>
+    <color name="walkie_divider">#E5ECEE</color>
+
+    <color name="walkie_teal">#0E9488</color>
+    <color name="walkie_teal_dark">#0B7C72</color>
+    <color name="walkie_teal_soft">#E3F5F3</color>
+    <color name="walkie_teal_border">#9EDAD3</color>
+
+    <color name="walkie_ink">#0F1B21</color>
+    <color name="walkie_ink_secondary">#55656C</color>
+    <color name="walkie_ink_muted">#66777E</color>
+
+    <color name="walkie_emerald">#0F7A43</color>
+    <color name="walkie_emerald_bg">#E7F6ED</color>
+    <color name="walkie_emerald_border">#B4E3C7</color>
+
+    <color name="walkie_amber">#9A4E06</color>
+    <color name="walkie_amber_bg">#FEF4E6</color>
+    <color name="walkie_amber_border">#F3D2A2</color>
+
+    <color name="walkie_rose">#B42318</color>
+    <color name="walkie_rose_bg">#FEF2F2</color>
+    <color name="walkie_rose_border">#F3C4C0</color>
+
+    <color name="walkie_ripple_teal">#290E9488</color>
+    <color name="walkie_ripple_light">#33FFFFFF</color>
+    <color name="walkie_ripple_neutral">#1A0F1B21</color>
+</resources>

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Secure API Settings Dialog -->
+    <string name="walkie_smart_dialog_title">تنظیمات ویرایش با API</string>
+    <string name="walkie_smart_dialog_close">بستن</string>
+
+    <string name="walkie_smart_field_url_label">نشانی سرور (HTTPS سازگار با OpenAI)</string>
+    <string name="walkie_smart_field_url_hint">https://api.openai.com/v1</string>
+
+    <string name="walkie_smart_field_model_label">نام مدل</string>
+    <string name="walkie_smart_field_model_hint">gpt-4o-mini</string>
+
+    <string name="walkie_smart_field_key_label">کلید API (اختیاری)</string>
+    <string name="walkie_smart_field_key_hint">کلید اختیاری (نمایش داده نمی‌شود)</string>
+    <string name="walkie_smart_field_key_hint_saved">کلید ذخیره شده است (برای تغییر وارد کنید)</string>
+
+    <string name="walkie_smart_key_note_empty">اختیاری است. برای سرورهایی که کلید نمی‌خواهند، این کادر را خالی بگذارید.</string>
+    <string name="walkie_smart_key_note_retained">کلید برای همین نشانی ذخیره شده و هرگز نمایش داده نمی‌شود. اگر این کادر را خالی بگذارید، همان کلید حفظ می‌شود.</string>
+    <string name="walkie_smart_key_note_endpoint_changed">نشانی سرور تغییر کرده است؛ کلید ذخیره‌شدهٔ قبلی برای نشانی جدید حفظ یا ارسال نمی‌شود. در صورت نیاز کلید جدید وارد کنید.</string>
+
+    <string name="walkie_smart_test_note">آزمایش اتصال فقط متن ساختگی می‌فرستد.</string>
+    <string name="walkie_smart_btn_save">ذخیره تنظیمات</string>
+    <string name="walkie_smart_btn_test">آزمایش اتصال</string>
+
+    <!-- Status & Validation Messages -->
+    <string name="walkie_smart_status_saving">در حال ذخیره تنظیمات…</string>
+    <string name="walkie_smart_status_testing">در حال آزمایش با متن ساختگی…</string>
+    <string name="walkie_smart_status_clearing">در حال حذف کلید و خاموش کردن…</string>
+    <string name="walkie_smart_test_ok">آزمایش با متن ساختگی موفق بود. برای اعمال تغییرات، ذخیره تنظیمات را بزنید.</string>
+    <string name="walkie_smart_test_fail">آزمایش اتصال ناموفق بود. نشانی HTTPS، نام مدل و کلید را بررسی کنید.</string>
+    <string name="walkie_smart_err_url_https">نشانی سرور باید یک آدرس معتبر با https:// باشد.</string>
+    <string name="walkie_smart_err_model_required">نام مدل را وارد کنید.</string>
+    <string name="walkie_smart_err_invalid_input">ورودی نامعتبر است. نشانی HTTPS و نام مدل را بررسی کنید.</string>
+    <string name="walkie_smart_err_save_failed">ذخیره تنظیمات انجام نشد. دوباره تلاش کنید.</string>
+    <string name="walkie_smart_err_clear_failed">حذف تنظیمات انجام نشد. دوباره تلاش کنید.</string>
+
+    <!-- Target Translation Language (API Editions) -->
+</resources>

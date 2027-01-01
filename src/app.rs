@@ -192,6 +192,8 @@ pub struct View {
     pub ai_polish: AiPolishConfig,
     pub translation: crate::translation::TranslationConfig,
     pub translation_enabled: bool,
+    pub voice_outputs: Vec<crate::translation::OutputRow>,
+    pub onboarding_done: bool,
     pub ai_has_saved_key: bool,
     pub ai_test_status: Option<String>,
     pub ai_activity: Vec<AiActivityEntry>,
